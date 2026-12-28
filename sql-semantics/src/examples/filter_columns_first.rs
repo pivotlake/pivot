@@ -172,6 +172,22 @@ spec fn are_filtered_values(
         )
 }
 
+/// Whether `values` holds the filtered column of the rows from `first_row` on, all of which are
+/// in `missing`.
+spec fn has_missing_values(
+    values: Seq<Row>,
+    definition: IntegerEquals,
+    rows: Seq<Row>,
+    first_row: int,
+    missing: Set<int>,
+) -> bool {
+    forall|i: int|
+        0 <= i < values.len() ==> {
+            &&& #[trigger] missing.contains(first_row + i)
+            &&& values[i] == pick_columns(rows[first_row + i], seq![definition.column])
+        }
+}
+
 /// Whether a piece is right for the row group with the rows `rows`.
 spec fn is_piece(
     definition: IntegerEquals,
@@ -248,14 +264,13 @@ impl GatheredValues {
             ),
             forall|row: int| #[trigger]
                 before@.contains(row) ==> 0 <= row < table_rows@.len(),
-            forall|i: int|
-                0 <= i < batch.rows().len() ==> {
-                    &&& #[trigger] before@.contains(first_row + i)
-                    &&& batch.rows()[i] == pick_columns(
-                        table_rows@[first_row + i],
-                        seq![definition.column],
-                    )
-                },
+            has_missing_values(
+                batch.rows(),
+                *definition,
+                table_rows@,
+                first_row as int,
+                before@,
+            ),
             forall|row: int| #[trigger]
                 after@.contains(row) <==> before@.contains(row) && !(first_row <= row
                     < first_row + batch.rows().len()),
@@ -1660,20 +1675,6 @@ impl FilterColumnsFirst {
             if !self.gathered@.contains_key(row_group) {
                 assert(pending.missing =~= Set::range(0, table_rows.len() as int));
             }
-            assert forall|i: int| 0 <= i < batch.rows().len() implies {
-                &&& #[trigger] pending.missing.contains(first_row + i)
-                &&& batch.rows()[i] == pick_columns(
-                    table_rows[first_row + i],
-                    seq![query.column],
-                )
-            } by {
-                let row = first_row + i;
-                assert(pending.missing.contains(row));
-                assert(pending.positions[row] == row);
-                assert(batch.rows()[i] == evaluate_each(pending.columns, table_rows[row]));
-                assert(query.accepts(table_rows[row]));
-                whole_columns_are_picked(seq![query.column], table_rows[row]);
-            }
             assert forall|row: int| 0 <= row < table_rows.len() implies query.accepts(
                 #[trigger] table_rows[row],
             ) by {
@@ -1688,6 +1689,30 @@ impl FilterColumnsFirst {
                 rows_left: requested_count,
             },
         };
+        proof {
+            assert(self.query == query);
+            assert forall|i: int| 0 <= i < batch.rows().len() implies {
+                &&& #[trigger] pending.missing.contains(first_row + i)
+                &&& batch.rows()[i] == pick_columns(
+                    table_rows[first_row + i],
+                    seq![query.column],
+                )
+            } by {
+                let row = first_row + i;
+                assert(pending.missing.contains(row));
+                assert(pending.positions[row] == row);
+                assert(batch.rows()[i] == evaluate_each(pending.columns, table_rows[row]));
+                assert(query.accepts(table_rows[row]));
+                whole_columns_are_picked(seq![query.column], table_rows[row]);
+            }
+            assert(has_missing_values(
+                batch.rows(),
+                query,
+                table_rows,
+                first_row as int,
+                pending.missing,
+            ));
+        }
         gathered.add_batch(
             &mut self.allocator,
             &self.query,
