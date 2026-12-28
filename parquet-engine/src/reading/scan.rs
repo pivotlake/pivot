@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
 use crate::reading::empty_projection_scan::empty_projection_scan;
+use crate::reading::fetching::ScanReads;
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
 use dispatch::{
@@ -19,6 +20,7 @@ use dispatch::{
     UnaryOperatorFactory, return_to_worker_mpsc, shared_work_queue,
     shared_work_queue_waking_io_waiters, stealable, stealable_fifo, to_single_worker_mpsc,
 };
+use planner::catalog::{InitialColumnsFn, StagedReadHandle};
 
 use crate::{
     CompressedPage, DecodeRange, DecoderFactory, DecompressedPage, DecompressorFactory,
@@ -72,6 +74,7 @@ pub(crate) fn compaction_scan(
         true, // add_row_group_metadata
         Arc::new(Vec::new()),
         None,
+        None,
     )
 }
 
@@ -84,6 +87,7 @@ fn read_parquet<OF>(
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    unfinished_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec
 where
     OF: OperatorFactory<RowGroupBuffer> + Send + 'static,
@@ -109,6 +113,7 @@ where
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
+            unfinished_row_groups,
         )
     } else {
         let topology = input.dispatcher().topology();
@@ -123,6 +128,7 @@ where
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
+            unfinished_row_groups,
         )
     }
 }
@@ -136,6 +142,7 @@ fn decode_pages(
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    unfinished_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec {
     let n = pages.dispatcher().worker_count();
     let topology = pages.dispatcher().topology();
@@ -166,6 +173,7 @@ fn decode_pages(
                 .map(|allocator| RangeCutterFactory {
                     eq_predicates: eq_predicates.clone(),
                     outstanding_row_groups: outstanding_row_groups.clone(),
+                    unfinished_row_groups: unfinished_row_groups.clone(),
                     allocator,
                 })
                 .collect(),
@@ -239,7 +247,6 @@ pub fn table_input_with_filter_and_eq_predicates(
     scan_order: Option<ScanOrder>,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
 ) -> RecordBatchOperatorSpec {
-    let n = dispatcher.worker_count();
     // A projection with no data columns can't go through the column-driven page
     // pipeline (it would fetch nothing and emit no rows), so route it to a source
     // that emits each row group's rows straight from `num_rows` (no IO, no
@@ -251,18 +258,79 @@ pub fn table_input_with_filter_and_eq_predicates(
     }
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
     // for early is judged against a boundary that has not tightened yet.
+    build_table_scan(
+        dispatcher,
+        table,
+        Arc::new(projection),
+        add_row_group_metadata,
+        filter,
+        scan_order,
+        eq_predicates,
+        None,
+    )
+    .0
+}
+
+/// A staged Parquet scan: each claimed row group reads only the columns
+/// chosen by `initial_columns(row_group, live_rows)` and emits batches with
+/// row-group metadata; follow-up column reads for surviving rows are fed back
+/// through the returned [`StagedReadHandle`].
+pub fn table_input_staged(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    filter: Option<RowGroupFilter>,
+    scan_order: Option<ScanOrder>,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    initial_columns: InitialColumnsFn,
+) -> (RecordBatchOperatorSpec, Arc<dyn StagedReadHandle>) {
+    let (spec, handle) = build_table_scan(
+        dispatcher,
+        table,
+        Arc::new(projection),
+        true,
+        filter,
+        scan_order,
+        eq_predicates,
+        Some(initial_columns),
+    );
+    (spec, handle.expect("staged scan returns a handle"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_table_scan(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Arc<Projection>,
+    add_row_group_metadata: bool,
+    filter: Option<RowGroupFilter>,
+    scan_order: Option<ScanOrder>,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    initial_columns: Option<InitialColumnsFn>,
+) -> (RecordBatchOperatorSpec, Option<Arc<dyn StagedReadHandle>>) {
+    let n = dispatcher.worker_count();
     let reads_ahead_of_cpu_work = scan_order.is_none();
+    let cache_miss_channels: Vec<_> = shared_work_queue::<QueryRowGroupMetadata>(n)
+        .into_iter()
+        .collect();
+    let is_staged = initial_columns.is_some();
+    let reads = ScanReads::new(
+        table.clone(),
+        projection,
+        cache_miss_channels[0].clone(),
+        initial_columns,
+    );
+    let unfinished = is_staged.then(|| reads.unfinished_row_groups.clone());
     let (in_memory_injector, io_row_groups_injector, outstanding_row_groups) =
         RowGroupInjectorFactory::create_by_expected_need(
-            table,
-            projection.clone(),
+            reads.clone(),
             filter,
             scan_order,
             dispatcher.topology().node_count,
         );
     let siblings = Arc::new(AtomicUsize::new(n));
     let read_medium = table.get_read_medium();
-    let factories: Vec<_> = shared_work_queue::<QueryRowGroupMetadata>(n)
+    let factories: Vec<_> = cache_miss_channels
         .into_iter()
         .map(|uncached_row_groups_channel| {
             RootUnaryOperatorFactory::new(
@@ -279,14 +347,16 @@ pub fn table_input_with_filter_and_eq_predicates(
         })
         .collect();
     let input = OperatorSpec::new(dispatcher.clone(), factories);
-    read_parquet(
+    let spec = read_parquet(
         input,
         true,  // populate_page_cache
         false, // prefer_request_order
         add_row_group_metadata,
         eq_predicates,
         outstanding_row_groups,
-    )
+        unfinished,
+    );
+    (spec, is_staged.then(|| reads as Arc<dyn StagedReadHandle>))
 }
 
 /// Late materialization: take an existing `RecordBatch` spec (whose rows carry
@@ -358,6 +428,7 @@ pub fn materialize(
         false, // prefer_request_order
         false, // add_row_group_metadata
         Arc::new(Vec::new()),
+        None,
         None,
     )
 }

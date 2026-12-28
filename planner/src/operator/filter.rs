@@ -1,17 +1,28 @@
 //! [`Filter`] — filters rows by one or more boolean conditions.
 
-use crate::compile::{Error, ExprEvalFn, ExprFn};
+use crate::catalog::{BoundTable, StagedReadHandle};
+use crate::compile::{Error, ExprEvalFn, ExprFn, RuntimeFilterSlots};
+use crate::dynamic_filter::DynamicFilter;
 use crate::expression::Expression;
+use crate::operator::input::{build_dynamic_scan_predicates, plan_scan_projection};
+use crate::plan::PlanNode;
 use arrow::buffer::BooleanBuffer;
-use arrow_array::{Array, ArrayRef, BooleanArray, NullArray, RecordBatch};
+use arrow::compute::filter_record_batch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, UInt32Type};
+use arrow_array::{Array, ArrayRef, BooleanArray, NullArray, RecordBatch, RunArray, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use crossbeam_queue::SegQueue;
 use dispatch::arrays::take;
 use dispatch::memory::SlabAllocator;
 use dispatch::{
-    RecordBatchOperatorSpec, RowDelivery, RowSelection, SelectionScratch, UnaryError, UnaryResult,
+    Built, BuiltUnary, DataFlowDispatcher, OperatorBuildContext, OperatorSpec,
+    RecordBatchOperatorSpec, RowDelivery, RowSelection, SelectionScratch, Sender, Unary,
+    UnaryError, UnaryFactory, UnaryResult, stealable,
 };
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Filters rows by one or more boolean conditions (implicitly ANDed).
 #[derive(Debug)]
@@ -53,6 +64,398 @@ impl Filter {
             },
             delivery,
         ))
+    }
+
+    /// Try to fuse this `Filter` with a direct scan child (`Input` or
+    /// `TableFunctionScan`) whose table supports staged reads. Returns
+    /// `Ok(None)` when staged reads cannot save IO or the backend declines.
+    pub(crate) fn try_compile_staged(
+        &self,
+        inputs: &[PlanNode],
+        dispatcher: &DataFlowDispatcher,
+        slots: &mut RuntimeFilterSlots,
+        plan_node_id: usize,
+    ) -> Result<Option<RecordBatchOperatorSpec>, Error> {
+        if inputs.len() != 1
+            || self.conditions.is_empty()
+            || self.conditions.len() > u16::MAX as usize
+        {
+            return Ok(None);
+        }
+        let (table, columns, dynamic_filters, emit_row_group_metadata, input_op): (
+            &dyn BoundTable,
+            &[Expression],
+            &[DynamicFilter],
+            bool,
+            Option<&crate::operator::Input>,
+        ) = match &inputs[0].operator {
+            crate::Operator::Input(o) => (
+                o.table.as_ref(),
+                &o.columns,
+                &o.dynamic_filters,
+                o.emit_row_group_metadata,
+                Some(o),
+            ),
+            crate::Operator::TableFunctionScan(o) => (
+                o.table.as_ref(),
+                &o.columns,
+                &o.dynamic_filters,
+                o.emit_row_group_metadata,
+                None,
+            ),
+            _ => return Ok(None),
+        };
+        if emit_row_group_metadata {
+            return Ok(None);
+        }
+        let (projection, extract_projection) = plan_scan_projection(columns, table)?;
+        // Only fuse when the scan's emitted columns match `columns` 1-to-1.
+        if extract_projection.is_some() || projection.indices().len() != columns.len() {
+            return Ok(None);
+        }
+        let num_cols = projection.indices().len();
+        let state = Arc::new(StagedFilterState::new(&self.conditions, num_cols)?);
+        // Only worth staging if condition 0 reads strictly fewer columns than the scan.
+        let first_cols = &state.conditions[0].columns;
+        if first_cols.is_empty() || first_cols.len() >= num_cols {
+            return Ok(None);
+        }
+
+        let scan_dispatcher;
+        let scan_disp = if dispatcher.live_stats_enabled() {
+            scan_dispatcher = dispatcher.clone().for_plan_node(Some(plan_node_id + 1));
+            &scan_dispatcher
+        } else {
+            dispatcher
+        };
+        let state_for_init = state.clone();
+        let initial_columns = Arc::new(move |rg: usize, live_rows: usize| {
+            state_for_init.begin_row_group(rg, live_rows)
+        });
+        let dynamic_filters = build_dynamic_scan_predicates(dynamic_filters, slots);
+        let Some((scan, handle)) = table
+            .compile_staged_scan(scan_disp, projection, dynamic_filters, initial_columns)
+            .map_err(Error::TableScan)?
+        else {
+            return Ok(None);
+        };
+        state.init_row_groups(handle.row_group_count());
+
+        let (scan_disp, heads) = scan.for_plan_node(Some(plan_node_id)).into_parts();
+        let workers = heads.len();
+        let topology = scan_disp.topology();
+        let spec = RecordBatchOperatorSpec::from_spec(
+            OperatorSpec::new(scan_disp, heads).chain(
+                stealable::<RecordBatch>(topology).into_iter().collect(),
+                (0..workers)
+                    .map(|_| FetchingFilterFactory {
+                        state: state.clone(),
+                        handle: handle.clone(),
+                    })
+                    .collect(),
+            ),
+        );
+        let spec = match input_op {
+            Some(input) => input.attach_key_bitset_filters(spec, slots),
+            None => spec,
+        };
+        Ok(Some(spec))
+    }
+}
+
+/// How many row groups a condition is sampled on before judging its selectivity.
+const ROW_GROUPS_TO_SAMPLE: usize = 8;
+/// Maximum passing percentage for a condition to keep its own IO stage.
+const MAX_PASSING_PERCENT: usize = 20;
+
+#[inline]
+fn pack_stage(from: usize, end: usize) -> u32 {
+    ((from as u32) << 16) | (end as u32)
+}
+
+#[inline]
+fn unpack_stage(packed: u32) -> (usize, usize) {
+    ((packed >> 16) as usize, (packed & 0xFFFF) as usize)
+}
+
+struct StagedCondition {
+    /// Sorted, deduplicated column positions in the scan's projection.
+    columns: Vec<usize>,
+    /// Evaluates on a batch of just `columns` (remapped to `0..columns.len()`).
+    eval: ExprFn,
+    groups_sampled: AtomicUsize,
+    rows_tested: AtomicUsize,
+    rows_passed: AtomicUsize,
+}
+
+struct RowGroupState {
+    /// Packed `(from, end)` range of `conditions` to evaluate on the next
+    /// arriving batch. When the batch carries all `num_cols` data columns it
+    /// is emitted downstream; otherwise its surviving row positions advance to
+    /// the next read.
+    stage: AtomicU32,
+    /// Rows of the current stage still to arrive across workers.
+    remaining_rows: AtomicUsize,
+    /// Lock-free accumulator of surviving row positions for the current stage.
+    passing_rows: SegQueue<Vec<u32>>,
+}
+
+struct StagedFilterState {
+    num_cols: usize,
+    conditions: Vec<StagedCondition>,
+    row_groups: OnceLock<Vec<RowGroupState>>,
+}
+
+impl StagedFilterState {
+    fn new(conditions: &[Expression], num_cols: usize) -> Result<Self, Error> {
+        let mut compiled = Vec::with_capacity(conditions.len());
+        for cond in conditions {
+            let mut columns = Vec::new();
+            cond.collect_column_refs(&mut columns);
+            columns.sort_unstable();
+            columns.dedup();
+            let mut narrow = cond.clone();
+            narrow.visit_column_refs_mut(&mut |r| {
+                r.column_idx = columns
+                    .binary_search(&r.column_idx)
+                    .expect("collected column ref must be present");
+            });
+            compiled.push(StagedCondition {
+                columns,
+                eval: narrow.compile()?,
+                groups_sampled: AtomicUsize::new(0),
+                rows_tested: AtomicUsize::new(0),
+                rows_passed: AtomicUsize::new(0),
+            });
+        }
+        Ok(Self {
+            num_cols,
+            conditions: compiled,
+            row_groups: OnceLock::new(),
+        })
+    }
+
+    fn init_row_groups(&self, count: usize) {
+        let rgs = (0..count)
+            .map(|_| RowGroupState {
+                stage: AtomicU32::new(0),
+                remaining_rows: AtomicUsize::new(0),
+                passing_rows: SegQueue::new(),
+            })
+            .collect();
+        let _ = self.row_groups.set(rgs);
+    }
+
+    fn rg(&self, index: usize) -> &RowGroupState {
+        &self.row_groups.get().expect("row groups initialized before run")[index]
+    }
+
+    fn is_selective(&self, k: usize) -> bool {
+        let c = &self.conditions[k];
+        if c.groups_sampled.load(Ordering::Relaxed) < ROW_GROUPS_TO_SAMPLE {
+            return true;
+        }
+        let tested = c.rows_tested.load(Ordering::Relaxed);
+        let passed = c.rows_passed.load(Ordering::Relaxed);
+        tested == 0 || passed * 100 <= tested * MAX_PASSING_PERCENT
+    }
+
+    fn stage_columns(&self, from: usize, end: usize) -> Vec<usize> {
+        let mut cols = Vec::new();
+        for c in &self.conditions[from..end] {
+            cols.extend_from_slice(&c.columns);
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        cols
+    }
+
+    /// Pick the next `(from, end, columns)` starting at `from`, preserving SQL
+    /// condition order. Returns all `0..num_cols` when no selective subset
+    /// remains (so the arriving batch emits directly).
+    fn choose_stage(&self, from: usize) -> (usize, usize, Vec<usize>) {
+        let total = self.conditions.len();
+        if from >= total {
+            return (total, total, (0..self.num_cols).collect());
+        }
+        let Some(selective) = (from..total).find(|&k| self.is_selective(k)) else {
+            return (from, total, (0..self.num_cols).collect());
+        };
+        let end = selective + 1;
+        let cols = self.stage_columns(from, end);
+        if cols.is_empty() || cols.len() >= self.num_cols {
+            return (from, total, (0..self.num_cols).collect());
+        }
+        (from, end, cols)
+    }
+
+    fn begin_row_group(&self, rg: usize, live_rows: usize) -> Vec<usize> {
+        let (from, end, cols) = self.choose_stage(0);
+        let state = self.rg(rg);
+        state.stage.store(pack_stage(from, end), Ordering::Relaxed);
+        state.remaining_rows.store(live_rows, Ordering::Release);
+        cols
+    }
+}
+
+struct FetchingFilterFactory {
+    state: Arc<StagedFilterState>,
+    handle: Arc<dyn StagedReadHandle>,
+}
+
+impl UnaryFactory<RecordBatch, RecordBatch> for FetchingFilterFactory {
+    type Unary = FetchingFilter;
+
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<FetchingFilter> {
+        let evals = self.state.conditions.iter().map(|c| (c.eval)()).collect();
+        Built::new(FetchingFilter {
+            state: self.state,
+            handle: self.handle,
+            evals,
+        })
+    }
+}
+
+/// Evaluates `Filter` conditions across staged column reads from a Parquet scan
+/// (lock-free, no duplicate upstream `Filter`).
+struct FetchingFilter {
+    state: Arc<StagedFilterState>,
+    handle: Arc<dyn StagedReadHandle>,
+    evals: Vec<ExprEvalFn>,
+}
+
+impl FetchingFilter {
+    fn eval_bool(
+        eval: &mut ExprEvalFn,
+        batch: &RecordBatch,
+    ) -> UnaryResult<ArrayRef> {
+        let arr = eval(batch).into_array(batch.num_rows());
+        if arr.as_boolean_opt().is_none() {
+            return Err(UnaryError::Operator(
+                format!(
+                    "a WHERE condition evaluated to {}, not BOOLEAN",
+                    arr.data_type()
+                )
+                .into(),
+            ));
+        }
+        Ok(arr)
+    }
+
+    fn row_group_id(batch: &RecordBatch) -> usize {
+        let col = batch.column(batch.num_columns() - 2);
+        let run = col
+            .as_any()
+            .downcast_ref::<RunArray<Int32Type>>()
+            .expect("staged scan attaches global row group column");
+        run.values().as_primitive::<UInt32Type>().value(0) as usize
+    }
+
+    fn row_positions(batch: &RecordBatch) -> &UInt32Array {
+        batch
+            .column(batch.num_columns() - 1)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .expect("staged scan attaches row index column")
+    }
+}
+
+impl Unary<RecordBatch, RecordBatch> for FetchingFilter {
+    fn consume(
+        &mut self,
+        batch: RecordBatch,
+        output: &mut dyn Sender<RecordBatch>,
+        _io: &mut dispatch::OperatorIO,
+    ) -> UnaryResult<()> {
+        let input_rows = batch.num_rows();
+        if input_rows == 0 {
+            return Ok(());
+        }
+        let rg = Self::row_group_id(&batch);
+        let rg_state = self.state.rg(rg);
+        let (from, end) = unpack_stage(rg_state.stage.load(Ordering::Acquire));
+
+        // If this batch already carries every projected column, finish any
+        // remaining conditions and emit directly.
+        if batch.num_columns() - 2 == self.state.num_cols {
+            let own_cols: Vec<usize> = (0..self.state.num_cols).collect();
+            let mut out = batch
+                .project(&own_cols)
+                .map_err(|e| UnaryError::Operator(Box::new(e)))?;
+            for k in from..end {
+                if out.num_rows() == 0 {
+                    break;
+                }
+                let own_batch = out
+                    .project(&self.state.conditions[k].columns)
+                    .map_err(|e| UnaryError::Operator(Box::new(e)))?;
+                let mask_arr = Self::eval_bool(&mut self.evals[k], &own_batch)?;
+                out = filter_record_batch(&out, mask_arr.as_boolean())
+                    .map_err(|e| UnaryError::Operator(Box::new(e)))?;
+            }
+            if out.num_rows() > 0 {
+                output.send(out)?;
+            }
+            if rg_state.remaining_rows.fetch_sub(input_rows, Ordering::AcqRel) == input_rows {
+                self.handle.finish_row_group(rg);
+            }
+            return Ok(());
+        }
+
+        // Narrow read: evaluate conditions[from..end] in order and collect survivors.
+        let stage_cols = self.state.stage_columns(from, end);
+        let mut rows = batch;
+        // Drop global_row_group column, keep data cols + trailing row_index.
+        rows.remove_column(rows.num_columns() - 2);
+        for k in from..end {
+            if rows.num_rows() == 0 {
+                break;
+            }
+            let cond = &self.state.conditions[k];
+            let own_positions: Vec<usize> = cond
+                .columns
+                .iter()
+                .map(|c| stage_cols.binary_search(c).expect("stage contains cond col"))
+                .collect();
+            let own_batch = rows
+                .project(&own_positions)
+                .map_err(|e| UnaryError::Operator(Box::new(e)))?;
+            let mask_arr = Self::eval_bool(&mut self.evals[k], &own_batch)?;
+            let before = rows.num_rows();
+            rows = filter_record_batch(&rows, mask_arr.as_boolean())
+                .map_err(|e| UnaryError::Operator(Box::new(e)))?;
+            cond.rows_tested.fetch_add(before, Ordering::Relaxed);
+            cond.rows_passed.fetch_add(rows.num_rows(), Ordering::Relaxed);
+        }
+        if rows.num_rows() > 0 {
+            let surviving = Self::row_positions(&rows).values().to_vec();
+            rg_state.passing_rows.push(surviving);
+        }
+        // Only the worker that finishes the last batch of this stage advances `rg`.
+        if rg_state.remaining_rows.fetch_sub(input_rows, Ordering::AcqRel) == input_rows {
+            for k in from..end {
+                self.state.conditions[k]
+                    .groups_sampled
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let mut passing = Vec::new();
+            while let Some(chunk) = rg_state.passing_rows.pop() {
+                passing.extend_from_slice(&chunk);
+            }
+            if passing.is_empty() {
+                self.handle.finish_row_group(rg);
+            } else {
+                let (next_from, next_end, next_cols) = self.state.choose_stage(end);
+                rg_state
+                    .stage
+                    .store(pack_stage(next_from, next_end), Ordering::Relaxed);
+                rg_state
+                    .remaining_rows
+                    .store(passing.len(), Ordering::Release);
+                self.handle.request_rows(rg, &next_cols, passing);
+            }
+        }
+        Ok(())
     }
 }
 

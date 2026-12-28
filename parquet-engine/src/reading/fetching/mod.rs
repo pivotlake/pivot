@@ -107,4 +107,4 @@ use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 pub use table_source::RowGroupInjectorFactory;
-pub(crate) use table_source::plain_scan_order;
+pub(crate) use table_source::{ScanReads, plain_scan_order};

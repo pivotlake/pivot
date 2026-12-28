@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema};
-use dispatch::io::FileRange;
 use dispatch::{DataFlowDispatcher, Dispatch, Projection};
 use object_storage::DataFile;
 use parquet::arrow::ArrowWriter;

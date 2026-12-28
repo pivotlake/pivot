@@ -22,7 +22,7 @@ use crate::reading::scan_live_stats::{
 };
 use crate::{
     ParquetTable, PushedPredicate, equality_predicates, materialize, scan_order_from,
-    table_input_with_filter_and_eq_predicates,
+    table_input_staged, table_input_with_filter_and_eq_predicates,
 };
 
 /// What a scan over some filters reads of a table version.
@@ -188,6 +188,28 @@ impl ParquetTableBinding {
     fn is_unfiltered(&self) -> bool {
         self.filters.is_empty()
     }
+
+    fn prepare_scan(
+        &self,
+        dispatcher: &DataFlowDispatcher,
+    ) -> CatalogResult<(Arc<ParquetTable>, Vec<crate::ScanEqualityPredicate>)> {
+        let parquet = self.load_pruned_parquet()?;
+        let eq_predicates = equality_predicates(&self.list_pushed_predicates());
+        if dispatcher.live_stats_enabled() {
+            let selected = self.table.select_scan(&self.filters)?;
+            if let Some(files_in_table) = selected.files_in_table {
+                dispatcher.report_planning_stat(FILES_IN_TABLE, || files_in_table.into());
+            }
+            dispatcher.report_planning_stat(FILES_SELECTED, || selected.files_selected.into());
+            dispatcher.report_planning_stat(ROW_GROUPS_IN_SELECTED_FILES, || {
+                selected.row_groups.row_groups().len().into()
+            });
+            selected
+                .row_groups
+                .report_row_groups_pruned_by_statistics(&self.list_pushed_predicates(), dispatcher);
+        }
+        Ok((parquet, eq_predicates))
+    }
 }
 
 impl BoundTable for ParquetTableBinding {
@@ -221,35 +243,7 @@ impl BoundTable for ParquetTableBinding {
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
-        // The file set this query was bound against, less what the pushed
-        // predicates rule out by partition, by file bounds and by row-group
-        // statistics.
-        let parquet = self.load_pruned_parquet()?;
-
-        // A variant path predicate reaches its shredded typed leaf only in the
-        // files that shred it, so each row group resolves the path itself.
-        let eq_predicates = equality_predicates(&self.list_pushed_predicates());
-
-        // Only a query with live stats is told how many files and row
-        // groups the scan chose from and which row groups the statistics
-        // ruled out, so only it pays for selecting the scan again as it was
-        // before they were removed.
-        if dispatcher.live_stats_enabled() {
-            let selected = self.table.select_scan(&self.filters)?;
-            if let Some(files_in_table) = selected.files_in_table {
-                dispatcher.report_planning_stat(FILES_IN_TABLE, || files_in_table.into());
-            }
-            dispatcher.report_planning_stat(FILES_SELECTED, || selected.files_selected.into());
-            dispatcher.report_planning_stat(ROW_GROUPS_IN_SELECTED_FILES, || {
-                selected.row_groups.row_groups().len().into()
-            });
-            selected
-                .row_groups
-                .report_row_groups_pruned_by_statistics(&self.list_pushed_predicates(), dispatcher);
-        }
-
-        // Order the scan by the Top-N's key so its boundary tightens after the
-        // first row group and the rest get pruned, instead of racing file order.
+        let (parquet, eq_predicates) = self.prepare_scan(dispatcher)?;
         let scan_order = scan_order_from(&dynamic_filters);
         Ok(table_input_with_filter_and_eq_predicates(
             dispatcher,
@@ -260,6 +254,30 @@ impl BoundTable for ParquetTableBinding {
             scan_order,
             Arc::new(eq_predicates),
         ))
+    }
+
+    fn compile_staged_scan(
+        &self,
+        dispatcher: &DataFlowDispatcher,
+        projection: Projection,
+        dynamic_filters: Vec<DynamicScanPredicate>,
+        initial_columns: planner::catalog::InitialColumnsFn,
+    ) -> CatalogResult<Option<(RecordBatchOperatorSpec, Arc<dyn planner::catalog::StagedReadHandle>)>>
+    {
+        let (parquet, eq_predicates) = self.prepare_scan(dispatcher)?;
+        if parquet.row_groups().is_empty() {
+            return Ok(None);
+        }
+        let scan_order = scan_order_from(&dynamic_filters);
+        Ok(Some(table_input_staged(
+            dispatcher,
+            &parquet,
+            projection,
+            parquet.build_row_group_filter(dynamic_filters),
+            scan_order,
+            Arc::new(eq_predicates),
+            initial_columns,
+        )))
     }
 
     fn compile_insert(

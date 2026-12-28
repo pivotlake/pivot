@@ -415,6 +415,25 @@ pub trait UserCreation: Send + Sync {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> Result<RecordBatchOperatorSpec>;
 }
 
+/// Handle returned by [`BoundTable::compile_staged_scan`] so a planner-side
+/// staged filter can request follow-up column reads for the surviving rows of
+/// each row group and mark finished row groups.
+pub trait StagedReadHandle: Send + Sync {
+    /// Number of row groups in this scan (indices are `0..row_group_count()`).
+    fn row_group_count(&self) -> usize;
+
+    /// Queue a follow-up read of `columns` (positions in the scan's
+    /// [`Projection`]) for `rows` (row positions within `row_group`).
+    fn request_rows(&self, row_group: usize, columns: &[usize], rows: Vec<u32>);
+
+    /// Mark `row_group` complete (no further follow-up reads will be issued).
+    fn finish_row_group(&self, row_group: usize);
+}
+
+/// Chooses the initial column positions (within the scan's [`Projection`]) to
+/// read when a worker claims `(row_group, live_rows)`.
+pub type InitialColumnsFn = Arc<dyn Fn(usize, usize) -> Vec<usize> + Send + Sync>;
+
 /// A table that the planner can read from.
 ///
 /// Implementations expose their catalog identity and frozen revision, the
@@ -466,6 +485,24 @@ pub trait BoundTable: Debug + Send + Sync {
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
     ) -> Result<RecordBatchOperatorSpec>;
+
+    /// Like [`compile_scan`](Self::compile_scan), but reads each row group in
+    /// stages: the initial read fetches only the columns returned by
+    /// `initial_columns(row_group, live_rows)`, and emits batches with row-group
+    /// metadata so a planner-side filter can request follow-up reads through
+    /// the returned [`StagedReadHandle`].
+    ///
+    /// Backends that do not support staged reads return `Ok(None)` and the
+    /// planner compiles a normal scan with a `Filter` above it.
+    fn compile_staged_scan(
+        &self,
+        _dispatcher: &DataFlowDispatcher,
+        _projection: Projection,
+        _dynamic_filters: Vec<DynamicScanPredicate>,
+        _initial_columns: InitialColumnsFn,
+    ) -> Result<Option<(RecordBatchOperatorSpec, Arc<dyn StagedReadHandle>)>> {
+        Ok(None)
+    }
 
     /// Whether a scan of this table applies the variant field extracts carried
     /// in its [`Projection`].

@@ -4541,6 +4541,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "core_affinity",
+ "crossbeam-queue",
  "dispatch",
  "duckdb-planner",
  "insta",

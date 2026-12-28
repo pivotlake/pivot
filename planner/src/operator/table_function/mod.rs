@@ -100,10 +100,10 @@ fn table_function_defs<'a>(
 pub struct TableFunctionScan {
     function_name: String,
     arguments: Vec<ScalarValue>,
-    columns: Vec<Expression>,
-    table: Box<dyn BoundTable>,
-    dynamic_filters: Vec<DynamicFilter>,
-    emit_row_group_metadata: bool,
+    pub(crate) columns: Vec<Expression>,
+    pub(crate) table: Box<dyn BoundTable>,
+    pub(crate) dynamic_filters: Vec<DynamicFilter>,
+    pub(crate) emit_row_group_metadata: bool,
 }
 
 impl TableFunctionScan {

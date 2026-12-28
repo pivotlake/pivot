@@ -39,6 +39,9 @@ pub struct RangeCutterFactory {
     /// range is decoded, on whichever worker; one that is pruned or empty
     /// is released here.
     pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    /// For staged scans, decremented when a row group is pruned or empty here
+    /// so the fetcher does not wait forever for a follow-up read that won't come.
+    pub unfinished_row_groups: Option<Arc<AtomicUsize>>,
     /// The worker's allocator for the dictionaries it builds.
     pub allocator: Arc<WorkerAllocator>,
 }
@@ -50,6 +53,7 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for RangeCutterFactory {
         Built::new(RangeCutter::new(
             self.eq_predicates,
             self.outstanding_row_groups,
+            self.unfinished_row_groups,
             self.allocator,
             context.create_custom_stat_sender(),
         ))
@@ -79,12 +83,14 @@ pub struct RangeCutter {
     /// group can have several projections or ranges in flight.
     open: HashMap<usize, OpenRowGroup>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    unfinished_row_groups: Option<Arc<AtomicUsize>>,
 }
 
 impl RangeCutter {
     pub fn new(
         eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
         outstanding_row_groups: Option<Arc<AtomicUsize>>,
+        unfinished_row_groups: Option<Arc<AtomicUsize>>,
         allocator: Arc<WorkerAllocator>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
@@ -94,6 +100,7 @@ impl RangeCutter {
             custom_stat_sender,
             open: HashMap::default(),
             outstanding_row_groups,
+            unfinished_row_groups,
         }
     }
 
@@ -105,10 +112,14 @@ impl RangeCutter {
             .remove(&request_id)
             .expect("a request is closed once");
         open.pages.metadata().mark_closed();
-        if let Some(outstanding) = &self.outstanding_row_groups
-            && (open.pages.range_count() == 0 || open.pages.metadata().is_pruned())
-        {
-            outstanding.fetch_sub(1, Ordering::Relaxed);
+        let no_output = open.pages.range_count() == 0 || open.pages.metadata().is_pruned();
+        if no_output {
+            if let Some(outstanding) = &self.outstanding_row_groups {
+                outstanding.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let Some(unfinished) = &self.unfinished_row_groups {
+                crate::reading::fetching::ScanReads::mark_finished(unfinished);
+            }
         }
     }
 
@@ -372,6 +383,7 @@ mod tests {
         let cutter = RangeCutter::new(
             Arc::new(Vec::new()),
             Some(outstanding.clone()),
+            None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         );
@@ -393,6 +405,7 @@ mod tests {
         let dict = i32_dict_page(metadata.clone(), &[10, 20]);
         let cutter = RangeCutter::new(
             Arc::new(vec![i32_eq_predicate(5)]),
+            None,
             None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),

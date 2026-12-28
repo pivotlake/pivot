@@ -41,5 +41,6 @@ mod empty_projection_scan;
 mod scan;
 pub(crate) use scan::compaction_scan;
 pub use scan::{
-    materialize, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    materialize, table_input, table_input_staged, table_input_with_filter,
+    table_input_with_filter_and_eq_predicates,
 };

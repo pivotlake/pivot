@@ -30,7 +30,8 @@ use crate::types::projection::Projection;
 use crate::types::table::ParquetTable;
 use arrow_array::{ArrayRef, Scalar};
 use crossbeam_deque::{Injector, Steal};
-use dispatch::{Receiver, RootChannelFactory};
+use dispatch::{Receiver, RootChannelFactory, Sender, SharedWorkQueueChannelFactory};
+use planner::catalog::{InitialColumnsFn, StagedReadHandle};
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -132,14 +133,121 @@ pub(crate) fn plain_scan_order(table: &ParquetTable, projection: &Projection) ->
     order
 }
 
-/// The per-node queues of one kind of row group.
-type RowGroupQueues = Arc<Vec<Injector<QueryRowGroupMetadata>>>;
+/// The per-node queues of one kind of row group (storing global row-group indices).
+type RowGroupQueues = Arc<Vec<Injector<usize>>>;
+
+/// Owns the table, projection, and (for staged scans) follow-up request queue
+/// and unfinished row-group counter shared by a scan's [`RowGroupInjector`]s.
+/// For a plain one-pass scan, `initial_columns` is `None` and
+/// `unfinished_row_groups` starts at `0`.
+pub(crate) struct ScanReads {
+    pub(crate) table: Arc<ParquetTable>,
+    pub(crate) projection: Arc<Projection>,
+    requests: SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
+    pub(crate) unfinished_row_groups: Arc<AtomicUsize>,
+    initial_columns: Option<InitialColumnsFn>,
+}
+
+impl ScanReads {
+    pub(crate) fn new(
+        table: Arc<ParquetTable>,
+        projection: Arc<Projection>,
+        requests: SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
+        initial_columns: Option<InitialColumnsFn>,
+    ) -> Arc<Self> {
+        let unfinished = if initial_columns.is_some() {
+            table.row_groups.len()
+        } else {
+            0
+        };
+        Arc::new(Self {
+            table,
+            projection,
+            requests,
+            unfinished_row_groups: Arc::new(AtomicUsize::new(unfinished)),
+            initial_columns,
+        })
+    }
+
+    fn sub_projection(&self, positions: &[usize]) -> Arc<Projection> {
+        if positions.len() == self.projection.indices().len()
+            && positions.iter().enumerate().all(|(i, &p)| i == p)
+        {
+            return self.projection.clone();
+        }
+        Arc::new(Projection::columns_with_extracts(
+            positions
+                .iter()
+                .map(|&p| self.projection.column_indices[p]),
+            positions
+                .iter()
+                .map(|&p| self.projection.extract_at(p).cloned())
+                .collect(),
+        ))
+    }
+
+    /// Projection to read on the first pass of `row_group`, or `None` if a
+    /// staged scan skips it because it has no live rows.
+    fn projection_for(&self, row_group: usize) -> Option<Arc<Projection>> {
+        let Some(initial_columns) = &self.initial_columns else {
+            return Some(self.projection.clone());
+        };
+        let live = self.table.row_groups[row_group].live_rows().max(0) as usize;
+        if live == 0 {
+            self.finish_row_group(row_group);
+            return None;
+        }
+        let positions = initial_columns(row_group, live);
+        Some(self.sub_projection(&positions))
+    }
+
+    fn on_pruned(&self, row_group: usize) {
+        if self.initial_columns.is_some() {
+            self.finish_row_group(row_group);
+        }
+    }
+
+    pub(crate) fn mark_finished(unfinished: &AtomicUsize) {
+        if unfinished.fetch_sub(1, Ordering::AcqRel) == 1 {
+            dispatch::waker::waker_set().notify_all();
+        }
+    }
+}
+
+impl StagedReadHandle for ScanReads {
+    fn row_group_count(&self) -> usize {
+        self.table.row_groups.len()
+    }
+
+    fn request_rows(&self, row_group: usize, columns: &[usize], mut rows: Vec<u32>) {
+        let meta = &self.table.row_groups[row_group];
+        let selection = if rows.len() as i64 == meta.num_rows && meta.deleted_rows.is_none() {
+            RowSelection::All
+        } else {
+            rows.sort_unstable();
+            RowSelection::Indices(rows.into())
+        };
+        let req = QueryRowGroupMetadata::new(
+            &self.table,
+            row_group,
+            selection,
+            self.sub_projection(columns),
+        );
+        let mut sender = self.requests.clone().build_sender();
+        let _ = sender.send(req);
+    }
+
+    fn finish_row_group(&self, _row_group: usize) {
+        Self::mark_finished(&self.unfinished_row_groups);
+    }
+}
 
 /// Factory over the per-NUMA-node queues of one kind of a table's row groups
 /// (split by [`affinity_node`]), producing a [`RowGroupInjector`] receiver for
 /// each worker.
 #[derive(Clone)]
 pub struct RowGroupInjectorFactory {
+    reads: Arc<ScanReads>,
     row_group_queues: RowGroupQueues,
     /// Queues whose row groups are all claimed before any of this factory's
     /// (see [`RowGroupInjector::queues_claimed_first`]).
@@ -226,9 +334,8 @@ impl RowGroupInjectorFactory {
     /// first and the boundary prunes the rest; otherwise decompressed-cache-covered
     /// row groups go first, largest-first within a tie (see
     /// [`plain_scan_order`]).
-    pub fn create_by_expected_need(
-        table: &Arc<ParquetTable>,
-        projection: Projection,
+    pub(crate) fn create_by_expected_need(
+        reads: Arc<ScanReads>,
         filter: Option<RowGroupFilter>,
         scan_order: Option<ScanOrder>,
         node_count: usize,
@@ -238,32 +345,25 @@ impl RowGroupInjectorFactory {
         let io_row_group_queues: RowGroupQueues =
             Arc::new((0..node_count).map(|_| Injector::new()).collect());
         let order = match &scan_order {
-            Some(order) => steal_order(table, order),
-            None => plain_scan_order(table, &projection),
+            Some(order) => steal_order(&reads.table, order),
+            None => plain_scan_order(&reads.table, &reads.projection),
         };
-        let projection = Arc::new(projection);
-        let row_groups: Vec<QueryRowGroupMetadata> = order
-            .iter()
-            .map(|&idx| {
-                QueryRowGroupMetadata::new(table, idx, RowSelection::All, projection.clone())
-            })
-            .collect();
         let speculation = scan_order.map(|_| {
             Arc::new(SpeculationGate {
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 admitted_claims: AtomicUsize::new(0),
-                remaining: AtomicUsize::new(row_groups.len()),
+                remaining: AtomicUsize::new(order.len()),
             })
         });
-        for row_group in row_groups {
-            let metadata = row_group.get_metadata();
+        for idx in order {
+            let metadata = &reads.table.row_groups[idx];
             let node = affinity_node(metadata, node_count);
             let is_expected_in_memory =
                 metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0;
             if is_expected_in_memory {
-                in_memory_queues[node].push(row_group);
+                in_memory_queues[node].push(idx);
             } else {
-                io_row_group_queues[node].push(row_group);
+                io_row_group_queues[node].push(idx);
             }
         }
         // In a Top-N scan no row group expected to need a read is claimed
@@ -272,6 +372,7 @@ impl RowGroupInjectorFactory {
         // before it has tightened is read for nothing.
         let queues_claimed_first = speculation.is_some().then(|| in_memory_queues.clone());
         let in_memory_row_groups = Self {
+            reads: reads.clone(),
             row_group_queues: in_memory_queues,
             queues_claimed_first: None,
             filter: filter.clone(),
@@ -279,6 +380,7 @@ impl RowGroupInjectorFactory {
         };
         let outstanding = speculation.as_ref().map(|gate| gate.outstanding.clone());
         let io_row_groups = Self {
+            reads,
             row_group_queues: io_row_group_queues,
             queues_claimed_first,
             filter,
@@ -296,6 +398,7 @@ impl RootChannelFactory<QueryRowGroupMetadata> for RowGroupInjectorFactory {
     /// feeds and reports as.
     fn build(self, context: &dispatch::OperatorBuildContext) -> Self::Receiver {
         RowGroupInjector {
+            reads: self.reads,
             numa_node_idx: dispatch::worker::current_node(),
             row_group_queues: self.row_group_queues,
             queues_claimed_first: self.queues_claimed_first,
@@ -310,6 +413,7 @@ impl RootChannelFactory<QueryRowGroupMetadata> for RowGroupInjectorFactory {
 /// queues: its own node's queue on the hot path, other nodes' queues only
 /// when its own runs dry.
 pub struct RowGroupInjector {
+    reads: Arc<ScanReads>,
     row_group_queues: RowGroupQueues,
     /// Queues that must be empty before this injector hands a row group out.
     /// A receiver that returns nothing has not said its queue is empty (the
@@ -329,6 +433,7 @@ pub struct RowGroupInjector {
 impl Receiver<QueryRowGroupMetadata> for RowGroupInjector {
     fn is_empty(&self) -> bool {
         self.row_group_queues.iter().all(|queue| queue.is_empty())
+            && self.reads.unfinished_row_groups.load(Ordering::Acquire) == 0
     }
 
     /// Pull eagerly from this node's own queue. The injector is the *only*
@@ -438,21 +543,30 @@ impl RowGroupInjector {
     /// row-group filter proves it holds no matching row.
     fn admit_unless_pruned(
         &self,
-        row_group: QueryRowGroupMetadata,
+        row_group_idx: usize,
         ticket: SpeculationTicket<'_>,
     ) -> Option<QueryRowGroupMetadata> {
         if let Some(gate) = &self.speculation {
             gate.note_claimed();
         }
+        let meta = &self.reads.table.row_groups[row_group_idx];
         if let Some(filter) = &self.filter
-            && !filter(row_group.get_metadata())
+            && !filter(meta)
         {
             self.custom_stat_sender
                 .report(ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER, || {
-                    row_group.row_group_metadata.describe_for_live_stats()
+                    meta.describe_for_live_stats()
                 });
+            self.reads.on_pruned(row_group_idx);
             return None;
         }
+        let projection = self.reads.projection_for(row_group_idx)?;
+        let row_group = QueryRowGroupMetadata::new(
+            &self.reads.table,
+            row_group_idx,
+            RowSelection::All,
+            projection,
+        );
         if let SpeculationTicket::Reserved(gate) = &ticket {
             // The ticket becomes the claim's outstanding count (released when
             // the row group is decoded). While throttled the

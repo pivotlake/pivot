@@ -193,7 +193,7 @@ impl Input {
     /// the sealed build set does not hold dies here, before any other operator
     /// sees it. Until the producing join's build seals, the slot is unarmed
     /// and every row passes, so the filter is never a correctness event.
-    fn attach_key_bitset_filters(
+    pub(crate) fn attach_key_bitset_filters(
         &self,
         mut scan: RecordBatchOperatorSpec,
         slots: &mut RuntimeFilterSlots,

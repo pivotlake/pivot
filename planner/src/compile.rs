@@ -332,6 +332,16 @@ impl PlanNode {
             return Ok(spec);
         }
 
+        // Peephole: fuse `Filter` directly above a scan that supports staged
+        // column reads, so filter columns are fetched first and remaining
+        // columns only for the rows that pass—evaluating each condition once.
+        if let crate::Operator::Filter(filter) = &self.operator
+            && let Some(spec) =
+                filter.try_compile_staged(&self.inputs, dispatcher, slots, plan_node_id)?
+        {
+            return Ok(spec);
+        }
+
         // EXPLAIN renders its (already-optimized) child plan as text and emits
         // that. The child is formatted here, not compiled, so the explained
         // query never runs. This must happen before the input-compile loop below.

@@ -22,6 +22,7 @@ parquet-variant-compute = { workspace = true }
 parquet-variant-json = { workspace = true }
 duckdb-planner = { workspace = true }
 dispatch = { workspace = true }
+crossbeam-queue = { workspace = true }
 # A text-format COPY travels as refcounted byte chunks of whole rows, cut at
 # newlines with `memchr`.
 bytes = { workspace = true }
