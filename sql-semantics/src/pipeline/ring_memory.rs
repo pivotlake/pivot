@@ -136,6 +136,77 @@ impl<T: Copy> RingVec<T> {
     }
 }
 
+/// A list of values that are all next to each other in memory, so that code can use many of
+/// them at once.
+#[verifier::external_body]
+#[verifier::reject_recursive_types(T)]
+pub struct RingArray<T: Copy> {
+    values: SlabColumn<T>,
+}
+
+impl<T: Copy> View for RingArray<T> {
+    type V = Seq<T>;
+
+    uninterp spec fn view(&self) -> Seq<T>;
+}
+
+impl<T: Copy> RingArray<T> {
+    /// How many values there is room for.
+    pub uninterp spec fn capacity(&self) -> nat;
+
+    /// Fails if a buffer of the ring does not have room for that many values.
+    #[verifier::external_body]
+    pub fn with_capacity(allocator: &mut SlabAllocator, capacity: usize) -> (result: Result<
+        Self,
+        UnaryError,
+    >)
+        ensures
+            result matches Ok(array) ==> {
+                &&& array@ == Seq::<T>::empty()
+                &&& array.capacity() == capacity
+            },
+    {
+            if capacity > BUFFER_SIZE / size_of::<T>() {
+                return Err(create_error("a list is longer than a buffer of the ring"));
+            }
+            Ok(RingArray { values: SlabColumn::with_capacity(allocator, capacity) })
+    }
+
+    #[verifier::external_body]
+    #[inline(always)]
+    pub fn push(&mut self, value: T)
+        requires
+            old(self)@.len() < old(self).capacity(),
+        ensures
+            final(self)@ == old(self)@.push(value),
+            final(self).capacity() == old(self).capacity(),
+    {
+        self.values.push(value)
+    }
+
+    /// Adds all `values` to the end.
+    #[verifier::external_body]
+    #[inline]
+    pub fn extend_from_slice(&mut self, values: &[T])
+        requires
+            old(self)@.len() + values.len() <= old(self).capacity(),
+        ensures
+            final(self)@ == old(self)@ + values@,
+            final(self).capacity() == old(self).capacity(),
+    {
+        self.values.spare_mut(values.len()).copy_from_slice(values)
+    }
+
+    #[verifier::external_body]
+    #[inline(always)]
+    pub fn as_slice(&self) -> (values: &[T])
+        ensures
+            values@ == self@,
+    {
+        self.values.as_slice()
+    }
+}
+
 /// A growing list of texts, or of other bytes.
 #[verifier::external_body]
 pub struct RingTexts {

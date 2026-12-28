@@ -1,7 +1,7 @@
 //! Keeps values and texts in the memory of the ring.
 
 use dispatch::memory::init_test_free_pool;
-use sql_semantics::pipeline::ring_memory::{RingTexts, RingVec, SlabAllocator};
+use sql_semantics::pipeline::ring_memory::{RingArray, RingTexts, RingVec, SlabAllocator};
 
 #[test]
 fn a_list_has_what_was_put_in_after_growing() {
@@ -46,6 +46,22 @@ fn an_emptied_list_starts_over() {
     list.push(&mut allocator, 'b');
 
     assert_eq!((list.len(), list.get(0)), (1, 'b'));
+}
+
+#[test]
+fn an_array_has_its_values_next_to_each_other() {
+    init_test_free_pool(4);
+    let mut allocator = SlabAllocator::new(false);
+    let largest = (2 << 20) / 4;
+    let values: Vec<u32> = (0..largest as u32).collect();
+
+    let mut array = RingArray::with_capacity(&mut allocator, largest).unwrap();
+    array.push(values[0]);
+    array.extend_from_slice(&values[1..]);
+    let too_long = RingArray::<u32>::with_capacity(&mut allocator, largest + 1);
+
+    assert_eq!(array.as_slice(), values);
+    assert!(too_long.is_err());
 }
 
 #[test]

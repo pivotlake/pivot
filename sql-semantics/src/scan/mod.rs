@@ -7,8 +7,9 @@
 //!   where an operator sends one.
 //! - `scan_operators` has the operators that turn what comes back into batches.
 //! - `stored_pages` is for an operator that decodes the pages itself, and `page_encoding` says
-//!   what their bytes mean.
+//!   what their bytes mean. `decoding` reads them.
 
+pub mod decoding;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod page_encoding;
 #[cfg_attr(verus_only, verus::trusted)]
