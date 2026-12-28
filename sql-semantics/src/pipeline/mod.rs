@@ -5,7 +5,7 @@
 //!   types that they can have. `nested_column` reads structs, lists and maps.
 //! - `column_type` says which values the columns of each type can have, and `stored_integer`
 //!   which integers Arrow holds for them.
-//! - `extract` reads what a variant has at a path.
+//! - `extract` reads what a variant has at a path, and creates variants.
 //! - `bytes` hashes and compares texts, and reads numbers from bytes.
 //! - `operator` says what an operator of dispatch has to do to be proved. `collected_items` is
 //!   for an operator that uses another one.

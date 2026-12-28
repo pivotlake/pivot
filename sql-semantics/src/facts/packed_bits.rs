@@ -1,0 +1,185 @@
+//! Where the bits of a number are in the bytes of a page.
+
+use crate::pipeline::bytes::number_of;
+use vstd::arithmetic::div_mod::{
+    lemma_breakdown, lemma_div_denominator, lemma_div_multiples_vanish_fancy,
+    lemma_hoist_over_denominator, lemma_mod_multiples_vanish,
+};
+use vstd::arithmetic::mul::{lemma_mul_is_associative, lemma_mul_is_commutative};
+use vstd::arithmetic::power2::{lemma_pow2_adds, lemma_pow2_pos, lemma2_to64, pow2};
+use vstd::bits::{lemma_u64_low_bits_mask_is_mod, lemma_u64_shr_is_div, low_bits_mask};
+use vstd::prelude::*;
+
+verus! {
+
+pub proof fn number_is_bounded(bytes: Seq<u8>)
+    ensures
+        number_of(bytes) < pow2(8 * bytes.len()),
+    decreases bytes.len(),
+{
+    lemma2_to64();
+    if bytes.len() > 0 {
+        let rest = bytes.drop_first();
+        number_is_bounded(rest);
+        lemma_pow2_adds(8, 8 * rest.len());
+        assert(8 + 8 * rest.len() == 8 * bytes.len());
+    }
+}
+
+/// The bytes after the first `count` are the more significant part of the number.
+pub proof fn number_of_two_parts(bytes: Seq<u8>, count: nat)
+    requires
+        count <= bytes.len(),
+    ensures
+        number_of(bytes) == number_of(bytes.take(count as int)) + pow2(8 * count) * number_of(
+            bytes.skip(count as int),
+        ),
+    decreases count,
+{
+    lemma2_to64();
+    if count == 0 {
+        assert(bytes.skip(0) =~= bytes);
+        assert(number_of(bytes.take(0)) == 0);
+        assert(pow2(8 * count) * number_of(bytes) == number_of(bytes)) by {
+            assert(8 * count == 0);
+        }
+    } else {
+        let rest = bytes.drop_first();
+        let fewer = (count - 1) as nat;
+        number_of_two_parts(rest, fewer);
+        let first = bytes.take(count as int);
+        assert(first.drop_first() =~= rest.take(fewer as int));
+        assert(bytes.skip(count as int) =~= rest.skip(fewer as int));
+        let last = number_of(bytes.skip(count as int)) as int;
+        lemma_pow2_adds(8, 8 * fewer);
+        assert(8 + 8 * fewer == 8 * count);
+        lemma_mul_is_associative(256, pow2(8 * fewer) as int, last);
+        assert(number_of(first) == bytes[0] + 256 * number_of(first.drop_first()));
+        assert(pow2(8 * count) * last == 256 * (pow2(8 * fewer) * last));
+    }
+}
+
+/// Leaving out bytes at the start is a division.
+pub proof fn number_after(bytes: Seq<u8>, count: nat)
+    requires
+        count <= bytes.len(),
+    ensures
+        number_of(bytes) / pow2(8 * count) == number_of(bytes.skip(count as int)),
+{
+    let first = bytes.take(count as int);
+    number_of_two_parts(bytes, count);
+    number_is_bounded(first);
+    lemma_div_multiples_vanish_fancy(
+        number_of(bytes.skip(count as int)) as int,
+        number_of(first) as int,
+        pow2(8 * count) as int,
+    );
+}
+
+/// The number that the `width` bits from `first_bit` on are.
+pub open spec fn number_at_bit(bytes: Seq<u8>, first_bit: nat, width: nat) -> nat {
+    number_of(bytes) / pow2(first_bit) % pow2(width)
+}
+
+/// A number is a part with its lowest bits, and one with the others.
+pub proof fn number_has_two_parts(bytes: Seq<u8>, first_bit: nat, low_width: nat, high_width: nat)
+    ensures
+        number_at_bit(bytes, first_bit, low_width + high_width) == number_at_bit(
+            bytes,
+            first_bit,
+            low_width,
+        ) + pow2(low_width) * number_at_bit(bytes, first_bit + low_width, high_width),
+{
+    let shifted = number_of(bytes) / pow2(first_bit);
+    lemma_pow2_pos(first_bit);
+    lemma_pow2_pos(low_width);
+    lemma_pow2_pos(high_width);
+    lemma_pow2_adds(low_width, high_width);
+    lemma_pow2_adds(first_bit, low_width);
+    lemma_breakdown(shifted as int, pow2(low_width) as int, pow2(high_width) as int);
+    lemma_div_denominator(
+        number_of(bytes) as int,
+        pow2(first_bit) as int,
+        pow2(low_width) as int,
+    );
+}
+
+/// It takes the bytes from the one with the first bit on to read a number, and 8 of them are
+/// enough for up to 57 bits.
+pub proof fn number_is_in_window(
+    bytes: Seq<u8>,
+    width: nat,
+    first_bit: nat,
+    start: nat,
+    window: Seq<u8>,
+)
+    requires
+        width <= 57,
+        start == first_bit / 8,
+        start <= bytes.len(),
+        window == bytes.subrange(
+            start as int,
+            if start + 8 <= bytes.len() {
+                start + 8int
+            } else {
+                bytes.len() as int
+            },
+        ),
+    ensures
+        number_at_bit(bytes, first_bit, width) == number_of(window) / pow2(first_bit % 8) % pow2(
+            width,
+        ),
+{
+    let skipped = first_bit % 8;
+    let rest = bytes.skip(start as int);
+    lemma_pow2_pos(8 * start);
+    lemma_pow2_pos(skipped);
+    lemma_pow2_pos(width);
+    number_after(bytes, start);
+    lemma_pow2_adds(8 * start, skipped);
+    lemma_div_denominator(
+        number_of(bytes) as int,
+        pow2(8 * start) as int,
+        pow2(skipped) as int,
+    );
+    assert(8 * start + skipped == first_bit);
+    if start + 8 <= bytes.len() {
+        assert(window =~= rest.take(8));
+        number_of_two_parts(rest, 8);
+        let low = number_of(window) as int;
+        let high = number_of(rest.skip(8)) as int;
+        // The bits above the window start `above` places after those of the number.
+        let above = (64 - skipped - width) as nat;
+        lemma_pow2_adds(width, above);
+        lemma_pow2_adds(skipped, width + above);
+        let factor = pow2(width) * pow2(above);
+        lemma_mul_is_associative(pow2(skipped) as int, factor as int, high);
+        lemma_mul_is_commutative(pow2(skipped) as int, factor * high);
+        lemma_hoist_over_denominator(low, factor * high, pow2(skipped));
+        lemma_mul_is_associative(pow2(width) as int, pow2(above) as int, high);
+        lemma_mod_multiples_vanish(
+            pow2(above) * high,
+            low / pow2(skipped) as int,
+            pow2(width) as int,
+        );
+    } else {
+        assert(window =~= rest);
+    }
+}
+
+/// How a processor takes the bits out.
+pub proof fn bits_are_shifted_out(number: u64, shift: u64, width: nat)
+    requires
+        shift < 64,
+        width < 64,
+    ensures
+        (number >> shift) & (low_bits_mask(width) as u64) == number as nat / pow2(shift as nat)
+            % pow2(width),
+{
+    lemma_u64_shr_is_div(number, shift);
+    lemma_u64_low_bits_mask_is_mod(number >> shift, width);
+    vstd::arithmetic::power2::lemma_pow2_strictly_increases(width, 64);
+    lemma2_to64();
+}
+
+} // verus!

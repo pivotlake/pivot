@@ -1,0 +1,406 @@
+//! Decodes pages with an operator that reads their bytes itself. The proof of it is about what
+//! `page_encoding` says that the bytes mean, so these compare the rows with those of pivot's scan.
+
+mod common;
+
+use arrow_array::{
+    ArrayRef, Float32Array, Float64Array, Int64Array, RecordBatch, StringViewArray, UInt32Array,
+};
+use arrow_cast::cast;
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_select::take::take_record_batch;
+use common::decoded_tables::{cut_ranges, read_selected_rows, scan_table};
+use common::{sort_rows, write_table_with, write_table_with_pivot};
+use dispatch::{Dispatch, Projection, copy_out};
+use parquet::basic::{Compression, Encoding};
+use parquet::file::properties::WriterPropertiesBuilder;
+use parquet_engine::{PageBytes, ParquetTable, RowSelection, StoredPage};
+use planner::types::Type;
+use sql_semantics::examples::read_pages::table::read_table;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const ROW_COUNT: usize = 50_000;
+
+/// A column of each type that is stored one value at a time, with its type. They have up to
+/// `value_count` different values. Without `has_nulls`, no value can be missing.
+fn create_columns(value_count: usize, has_nulls: bool) -> (RecordBatch, Vec<Type>) {
+    // Has rows where every third value is missing, and longer stretches with all or none.
+    let is_missing = |row: usize| match row / 9_000 {
+        1 => true,
+        2 => false,
+        _ => row.is_multiple_of(3),
+    };
+    let values = || {
+        (0..ROW_COUNT).map(|row| {
+            let value = (row * 7_919 % value_count) as i64;
+            (!has_nulls || !is_missing(row)).then_some(value)
+        })
+    };
+    let from_integers = |data_type: DataType, convert: fn(i64) -> i64| {
+        let integers: ArrayRef = Arc::new(Int64Array::from_iter(
+            values().map(|value| value.map(convert)),
+        ));
+        cast(&integers, &data_type).unwrap()
+    };
+    let days: fn(i64) -> i64 = |value| value - 20_000;
+    let days = cast(&from_integers(DataType::Int32, days), &DataType::Date32).unwrap();
+    let singles = values().map(|value| value.map(|value| value as f32 * -0.37));
+    let doubles = values().map(|value| value.map(|value| (value as f64 - 1.0).ln()));
+    let texts =
+        values().map(|value| value.map(|value| format!("{value} ").repeat(value as usize % 7)));
+    let decimal = |precision, scale| Type::Decimal { precision, scale };
+    let microseconds = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+
+    let columns: Vec<(Type, ArrayRef)> = vec![
+        (
+            Type::Boolean,
+            from_integers(DataType::Boolean, |value| value % 2),
+        ),
+        (
+            Type::Int8,
+            from_integers(DataType::Int8, |value| value % 256 - 128),
+        ),
+        (
+            Type::Int16,
+            from_integers(DataType::Int16, |value| value - 32_768),
+        ),
+        (
+            Type::Int32,
+            from_integers(DataType::Int32, |value| (value - 1) * 40_003),
+        ),
+        (
+            Type::Int64,
+            from_integers(DataType::Int64, |value| (value - 1) * 100_000_000_003),
+        ),
+        (
+            Type::UInt8,
+            from_integers(DataType::UInt8, |value| value % 256),
+        ),
+        (
+            Type::UInt16,
+            from_integers(DataType::UInt16, |value| value + 20_000),
+        ),
+        (
+            Type::UInt32,
+            from_integers(DataType::UInt32, |value| value * 100_003),
+        ),
+        (
+            Type::UInt64,
+            from_integers(DataType::UInt64, |value| value * 200_000_000_003),
+        ),
+        (Type::Float32, Arc::new(Float32Array::from_iter(singles))),
+        (Type::Float64, Arc::new(Float64Array::from_iter(doubles))),
+        (Type::Date, days),
+        (
+            Type::Timestamp,
+            from_integers(microseconds, |value| (value - 1) * 1_000_000_007),
+        ),
+        (
+            Type::TimestampTz,
+            from_integers(utc, |value| (value - 1) * 1_000_000_007),
+        ),
+        (
+            decimal(7, 2),
+            from_integers(DataType::Decimal128(7, 2), |value| value - 1),
+        ),
+        (
+            decimal(15, 4),
+            from_integers(DataType::Decimal128(15, 4), |value| (value - 1) * 1_000_003),
+        ),
+        (
+            decimal(30, 5),
+            from_integers(DataType::Decimal128(30, 5), |value| {
+                (value - 1) * 100_000_000_003
+            }),
+        ),
+        (
+            Type::Int128,
+            from_integers(DataType::Decimal128(38, 0), |value| {
+                (value - 1) * 100_000_000_003
+            }),
+        ),
+        (Type::Utf8, Arc::new(StringViewArray::from_iter(texts))),
+    ];
+    create_batch(columns, has_nulls)
+}
+
+/// A batch with these columns, after one that numbers the rows.
+fn create_batch(columns: Vec<(Type, ArrayRef)>, has_nulls: bool) -> (RecordBatch, Vec<Type>) {
+    let numbers = Int64Array::from_iter_values(0..columns[0].1.len() as i64);
+    let numbered = (Type::Int64, Arc::new(numbers) as ArrayRef);
+    let (types, arrays): (Vec<_>, Vec<_>) = [vec![numbered], columns].concat().into_iter().unzip();
+    let fields = arrays.iter().enumerate().map(|(i, array)| {
+        let can_be_null = has_nulls && i > 0;
+        Field::new(
+            format!("column {i}"),
+            array.data_type().clone(),
+            can_be_null,
+        )
+    });
+    let schema = Schema::new(Vec::from_iter(fields));
+    (
+        RecordBatch::try_new(Arc::new(schema), arrays).unwrap(),
+        types,
+    )
+}
+
+/// What the pages of each column have their values in.
+fn list_encodings(
+    dispatch: &Dispatch,
+    table: &Arc<ParquetTable>,
+    types: &[Type],
+) -> Vec<BTreeSet<&'static str>> {
+    let columns = Projection::columns(0..types.len());
+    let ranges = cut_ranges(dispatch, table, &columns, &RowSelection::All);
+    let column_count = types.len();
+    let encodings = ranges.map_each(move |range| {
+        let encodings = (0..column_count).map(|column| {
+            let pages = range.stored_column(column).unwrap().pages().iter();
+            let encodings = pages.map(|page| match page.bytes() {
+                PageBytes::Plain(_) => "plain",
+                PageBytes::Dictionary(_) => "dictionary",
+                PageBytes::DeltaBinaryPacked(_) => "differences",
+                PageBytes::DeltaLengthByteArray(_) => "lengths and texts",
+                PageBytes::Rle(_) => "runs",
+                PageBytes::OtherEncoding => "other",
+                PageBytes::Skipped => "skipped",
+            });
+            BTreeSet::from_iter(encodings)
+        });
+        Ok(Vec::from_iter(encodings))
+    });
+    let mut all = vec![BTreeSet::new(); types.len()];
+    for of_range in encodings.collect().unwrap() {
+        for (all, encodings) in all.iter_mut().zip(of_range) {
+            all.extend(encodings);
+        }
+    }
+    all
+}
+
+/// Asserts that `read` has the rows of `expected`, whose columns can have other names.
+fn assert_same_columns(read: &[RecordBatch], expected: &RecordBatch) {
+    let read = sort_rows(read);
+    assert_eq!(read.num_columns(), expected.num_columns());
+    for (i, (column, expected)) in read.columns().iter().zip(expected.columns()).enumerate() {
+        assert!(
+            column == expected,
+            "column {i} is {column:?} and not {expected:?}"
+        );
+    }
+}
+
+/// Asserts that the operator reads the same rows of a table as pivot's scan.
+fn assert_reads_table(dispatch: &Dispatch, table: &Arc<ParquetTable>, types: &[Type]) {
+    let columns = Projection::columns(0..types.len());
+    let read = read_selected_rows(dispatch, table, &columns, types, &RowSelection::All);
+    let scanned = scan_table(dispatch, table, &columns).unwrap();
+    assert_same_columns(&read.unwrap(), &sort_rows(&scanned));
+}
+
+/// Writes columns of every type, and asserts that they are read.
+fn assert_reads_columns(
+    value_count: usize,
+    has_nulls: bool,
+    change: fn(WriterPropertiesBuilder) -> WriterPropertiesBuilder,
+) {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let (rows, types) = create_columns(value_count, has_nulls);
+    let (_directory, table) = write_table_with(&dispatch, &rows, change);
+
+    assert_reads_table(&dispatch, &table, &types);
+
+    dispatch.exit();
+}
+
+#[test]
+fn reads_plain_pages() {
+    for has_nulls in [false, true] {
+        assert_reads_columns(20_000, has_nulls, |properties| {
+            properties.set_dictionary_enabled(false)
+        });
+    }
+}
+
+#[test]
+fn reads_dictionary_pages() {
+    for value_count in [1, 2, 300, 5_000] {
+        for has_nulls in [false, true] {
+            assert_reads_columns(value_count, has_nulls, |properties| properties);
+        }
+    }
+}
+
+/// A column goes on with plain pages when its dictionary got too long.
+#[test]
+fn reads_columns_that_have_both() {
+    assert_reads_columns(20_000, true, |properties| {
+        properties.set_dictionary_page_size_limit(10_000)
+    });
+}
+
+/// The columns of the types that can be stored in it have the encoding.
+fn set_encoding(
+    properties: WriterPropertiesBuilder,
+    columns: impl IntoIterator<Item = usize>,
+    encoding: Encoding,
+) -> WriterPropertiesBuilder {
+    columns
+        .into_iter()
+        .fold(properties, |properties, column: usize| {
+            properties.set_column_encoding(format!("column {column}").into(), encoding)
+        })
+}
+
+#[test]
+fn reads_pages_with_differences_and_runs() {
+    for value_count in [1, 300, 20_000] {
+        for has_nulls in [false, true] {
+            assert_reads_columns(value_count, has_nulls, |properties| {
+                let properties = properties.set_dictionary_enabled(false);
+                let properties = set_encoding(properties, [1], Encoding::RLE);
+                let integers = (2..=9).chain(12..=16);
+                let properties = set_encoding(properties, integers, Encoding::DELTA_BINARY_PACKED);
+                set_encoding(properties, [19], Encoding::DELTA_LENGTH_BYTE_ARRAY)
+            });
+        }
+    }
+}
+
+/// Numbers whose differences take each number of bits up to 64.
+#[test]
+fn reads_differences_of_any_size() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let numbers = (0..ROW_COUNT).map(|row| {
+        let largest = u64::MAX.unbounded_shr((row / 700 % 65) as u32) as i64;
+        largest.wrapping_mul(row as i64 * 7_919 % 5)
+    });
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(numbers));
+    let (rows, types) = create_batch(vec![(Type::Int64, numbers)], false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        let properties = properties.set_dictionary_enabled(false);
+        set_encoding(properties, [0, 1], Encoding::DELTA_BINARY_PACKED)
+    });
+
+    assert_reads_table(&dispatch, &table, &types);
+
+    dispatch.exit();
+}
+
+#[test]
+fn reads_tables_that_pivot_wrote() {
+    let dispatch = Dispatch::spin_up(4, 1024, None);
+    let mut encodings = BTreeSet::new();
+
+    for value_count in [300, 20_000] {
+        for has_nulls in [false, true] {
+            let (rows, types) = create_columns(value_count, has_nulls);
+            let (_directory, table) = write_table_with_pivot(&dispatch, &rows);
+            assert_reads_table(&dispatch, &table, &types);
+            encodings.extend(
+                list_encodings(&dispatch, &table, &types)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    dispatch.exit();
+
+    let expected = ["dictionary", "differences", "lengths and texts", "plain"];
+    assert_eq!(Vec::from_iter(encodings), expected);
+}
+
+/// Pivot's scan does not read these texts either.
+#[test]
+fn fails_for_an_encoding_that_pivot_does_not_read() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let texts = StringViewArray::from_iter_values((0..100).map(|row| format!("text {row}")));
+    let (rows, types) = create_batch(vec![(Type::Utf8, Arc::new(texts))], false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        let properties = properties.set_dictionary_enabled(false);
+        set_encoding(properties, [1], Encoding::DELTA_BYTE_ARRAY)
+    });
+
+    let columns = Projection::columns([0, 1]);
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &RowSelection::All);
+    dispatch.exit();
+
+    assert!(read.is_err());
+}
+
+#[test]
+fn reads_the_selected_rows() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let (rows, types) = create_columns(300, true);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
+    let columns = Projection::columns(0..types.len());
+    let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+    let every_seventh = Vec::from_iter((3..ROW_COUNT as u32).step_by(7));
+
+    let range = RowSelection::Range(6_500..30_001);
+    let in_range = read_selected_rows(&dispatch, &table, &columns, &types, &range);
+    let indices = RowSelection::Indices(every_seventh.clone().into());
+    let at_indices = read_selected_rows(&dispatch, &table, &columns, &types, &indices);
+    dispatch.exit();
+
+    let expected = scanned.slice(6_500, 30_001 - 6_500);
+    assert_same_columns(&in_range.unwrap(), &expected);
+    let expected = take_record_batch(&scanned, &UInt32Array::from(every_seventh)).unwrap();
+    assert_same_columns(&at_indices.unwrap(), &expected);
+}
+
+/// The columns are not in the order that they have in the table, and one is there twice.
+#[test]
+fn reads_all_rows_of_a_table() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let (rows, types) = create_columns(300, true);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
+    let columns = vec![0, 19, 5, 13, 5];
+    let read_types = columns.iter().map(|&column: &usize| types[column].clone());
+
+    let batches = read_table(
+        dispatch.dispatcher(),
+        &table,
+        columns.clone(),
+        read_types.collect(),
+    );
+    let read = batches.map_each(|batch| copy_out(&batch)).collect();
+    let scanned = scan_table(&dispatch, &table, &Projection::columns(columns)).unwrap();
+    dispatch.exit();
+
+    assert_same_columns(&read.unwrap(), &sort_rows(&scanned));
+}
+
+/// A page is split where a buffer of the ring ends that the file was read into.
+#[test]
+fn reads_pages_that_are_split_over_buffers() {
+    static SPLIT_PAGES: AtomicUsize = AtomicUsize::new(0);
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let texts = (0..ROW_COUNT).map(|row| format!("{row} ").repeat(row % 50));
+    let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
+    let (rows, types) = create_batch(vec![(Type::Utf8, texts)], false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        properties
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::UNCOMPRESSED)
+    });
+
+    assert_reads_table(&dispatch, &table, &types);
+    let columns = Projection::columns([0, 1]);
+    let ranges = cut_ranges(&dispatch, &table, &columns, &RowSelection::All);
+    let counted = ranges.map_each(|range| {
+        let pages = range.stored_column(1).unwrap().pages();
+        let is_split = |page: &&Arc<StoredPage>| {
+            matches!(page.bytes(), PageBytes::Plain(buffers) if buffers.len() > 1)
+        };
+        SPLIT_PAGES.fetch_add(pages.iter().filter(is_split).count(), Ordering::Relaxed);
+        Ok(())
+    });
+    counted.collect().unwrap();
+    dispatch.exit();
+
+    assert!(SPLIT_PAGES.load(Ordering::Relaxed) > 0);
+}
