@@ -11,7 +11,8 @@ use arrow_schema::{DataType, Field, Schema};
 
 use common::*;
 use dispatch::{
-    Distinct, IntKeyExtractor, JoinKind, JoinSpec, RecordBatchOperatorSpec, values_input,
+    Distinct, IntKeyExtractor, JoinKind, JoinSpec, NoKeyConfig, RecordBatchOperatorSpec,
+    values_input,
 };
 
 fn int64_batch(values: &[i64]) -> RecordBatch {
@@ -43,7 +44,12 @@ fn distinct_emits_each_key_once() {
 
     let results = values_input(&d, batches)
         .record_batches()
-        .group_by_aggregate::<IntKeyExtractor<Int64Type>, Distinct>(vec![0], Vec::new(), None, ())
+        .group_by_aggregate::<IntKeyExtractor<Int64Type>, Distinct>(
+            vec![0],
+            Vec::new(),
+            None,
+            NoKeyConfig,
+        )
         .collect()
         .unwrap();
 
@@ -64,7 +70,12 @@ fn distinct_of_a_shared_producer_feeds_the_join_back() {
     let batches = vec![int64_batch(&[1, 2, 2, 3]), int64_batch(&[3, 3, 4])];
     let definition = values_input(&d, batches).record_batches();
     let deduplicated = RecordBatchOperatorSpec::cte_scan(&d, OUTER)
-        .group_by_aggregate::<IntKeyExtractor<Int64Type>, Distinct>(vec![0], Vec::new(), None, ());
+        .group_by_aggregate::<IntKeyExtractor<Int64Type>, Distinct>(
+            vec![0],
+            Vec::new(),
+            None,
+            NoKeyConfig,
+        );
 
     let results = RecordBatchOperatorSpec::cte_scan(&d, DELIM)
         .join(

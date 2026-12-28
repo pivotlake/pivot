@@ -20,14 +20,14 @@
 //! `S` is the [`SeenMask`] storage. A tracking (`u8`) instantiation appends one
 //! extra cell to every stored run holding the per-slot seen bits (an `A`-width
 //! cell, so up to 64 slots track), and its fold paths check row validity via
-//! the reader's side nulls array. The untracked (`()`) instantiation stores and
+//! the reader's side nulls array. The untracked ([`NoSeenMask`]) instantiation stores and
 //! executes exactly the mask-less layout and loops.
 
 use super::super::cell::{F64Cell, IntCell, StringCell, WideCell};
 use super::super::{
     AggregationSlot, AggregationValue, ArityBody, SharedContext, StoredValue, ValueColumnBuilder,
 };
-use super::SeenMask;
+use super::{NoSeenMask, SeenMask};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 mod operations;
 mod readers;
@@ -50,7 +50,7 @@ use std::sync::Arc;
 pub struct Dynamic<
     A: IntCell + StringCell + F64Cell + WideCell = i64,
     const ONLY_ADDITIVE: bool = false,
-    S: SeenMask = (),
+    S: SeenMask = NoSeenMask,
 >(std::marker::PhantomData<S>, [A]);
 
 /// Owned handle to a dynamic aggregation value copied into the value arena.

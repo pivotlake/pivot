@@ -82,7 +82,7 @@ use dispatch::memory::SlabAllocator;
 use dispatch::{
     AggregationKind, AggregationSlot, Compiled, Contains, CountSlot, DataFlowDispatcher, Dispatch,
     Distinct, Dynamic, GroupLimit, IntKeyExtractor, IntPairKeyExtractor, IntStrKeyExtractor,
-    OrderBy, RecordBatchOperatorSpec, RowKeyExtractor, RowKeySchema, RowSelection,
+    NoKeyConfig, OrderBy, RecordBatchOperatorSpec, RowKeyExtractor, RowKeySchema, RowSelection,
     SelectionScratch, StringKeyExtractor, SumSlot, collect_selected_indices, memory_ctx,
     values_input,
 };
@@ -449,7 +449,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         },
@@ -483,7 +483,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
         },
     );
@@ -516,7 +516,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         },
@@ -552,7 +552,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         },
@@ -588,7 +588,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         },
@@ -637,7 +637,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         },
@@ -693,7 +693,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                         limit: 10,
                         with_ties: false,
                     }),
-                    (),
+                    NoKeyConfig,
                 )
             },
         );
@@ -756,7 +756,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                         vec![0, 1],
                         slots.clone(),
                         Some(GroupLimit::TopK { slot: 0, limit: 10, with_ties: false }),
-                        (),
+                        NoKeyConfig,
                     )
             },
         );
@@ -793,7 +793,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                 vec![0, 1],
                 Vec::new(),
                 None,
-                (),
+                NoKeyConfig,
             )
             .group_by_aggregate::<IntKeyExtractor<Int32Type>, Compiled<(CountSlot,)>>(
                 vec![0],
@@ -803,7 +803,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         },
@@ -856,7 +856,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                 vec![0, 1],
                 count_star(),
                 Some(GroupLimit::First { limit: 10 }),
-                (),
+                NoKeyConfig,
             )
         },
     );
@@ -904,7 +904,7 @@ fn bench_group_by(c: &mut Criterion, d: &DataFlowDispatcher) {
                     AggregationSlot::new(AggregationKind::AnyValue, 3, DataType::Int16),
                 ],
                 None,
-                (),
+                NoKeyConfig,
             )
             .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         },
