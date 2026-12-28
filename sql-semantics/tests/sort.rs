@@ -3,8 +3,8 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Float64Array, Int64Array,
-    RecordBatch, StringViewArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal64Array, Float64Array,
+    Int64Array, RecordBatch, StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use dispatch::{BoundarySlot, Dispatch, OrderBy, RecordBatchOperatorSpec, values_input};
 use std::cmp::Ordering;
@@ -98,6 +98,12 @@ fn sorts_values_of_each_type() {
         Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
         Arc::new(Date32Array::from(values.map(|value| value as i32).to_vec())),
         Arc::new(TimestampMicrosecondArray::from(values.to_vec())),
+        Arc::new(Time64MicrosecondArray::from(vec![86_399_999_999, 0, 7])),
+        Arc::new(BinaryViewArray::from(vec![
+            b"\xff".as_slice(),
+            b"",
+            b"\xfe and more than twelve bytes",
+        ])),
         Arc::new(Decimal64Array::from(values.to_vec())),
         Arc::new(Float64Array::from(vec![f64::NAN, -0.0, 0.0])),
     ];
@@ -112,12 +118,17 @@ fn sorts_values_of_each_type() {
         let all = sort_rows(vec![column.clone()], |chain| {
             chain.order_by(by_column.clone())
         });
-        let first = sort_rows(vec![column], |chain| {
-            chain.order_by_limit_offset(by_column, 2, 0, None)
+        let slot = Arc::new(BoundarySlot::new());
+        let first = sort_rows(vec![column.clone()], |chain| {
+            chain.order_by_limit_offset(by_column, 2, 0, Some(slot.clone()))
         });
 
         assert_eq!(all, expected);
         assert_eq!(first, expected[..2]);
+        if let Some(boundary) = slot.boundary() {
+            let second_row = column.slice(expected[1] as usize, 1);
+            assert_eq!(*boundary.into_inner(), *second_row);
+        }
     }
 }
 

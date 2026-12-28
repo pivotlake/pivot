@@ -2,7 +2,7 @@
 
 use arrow_array::{
     ArrayRef, Date32Array, Decimal64Array, Decimal128Array, Int32Array, Int64Array, RecordBatch,
-    StringViewArray, TimestampMicrosecondArray, UInt8Array,
+    StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray, UInt8Array,
 };
 use arrow_cast::display::array_value_to_string;
 use arrow_schema::{DataType, Field};
@@ -246,12 +246,16 @@ fn joins_on_keys_of_each_type() {
     let small_decimals = Decimal64Array::from(values.to_vec());
     let small_decimals = small_decimals.with_precision_and_scale(9, 2).unwrap();
     let days = Date32Array::from(values.map(|value| value as i32).to_vec());
-    let keys: [(ArrayRef, Type); 6] = [
+    let keys: [(ArrayRef, Type); 7] = [
         (Arc::new(UInt8Array::from(vec![5, 7, 7])), Type::UInt8),
         (Arc::new(days), Type::Date),
         (
             Arc::new(TimestampMicrosecondArray::from(values.to_vec())),
             Type::Timestamp,
+        ),
+        (
+            Arc::new(Time64MicrosecondArray::from(values.to_vec())),
+            Type::Time,
         ),
         (
             Arc::new(small_decimals),

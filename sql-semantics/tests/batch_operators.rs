@@ -2,7 +2,10 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringViewArray};
+use arrow_array::{
+    Array, ArrayRef, BinaryViewArray, Float64Array, Int64Array, RecordBatch, StringViewArray,
+    Time64MicrosecondArray,
+};
 use arrow_cast::display::array_value_to_string;
 use dispatch::memory::SlabAllocator;
 use dispatch::{
@@ -388,6 +391,32 @@ fn a_window_gives_equal_rows_the_same_rank() {
     assert!(all == sort(expected));
     assert!(expected_first.len() < ROW_COUNT as usize / 2);
     assert!(first == sort(expected_first));
+}
+
+#[test]
+fn a_window_has_partitions_of_times_in_the_order_of_bytes() {
+    let times = Time64MicrosecondArray::from_iter_values((0..ROW_COUNT).map(|row| row % 100));
+    let bytes = (0..ROW_COUNT).map(|row| (ROW_COUNT - row).to_be_bytes());
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(times),
+        Arc::new(BinaryViewArray::from_iter_values(bytes)),
+        create_numbers(),
+    ];
+    let spec = WindowSpec {
+        partition_by: vec![0],
+        order_by: vec![OrderBy::new(1, false, false)],
+        functions: vec![WindowFunction::RowNumber],
+        row_limit: None,
+    };
+
+    let results = run(columns, |chain| chain.window(spec));
+
+    let rows = read_numbers(&results, 2)
+        .into_iter()
+        .zip(read_numbers(&results, 3));
+    let rows = rows.map(|(row, place)| (row.unwrap(), place.unwrap()));
+    let expected = (0..ROW_COUNT).map(|row| (row, (ROW_COUNT - 1 - row) / 100 + 1));
+    assert!(sort(rows.collect()).into_iter().eq(expected));
 }
 
 #[test]

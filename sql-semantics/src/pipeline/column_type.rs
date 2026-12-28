@@ -136,9 +136,7 @@ pub open spec fn has_order(column_type: Type) -> bool {
         | Type::Struct(_)
         | Type::List(_)
         | Type::Map { .. }
-        | Type::Binary
-        | Type::Uuid
-        | Type::Time => false,
+        | Type::Uuid => false,
         _ => true,
     }
 }

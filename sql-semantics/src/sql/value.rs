@@ -52,9 +52,9 @@ pub type Rows = Multiset<Row>;
 /// Which rows are right, where there can be several right outputs.
 pub type PossibleRows = spec_fn(Rows) -> bool;
 
-/// Whether `left` sorts before `right`, comparing byte by byte. A text sorts
-/// before every longer text that starts with it.
-pub open spec fn is_text_before(left: Seq<u8>, right: Seq<u8>) -> bool
+/// Whether the text or the binary value `left` sorts before `right`, comparing byte by byte. It
+/// sorts before every longer one that starts with it.
+pub open spec fn are_bytes_before(left: Seq<u8>, right: Seq<u8>) -> bool
     decreases left.len(),
 {
     if left.len() == 0 || right.len() == 0 {
@@ -62,7 +62,7 @@ pub open spec fn is_text_before(left: Seq<u8>, right: Seq<u8>) -> bool
     } else if left[0] != right[0] {
         left[0] < right[0]
     } else {
-        is_text_before(left.drop_first(), right.drop_first())
+        are_bytes_before(left.drop_first(), right.drop_first())
     }
 }
 

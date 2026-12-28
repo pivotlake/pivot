@@ -6,13 +6,13 @@ use super::service_counts::ServiceCounts;
 #[cfg(verus_only)]
 use super::service_counts::{ServiceCount, text_value};
 #[cfg(verus_only)]
-use crate::facts::sorted_rows::{a_text_is_not_before_itself, texts_have_an_order};
+use crate::facts::sorted_rows::{bytes_are_not_before_themselves, bytes_have_an_order};
 #[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
 use crate::sql::order::{SortKey, comes_before};
 #[cfg(verus_only)]
-use crate::sql::value::{Row, Value, is_text_before};
+use crate::sql::value::{Row, Value, are_bytes_before};
 use vstd::prelude::*;
 
 verus! {
@@ -46,7 +46,7 @@ spec fn is_before(count: ServiceCount, other: ServiceCount) -> bool {
 
 spec fn is_service_before(service: Value, other: Value) -> bool {
     match (service, other) {
-        (Value::Text(service), Value::Text(other)) => is_text_before(service, other),
+        (Value::Text(service), Value::Text(other)) => are_bytes_before(service, other),
         (Value::Text(_), Value::Null) => true,
         _ => false,
     }
@@ -73,7 +73,7 @@ proof fn is_before_is_the_order_of_the_plan(count: ServiceCount, other: ServiceC
         text_value(count.service),
         text_value(other.service),
     ) {
-        a_text_is_not_before_itself(service);
+        bytes_are_not_before_themselves(service);
     }
 }
 
@@ -90,15 +90,15 @@ proof fn counts_have_an_order(first: ServiceCount, second: ServiceCount, third: 
         text_value(third.service),
     );
     if let (Value::Text(one), Value::Text(two), Value::Text(three)) = (one, two, three) {
-        if !is_text_before(two, one) && !is_text_before(three, two) {
-            texts_have_an_order(one, two, three);
+        if !are_bytes_before(two, one) && !are_bytes_before(three, two) {
+            bytes_have_an_order(one, two, three);
         }
     }
 }
 
 fn compare_texts(text: &[u8], other: &[u8]) -> (is_before: bool)
     ensures
-        is_before == is_text_before(text@, other@),
+        is_before == are_bytes_before(text@, other@),
 {
     let mut i: usize = 0;
     assert(text@.skip(0) =~= text@);
@@ -107,7 +107,7 @@ fn compare_texts(text: &[u8], other: &[u8]) -> (is_before: bool)
         invariant
             i <= text.len(),
             i <= other.len(),
-            is_text_before(text@, other@) == is_text_before(text@.skip(i as int), other@.skip(i as int)),
+            are_bytes_before(text@, other@) == are_bytes_before(text@.skip(i as int), other@.skip(i as int)),
         decreases text.len() - i,
     {
         if text[i] != other[i] {
@@ -354,7 +354,7 @@ proof fn a_count_is_not_before_and_after(count: ServiceCount, other: ServiceCoun
         text_value(count.service),
         text_value(other.service),
     ) {
-        if is_text_before(service, other) {
+        if are_bytes_before(service, other) {
             a_text_is_not_before_and_after(service, other);
         }
     }
@@ -362,9 +362,9 @@ proof fn a_count_is_not_before_and_after(count: ServiceCount, other: ServiceCoun
 
 proof fn a_text_is_not_before_and_after(text: Seq<u8>, other: Seq<u8>)
     requires
-        is_text_before(text, other),
+        are_bytes_before(text, other),
     ensures
-        !is_text_before(other, text),
+        !are_bytes_before(other, text),
     decreases text.len(),
 {
     if text.len() > 0 && other.len() > 0 && text[0] == other[0] {

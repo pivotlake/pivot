@@ -130,12 +130,15 @@ pub open spec fn have_same_keys(probe: JoinInput, build: JoinInput) -> bool {
 
 /// Whether pivot can look up values of the type.
 pub open spec fn can_be_looked_up(key_type: Type) -> bool {
-    has_order(key_type) && !(key_type is Boolean || is_float(key_type))
+    has_order(key_type) && !(key_type is Boolean || is_float(key_type) || key_type is Binary)
 }
 
 /// Whether pivot can find the values of the type that are less or greater than another one.
 pub open spec fn has_ranges(key_type: Type) -> bool {
-    has_order(key_type) && !(key_type is Boolean || key_type is Utf8)
+    has_order(key_type) && match key_type {
+        Type::Boolean | Type::Utf8 | Type::Binary | Type::Time => false,
+        _ => true,
+    }
 }
 
 /// The comparisons of the keys, for a pair of rows.

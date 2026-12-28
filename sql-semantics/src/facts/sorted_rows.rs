@@ -8,7 +8,7 @@ use crate::pipeline::sort::{bounds_first_rows, can_be_sorted, sort_key};
 use crate::scan::parquet_table::has_types;
 use crate::sql::expression::evaluate;
 use crate::sql::order::{Answers, SortKey, comes_before, has_value_before, limit, sort, take_rows};
-use crate::sql::value::{Row, Rows, Value, find_place_of_float, is_text_before};
+use crate::sql::value::{Row, Rows, Value, are_bytes_before, find_place_of_float};
 use dispatch::OrderBy;
 use planner::types::Type;
 use vstd::multiset::Multiset;
@@ -27,6 +27,8 @@ pub open spec fn can_be_compared(value: Value, other: Value) -> bool {
         (Value::Text(_), Value::Text(_)) => true,
         (Value::Timestamp(_), Value::Timestamp(_)) => true,
         (Value::Date(_), Value::Date(_)) => true,
+        (Value::Time(_), Value::Time(_)) => true,
+        (Value::Binary(_), Value::Binary(_)) => true,
         (Value::Float(_), Value::Float(_)) => true,
         (
             Value::Decimal { scale, .. },
@@ -85,48 +87,48 @@ pub proof fn typed_rows_can_be_ordered(rows: Rows, types: Seq<Type>, columns: Se
     }
 }
 
-pub proof fn a_text_is_not_before_itself(text: Seq<u8>)
+pub proof fn bytes_are_not_before_themselves(bytes: Seq<u8>)
     ensures
-        !is_text_before(text, text),
-    decreases text.len(),
+        !are_bytes_before(bytes, bytes),
+    decreases bytes.len(),
 {
-    if text.len() > 0 {
-        a_text_is_not_before_itself(text.drop_first());
+    if bytes.len() > 0 {
+        bytes_are_not_before_themselves(bytes.drop_first());
     }
 }
 
 /// If `first` is not after `second`, and `second` not after `third`, then `first` is not after
 /// `third`.
-pub proof fn texts_have_an_order(first: Seq<u8>, second: Seq<u8>, third: Seq<u8>)
+pub proof fn bytes_have_an_order(first: Seq<u8>, second: Seq<u8>, third: Seq<u8>)
     requires
-        !is_text_before(second, first),
-        !is_text_before(third, second),
+        !are_bytes_before(second, first),
+        !are_bytes_before(third, second),
     ensures
-        !is_text_before(third, first),
+        !are_bytes_before(third, first),
     decreases first.len(),
 {
     if first.len() > 0 && second.len() > 0 && third.len() > 0 && first[0] == second[0] && second[0]
         == third[0] {
-        texts_have_an_order(first.drop_first(), second.drop_first(), third.drop_first());
+        bytes_have_an_order(first.drop_first(), second.drop_first(), third.drop_first());
     }
 }
 
-/// Of two different texts, one is before the other, and only one.
-proof fn different_texts_are_in_one_order(text: Seq<u8>, other: Seq<u8>)
+/// Of two different byte sequences, one is before the other, and only one.
+proof fn different_bytes_are_in_one_order(bytes: Seq<u8>, other: Seq<u8>)
     requires
-        text != other,
+        bytes != other,
     ensures
-        is_text_before(text, other) != is_text_before(other, text),
-    decreases text.len(),
+        are_bytes_before(bytes, other) != are_bytes_before(other, bytes),
+    decreases bytes.len(),
 {
-    if text.len() > 0 && other.len() > 0 && text[0] == other[0] {
-        if text.drop_first() == other.drop_first() {
-            assert(text =~= seq![text[0]] + text.drop_first());
+    if bytes.len() > 0 && other.len() > 0 && bytes[0] == other[0] {
+        if bytes.drop_first() == other.drop_first() {
+            assert(bytes =~= seq![bytes[0]] + bytes.drop_first());
             assert(other =~= seq![other[0]] + other.drop_first());
         }
-        different_texts_are_in_one_order(text.drop_first(), other.drop_first());
-    } else if text.len() == 0 && other.len() == 0 {
-        assert(text =~= other);
+        different_bytes_are_in_one_order(bytes.drop_first(), other.drop_first());
+    } else if bytes.len() == 0 && other.len() == 0 {
+        assert(bytes =~= other);
     }
 }
 
@@ -138,8 +140,11 @@ proof fn different_values_are_in_one_order(key: SortKey, value: Value, other: Va
     ensures
         has_value_before(key, value, other) != has_value_before(key, other, value),
 {
-    if let (Value::Text(text), Value::Text(other)) = (value, other) {
-        different_texts_are_in_one_order(text, other);
+    if let (Value::Text(bytes), Value::Text(other)) = (value, other) {
+        different_bytes_are_in_one_order(bytes, other);
+    }
+    if let (Value::Binary(bytes), Value::Binary(other)) = (value, other) {
+        different_bytes_are_in_one_order(bytes, other);
     }
     if let (Value::Float(number), Value::Float(other)) = (value, other) {
         different_floats_have_different_places(number, other);
@@ -169,17 +174,38 @@ proof fn values_have_an_order(key: SortKey, first: Value, second: Value, third: 
         has_value_before(key, first, third),
 {
     if let (Value::Text(one), Value::Text(two), Value::Text(three)) = (first, second, third) {
-        different_texts_are_in_one_order(one, two);
-        different_texts_are_in_one_order(two, three);
-        a_text_is_not_before_itself(one);
-        if one == three {
-            assert(false);
-        }
-        different_texts_are_in_one_order(one, three);
-        if key.is_descending {
-            texts_have_an_order(three, two, one);
+        different_bytes_have_an_order(key.is_descending, one, two, three);
+    }
+    if let (Value::Binary(one), Value::Binary(two), Value::Binary(three)) = (first, second, third) {
+        different_bytes_have_an_order(key.is_descending, one, two, three);
+    }
+}
+
+/// If `first` is before `second`, and `second` before `third`, then `first` is before `third`. In
+/// a descending order it is the other way round.
+proof fn different_bytes_have_an_order(
+    is_descending: bool,
+    first: Seq<u8>,
+    second: Seq<u8>,
+    third: Seq<u8>,
+)
+    requires
+        first != second,
+        second != third,
+        are_bytes_before(first, second) != is_descending,
+        are_bytes_before(second, third) != is_descending,
+    ensures
+        first != third,
+        are_bytes_before(first, third) != is_descending,
+{
+    different_bytes_are_in_one_order(first, second);
+    different_bytes_are_in_one_order(second, third);
+    if first != third {
+        different_bytes_are_in_one_order(first, third);
+        if is_descending {
+            bytes_have_an_order(third, second, first);
         } else {
-            texts_have_an_order(one, two, three);
+            bytes_have_an_order(first, second, third);
         }
     }
 }

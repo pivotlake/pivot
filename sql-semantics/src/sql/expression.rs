@@ -12,7 +12,7 @@ use crate::sql::text::{has_text, like};
 use crate::sql::time::{find_time_bucket, truncate_time};
 use crate::sql::value::Value;
 #[cfg(verus_only)]
-use crate::sql::value::{Row, find_place_of_float, is_text_before};
+use crate::sql::value::{Row, are_bytes_before, find_place_of_float};
 #[cfg(verus_only)]
 use crate::sql::variant::value_at_path;
 use planner::types::Type;
@@ -216,13 +216,19 @@ pub open spec fn compare(left: Value, compare_type: CompareType, right: Value) -
             is_comparison_true(compare_type, !left && right, left == right),
         ),
         (Value::Text(left), Value::Text(right)) => Value::Boolean(
-            is_comparison_true(compare_type, is_text_before(left, right), left == right),
+            is_comparison_true(compare_type, are_bytes_before(left, right), left == right),
         ),
         (Value::Timestamp(left), Value::Timestamp(right)) => Value::Boolean(
             is_comparison_true(compare_type, left < right, left == right),
         ),
         (Value::Date(left), Value::Date(right)) => Value::Boolean(
             is_comparison_true(compare_type, left < right, left == right),
+        ),
+        (Value::Time(left), Value::Time(right)) => Value::Boolean(
+            is_comparison_true(compare_type, left < right, left == right),
+        ),
+        (Value::Binary(left), Value::Binary(right)) => Value::Boolean(
+            is_comparison_true(compare_type, are_bytes_before(left, right), left == right),
         ),
         (
             Value::Decimal { digits: left, scale },
