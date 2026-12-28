@@ -18,6 +18,8 @@
 //!
 //! - `facts` has what several proofs share.
 //! - `calculations` has functions that cast and round numbers.
+//! - `examples` has whole queries written against the interfaces. An `answer_plan` builds the
+//!   chain for a query, and ensures that the chain returns the rows of the plan.
 //!
 //! Verus does not read the code behind the interfaces, which is marked with
 //! `#[cfg(not(verus_only))]` or `verifier::external`.
@@ -51,6 +53,9 @@
     )
 )]
 
+// What pivot writes names this crate the way a crate that uses it does.
+extern crate self as sql_semantics;
+
 /// The body of a function Verus trusts and does not read.
 #[cfg(not(verus_only))]
 macro_rules! trusted_body {
@@ -66,6 +71,7 @@ macro_rules! trusted_body {
 }
 
 pub mod calculations;
+pub mod examples;
 #[cfg(verus_only)]
 pub mod facts;
 pub mod pipeline;
