@@ -7,6 +7,7 @@
 //! - `pipeline` has what a chain of operators is built with. Next to each interface is the code
 //!   behind it.
 //! - `query` says what it means that a query returns the right rows.
+//! - `scan` has how a chain reads the rows of a table.
 //!
 //! Verus does not read the code behind the interfaces, which is marked with
 //! `#[cfg(not(verus_only))]` or `verifier::external`.
@@ -57,6 +58,7 @@ macro_rules! trusted_body {
 pub mod pipeline;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod query;
+pub mod scan;
 pub mod sql;
 #[cfg(test)]
 mod test_values;
