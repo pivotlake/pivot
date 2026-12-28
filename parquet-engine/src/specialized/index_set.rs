@@ -178,6 +178,16 @@ impl RowMarks {
             .sum()
     }
 
+    /// The marks of the 64 rows from row `64 * word_index`, the first row's
+    /// in the lowest bit: zero past the last row.
+    #[inline(always)]
+    pub fn read_word(&self, word_index: usize) -> u64 {
+        let word = self.bytes[word_index * 8..word_index * 8 + 8]
+            .try_into()
+            .expect("eight bytes");
+        u64::from_le_bytes(word)
+    }
+
     /// Hands `visit` the marked rows, in order.
     #[inline(always)]
     pub fn visit_rows(&self, mut visit: impl FnMut(u32)) {
@@ -453,6 +463,10 @@ mod tests {
 
         assert_eq!(visited, [6, 10, 14, 18, 22]);
         assert_eq!(marks.count_rows(), 5);
+        assert_eq!(
+            marks.read_word(0),
+            1 << 6 | 1 << 10 | 1 << 14 | 1 << 18 | 1 << 22
+        );
     }
 
     #[test]

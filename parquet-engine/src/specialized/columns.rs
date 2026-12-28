@@ -834,6 +834,68 @@ impl ByteArrayChunk {
         Ok(())
     }
 
+    /// Appends to `rows` the rows of `chunk` whose value starts with
+    /// `start`, which is not empty, in ascending order. Only the first
+    /// bytes of each value are looked at, where memory holds them. Fails
+    /// for a chunk with a page in another encoding.
+    pub fn find_rows_starting(
+        chunk: &ColumnChunkPages,
+        start: &[u8],
+        rows: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let word = Word::new(start);
+        let mut copied = Vec::new();
+        let mut first_row = 0;
+        let mut lengths = Vec::new();
+        for page in &chunk.pages {
+            if page.header.encoding != Encoding::DELTA_LENGTH_BYTE_ARRAY {
+                return Err(Error::Unsupported(format!(
+                    "expected length-prefixed delta pages, found {}",
+                    page.header.encoding
+                )));
+            }
+            let value_count = page.header.num_values as usize;
+            let parts = chunk.list_page_value_parts(page);
+            let mut decoder = DeltaDecoder::new_from_parts(parts.clone());
+            lengths.clear();
+            lengths.resize(value_count, 0u32);
+            for lengths in lengths.chunks_mut(LENGTHS_TOGETHER) {
+                decoder.read_u32(lengths);
+            }
+            // Where the next value starts in the page, and the part that
+            // place is in.
+            let mut value_start = decoder.find_end();
+            let mut part_index = 0;
+            let mut part_start = 0;
+            for (value, length) in lengths.iter().enumerate() {
+                let length = *length as usize;
+                if length >= start.len() {
+                    while value_start >= part_start + parts[part_index].len() {
+                        part_start += parts[part_index].len();
+                        part_index += 1;
+                    }
+                    let part = &parts[part_index];
+                    let start_end = value_start + start.len();
+                    let starts_with_it = if start_end <= part_start + part.len() {
+                        word.starts(&part[value_start - part_start..])
+                    } else {
+                        let page_parts = PageParts {
+                            parts: &parts[part_index..],
+                            start: part_start,
+                        };
+                        word.starts(page_parts.read_span(value_start, start_end, &mut copied))
+                    };
+                    if starts_with_it {
+                        rows.push(first_row + value);
+                    }
+                }
+                value_start += length;
+            }
+            first_row += value_count;
+        }
+        Ok(())
+    }
+
     /// The value of row `row`, which the chunk must hold.
     pub fn read_value(&self, row: usize) -> &[u8] {
         let page_index = self.pages.partition_point(|page| page.first_row <= row) - 1;
@@ -1083,6 +1145,38 @@ mod tests {
 
         assert_eq!(rows_with_b, [1, 3]);
         assert_eq!(rows_with_bc, [3]);
+    }
+
+    #[test]
+    fn the_rows_whose_value_starts_with_given_bytes_are_found() {
+        // Lengths 4, 4, 5: the values "abcd", "cdab" and "ababc".
+        let mut page = vec![8, 2, 3, 8, 0, 8, 8, 0, 1, 0, 0];
+        page.extend_from_slice(b"abcdcdabababc");
+        let chunk =
+            ColumnChunkPages::from_page_bodies(vec![(Encoding::DELTA_LENGTH_BYTE_ARRAY, 3, page)]);
+        let mut rows_starting_ab = Vec::new();
+        let mut rows_starting_ababc = Vec::new();
+
+        ByteArrayChunk::find_rows_starting(&chunk, b"ab", &mut rows_starting_ab).unwrap();
+        ByteArrayChunk::find_rows_starting(&chunk, b"ababc", &mut rows_starting_ababc).unwrap();
+
+        assert_eq!(rows_starting_ab, [0, 2]);
+        assert_eq!(rows_starting_ababc, [2]);
+    }
+
+    #[test]
+    fn a_start_is_found_across_the_parts_memory_holds_a_page_in() {
+        // Lengths 4, 4, 5: the values "abcd", "cdab" and "ababc".
+        let mut page = vec![8, 2, 3, 8, 0, 8, 8, 0, 1, 0, 0];
+        page.extend_from_slice(b"abcdcdabababc");
+        let parts = page.chunks(3).map(<[u8]>::to_vec).collect();
+        let chunk =
+            ColumnChunkPages::from_page_parts(vec![(Encoding::DELTA_LENGTH_BYTE_ARRAY, 3, parts)]);
+        let mut rows = Vec::new();
+
+        ByteArrayChunk::find_rows_starting(&chunk, b"cda", &mut rows).unwrap();
+
+        assert_eq!(rows, [1]);
     }
 
     #[test]
