@@ -6,11 +6,11 @@ use std::sync::Arc;
 use crate::execution::{Command, ExecuteOptions, Execution, StatementOutput, is_truthy};
 use crate::server::arrow_to_pgwire::{PGRowBatch, build_field_info, encode_batch};
 use crate::server::auth::Authenticator;
-use crate::server::copy_session;
+use crate::server::copy_session::{self, CopyOutcome, CopyTarget};
 use crate::server::peer_hang_up::PeerHangUp;
 use arrow_schema::{Field, Schema};
 use async_trait::async_trait;
-use catalog::connections::{ConnectionRegistry, RegisteredConnection};
+use catalog::connections::{ConnectionRegistry, RegisteredConnection, RunningStatement};
 use catalog::metastore::Metastore;
 use dispatch::{LiveStatsMessage, LiveStatsSubscription};
 use futures::{Sink, SinkExt, stream};
@@ -109,7 +109,9 @@ fn build_command_response(command: Command) -> Response {
         Command::CreateTable => Response::Execution(Tag::new("CREATE TABLE")),
         Command::CreateSchema => Response::Execution(Tag::new("CREATE SCHEMA")),
         Command::CreateUser => Response::Execution(Tag::new("CREATE USER")),
+        Command::CreateFunction => Response::Execution(Tag::new("CREATE FUNCTION")),
         Command::DropTable => Response::Execution(Tag::new("DROP TABLE")),
+        Command::DropFunction => Response::Execution(Tag::new("DROP FUNCTION")),
         Command::Compact => Response::Execution(Tag::new("COMPACT")),
         Command::Vacuum => Response::Execution(Tag::new("VACUUM")),
         Command::Begin => Response::Execution(Tag::new("BEGIN")),
@@ -344,15 +346,22 @@ impl CopyHandler for PivotQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let count = copy_session::finish_copy(client).await.map_err(|error| {
+        let outcome = copy_session::finish_copy(client).await.map_err(|error| {
             warn!(%error, "copy from stdin failed");
             error.into_pgwire()
         })?;
-        info!(rows = count, "copy from stdin committed");
+        let tag = match outcome {
+            CopyOutcome::Rows(count) => {
+                info!(rows = count, "copy from stdin committed");
+                Tag::new("COPY").with_rows(count)
+            }
+            CopyOutcome::Command(command) => {
+                info!(%command, "copy from stdin committed");
+                Tag::new(&command.tag())
+            }
+        };
         client
-            .send(PgWireBackendMessage::CommandComplete(
-                Tag::new("COPY").with_rows(count).into(),
-            ))
+            .send(PgWireBackendMessage::CommandComplete(tag.into()))
             .await?;
         // In the extended protocol pgwire leaves the connection in copy-in
         // state; step out of it so the client's trailing Sync reaches the
@@ -487,20 +496,38 @@ impl PivotQueryHandler {
                     CopyFormat::Text(_) => 0,
                     CopyFormat::ArrowIpc => 1,
                 };
-                let columns = copy_session::begin_copy(client, *ingest, running_statement)
-                    .await
-                    .map_err(|error| {
-                        warn!(%error, sql = %query, "copy from stdin failed to start");
-                        error.into_pgwire()
-                    })?;
-                info!(sql = %query, "copy from stdin started");
+                let columns = ingest.column_count();
+                let target = CopyTarget::Table(ingest);
+                begin_copy(client, target, running_statement, query).await?;
                 Response::CopyIn(CopyResponse::new(format_code, columns, stream::empty()))
+            }
+            StatementOutput::CreateFunction(upload) => {
+                let target = CopyTarget::Function(upload);
+                begin_copy(client, target, running_statement, query).await?;
+                // The archive is binary, and has no columns.
+                Response::CopyIn(CopyResponse::new(1, 0, stream::empty()))
             }
         };
 
         info!(sql = %query, "query succeeded");
         Ok(response)
     }
+}
+
+/// Install `target` as what takes the bytes that the client of `query` sends next.
+async fn begin_copy<C: ClientInfo>(
+    client: &C,
+    target: CopyTarget,
+    statement: RunningStatement,
+    query: &str,
+) -> PgWireResult<()> {
+    let result = copy_session::begin_copy(client, target, statement).await;
+    result.map_err(|error| {
+        warn!(%error, sql = %query, "copy from stdin failed to start");
+        error.into_pgwire()
+    })?;
+    info!(sql = %query, "copy from stdin started");
+    Ok(())
 }
 
 #[async_trait]

@@ -26,6 +26,11 @@
 # removes the spill files a server that stopped without cleaning up left there.
 # spill_directory: /var/lib/pivot/spill
 
+# The folder of tools that check and compile the functions that users create
+# with CREATE FUNCTION. packaging/functions/build.py builds it together with the
+# server that it belongs to. Leave it out and CREATE FUNCTION is refused.
+# function_tools: /usr/lib/pivot/function-tools
+
 # How often each datastore brings itself up to date with its store: the
 # tables it has, and each table's committed files. For shared remote stores,
 # this bounds how stale a query's view of another process's commits can be;
@@ -143,10 +148,10 @@ users:
   #     verifier: "pivot-scram-sha-256$4096:..."
 
 # The file the server writes to: the same three maps as above, without a
-# `server` or `metastore` section, owned by the server process. CREATE USER
-# adds to it. The file must exist; a name defined both here and there stops
-# startup. Leave the section out to run without one, in which case CREATE USER
-# is refused.
+# `server` or `metastore` section, owned by the server process. CREATE USER and
+# CREATE FUNCTION add to it. The file must exist; a name defined both here and
+# there stops startup. Leave the section out to run without one, in which case
+# both are refused.
 metastore:
   kind: file
   path: /var/lib/pivot/metastore.yaml

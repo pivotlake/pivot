@@ -87,14 +87,13 @@ impl PlannerPool {
         })
     }
 
-    /// Plan `query` with an idle planner, or a new one when none is idle, and
+    /// Call `plan` with an idle planner, or a new one when none is idle, and
     /// put the planner back afterwards. A planner that panics while planning is
     /// dropped instead of being handed to the next statement.
-    fn plan(
+    pub(super) fn plan_with<T>(
         &self,
-        query: &str,
-        transaction: Arc<dyn planner::catalog::CatalogTransaction>,
-    ) -> Result<planner::Plan, planner::Error> {
+        plan: impl FnOnce(&mut planner::Planner) -> T,
+    ) -> Result<T, planner::Error> {
         let idle_planner = self.idle_planners.lock().unwrap().pop();
         let mut planner = match idle_planner {
             Some(planner) => planner,
@@ -103,9 +102,9 @@ impl PlannerPool {
                 self.catalog.default_datastore_name().to_string(),
             )?,
         };
-        let plan = planner.plan(query, transaction);
+        let planned = plan(&mut planner);
         self.idle_planners.lock().unwrap().push(planner);
-        plan
+        Ok(planned)
     }
 }
 
@@ -123,7 +122,8 @@ pub(super) async fn plan_query(
     let cache_key = query.to_string();
     let query = cache_key.clone();
     let plan = tokio::task::spawn_blocking(move || -> Result<Arc<planner::Plan>> {
-        Ok(Arc::new(planner_pool.plan(&query, transaction)?))
+        let plan = planner_pool.plan_with(|planner| planner.plan(&query, transaction))?;
+        Ok(Arc::new(plan?))
     })
     .await
     .map_err(Error::PlannerPanic)??;

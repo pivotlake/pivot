@@ -505,6 +505,10 @@ fn display_output(output: StatementOutput<TextBatch>) -> io::Result<()> {
             drop(ingest);
             "COPY FROM STDIN is not supported in the shell; \\copy loads a file\n".to_string()
         }
+        StatementOutput::CreateFunction(upload) => {
+            drop(upload);
+            "CREATE FUNCTION is not supported in the shell\n".to_string()
+        }
     };
     let mut stdout = io::stdout().lock();
     stdout.write_all(rendered.as_bytes())?;

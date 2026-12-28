@@ -871,6 +871,7 @@ dependencies = [
  "sha2",
  "socket2",
  "sysinfo",
+ "tar",
  "tempfile",
  "testcontainers",
  "thiserror 2.0.18",
@@ -882,6 +883,7 @@ dependencies = [
  "unicode-width 0.2.2",
  "ureq",
  "url",
+ "verified-functions",
 ]
 
 [[package]]

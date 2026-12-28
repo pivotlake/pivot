@@ -22,6 +22,7 @@
 //! tasks watch that same exit flag and self-exit, so the server no longer
 //! orchestrates them.
 
+use crate::execution::Executor;
 use crate::server::peer_hang_up::PeerHangUp;
 use crate::server::query_handler::PivotHandlers;
 use catalog::PivotCatalog;
@@ -40,6 +41,7 @@ use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinError, JoinSet};
 use tracing::{error, info, warn};
+use verified_functions::{FunctionTools, ToolsError};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -71,6 +73,8 @@ pub enum Error {
     DiskCache(#[from] crate::server::config::DiskCacheError),
     #[error(transparent)]
     SpillDirectory(#[from] dispatch::SpillDirectoryError),
+    #[error("cannot use the `function_tools`: {0}")]
+    FunctionTools(#[from] ToolsError),
     #[error(transparent)]
     LogFilter(#[from] crate::logging::FilterError),
     #[error("worker watcher panic: {0}")]
@@ -113,7 +117,7 @@ pub struct Server {
     worker_watchers: JoinSet<std::thread::Result<()>>,
     shutdown: Shutdown,
     /// Statement executor every connection runs its queries through.
-    query_executor: Arc<crate::execution::Executor>,
+    query_executor: Arc<Executor>,
     /// Every datastore, presented as one composite catalog. Query binding
     /// starts here. [`serve`](Self::serve) starts each datastore's
     /// background maintenance when it begins serving, and on shutdown stops it
@@ -146,7 +150,7 @@ impl Server {
         // Build the executor *before* `into_parts` drops the dispatcher; the
         // query handler needs it to compile every plan.
         let query_executor = Arc::new(
-            crate::execution::Executor::new(catalog.clone(), dispatch.dispatcher().clone())
+            Executor::new(catalog.clone(), dispatch.dispatcher().clone())
                 .map_err(Error::CreateExecutor)?,
         );
         let (handles, shutdown) = dispatch.into_parts();
@@ -172,6 +176,13 @@ impl Server {
     /// session.
     pub fn with_tls(mut self, acceptor: TlsAcceptor) -> Self {
         self.tls = Some(acceptor);
+        self
+    }
+
+    /// Let users create functions, which `tools` check and compile.
+    pub fn with_function_tools(mut self, tools: FunctionTools) -> Self {
+        let executor = Executor::clone(&self.query_executor);
+        self.query_executor = Arc::new(executor.with_function_tools(Arc::new(tools)));
         self
     }
 
@@ -203,6 +214,11 @@ impl Server {
 
         // Start each datastore's background maintenance.
         self.catalog.start();
+
+        // Dropping the set when this returns stops it.
+        let mut restored_functions = JoinSet::new();
+        let query_executor = self.query_executor.clone();
+        restored_functions.spawn(async move { query_executor.restore_functions().await });
 
         loop {
             tokio::select! {
