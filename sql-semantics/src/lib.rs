@@ -21,8 +21,9 @@
 //! conditions, in two ways, `log_counts` counts rows in groups, `latency_over_time` sums up a
 //! column for each bucket of time, `top_services` returns the largest groups in order,
 //! `slowest_requests` the first rows in order, `document_rows` reads values at a path of a
-//! variant, and `request_teams` joins two tables. An `answer_plan` builds the chain for a query,
-//! and ensures that the chain returns the rows of the plan.
+//! variant, and `request_teams` joins two tables. `read_pages` decodes the pages of a table in
+//! place of pivot's decoder. An `answer_plan` builds the chain for a query, and ensures that the
+//! chain returns the rows of the plan.
 //!
 //! Check everything, with the Verus release that `vstd` in `Cargo.toml` belongs to:
 //!
@@ -36,7 +37,8 @@
 // Without the proofs, the parameters, variables and fields only they use are left
 // over, and Verus writes `Pair { left }` out as `Pair { left: left }`.
 // It cannot read `if let .. && ..` yet, so those are nested. What a loop has done so far is
-// said by its index, and Verus knows more about a `Vec` than about a slice.
+// said by its index, and Verus knows more about a `Vec` than about a slice. It does not know
+// `div_ceil`.
 #![cfg_attr(
     not(verus_only),
     allow(
@@ -45,6 +47,7 @@
         unused_braces,
         non_shorthand_field_patterns,
         clippy::collapsible_if,
+        clippy::manual_div_ceil,
         clippy::needless_range_loop,
         clippy::ptr_arg,
         clippy::too_many_arguments

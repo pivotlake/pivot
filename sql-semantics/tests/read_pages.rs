@@ -40,7 +40,7 @@ fn create_columns(value_count: usize, has_nulls: bool) -> (RecordBatch, Vec<Type
     let is_missing = |row: usize| match row / 9_000 {
         1 => true,
         2 => false,
-        _ => row % 3 == 0,
+        _ => row.is_multiple_of(3),
     };
     let values = || {
         (0..ROW_COUNT).map(|row| {

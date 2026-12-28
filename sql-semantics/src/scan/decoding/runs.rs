@@ -92,7 +92,7 @@ impl<'a> RunReader<'a> {
                 None => old(self).numbers().len() == 0 && final(self).numbers().len() == 0,
             },
     {
-        if self.bytes.len() == 0 {
+        if self.bytes.is_empty() {
             return Ok(None);
         }
         let width = self.width;
@@ -239,7 +239,7 @@ pub fn read_numbers(
 
 /// `bytes` without the first `count`.
 #[inline(always)]
-fn skip_bytes<'a>(bytes: &'a [u8], count: usize) -> (rest: &'a [u8])
+fn skip_bytes(bytes: &[u8], count: usize) -> (rest: &[u8])
     requires
         count <= bytes.len(),
     ensures
@@ -257,7 +257,7 @@ fn read_varint(bytes: &[u8]) -> (result: Result<(u32, usize), UnaryError>)
             &&& 0 < len <= bytes.len()
         },
 {
-    if bytes.len() > 0 && bytes[0] < 128 {
+    if !bytes.is_empty() && bytes[0] < 128 {
         return Ok((bytes[0] as u32, 1));
     }
     read_long_varint(bytes)

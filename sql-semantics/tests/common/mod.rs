@@ -16,6 +16,7 @@ use tempfile::TempDir;
 pub const ROWS_PER_ROW_GROUP: usize = 200_000;
 
 /// Writes `batch` with several pages and decode ranges in each row group.
+#[allow(dead_code, reason = "not every test file uses it")]
 pub fn write_table(dispatch: &Dispatch, batch: &RecordBatch) -> (TempDir, Arc<ParquetTable>) {
     write_table_with(dispatch, batch, |properties| properties)
 }

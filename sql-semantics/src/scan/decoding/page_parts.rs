@@ -87,7 +87,7 @@ pub fn read_positions(
             most as nat,
         ),
 {
-    if value_bytes.len() == 0 {
+    if value_bytes.is_empty() {
         return Ok(RingVec::new());
     }
     let width = value_bytes[0] as u32;
@@ -133,7 +133,7 @@ pub fn count_bits(largest: u16) -> (count: u32)
                     rest / 2 * 2 <= rest,
             ;
         }
-        rest = rest / 2;
+        rest /= 2;
         count += 1;
     }
     count
