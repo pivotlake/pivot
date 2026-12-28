@@ -94,7 +94,9 @@ async fn creates_a_function_and_calls_it() {
     let client = pivot.connect().await;
     let setup = "CREATE TABLE logs (id BIGINT, service VARCHAR, time TIMESTAMP);
         INSERT INTO logs VALUES (1, 'a', '2026-01-02'), (2, 'b', '2026-01-02 12:00:00'),
-            (3, NULL, '2026-01-02'), (4, 'a', '2026-01-03'), (5, 'a', '2026-01-02'), (6, 'a', NULL)";
+            (3, NULL, '2026-01-02'), (4, 'a', '2026-01-03'), (5, 'a', '2026-01-02'), (6, 'a', NULL);
+        INSERT INTO logs SELECT range, 'service ' || (range % 3),
+            make_timestamp(1767225600000000 + range * 7000000) FROM range(50000)";
     for statement in setup.split(';') {
         client.simple_query(statement).await.unwrap();
     }
@@ -110,8 +112,13 @@ async fn creates_a_function_and_calls_it() {
 
     assert_eq!(created, None);
     assert!(replaced.unwrap().starts_with("the code is not proved"));
-    let expected = [(Some("a"), "2"), (Some("b"), "1"), (None, "1")]
-        .map(|(service, count)| vec![service.map(str::to_string), Some(count.to_string())]);
+    let expected = select_rows(
+        &client,
+        "SELECT service, count(*) FROM logs
+            WHERE time >= '2026-01-02' AND time < '2026-01-03' GROUP BY service ORDER BY service",
+    )
+    .await;
+    assert_eq!(expected.len(), 6);
     assert_eq!(rows, expected);
     assert_eq!(without_end, [[None]]);
 
