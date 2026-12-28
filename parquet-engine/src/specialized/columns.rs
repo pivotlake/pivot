@@ -134,6 +134,12 @@ impl IndexPicker {
     /// Fails for a chunk with a page that is not dictionary encoded or whose
     /// indices are wider than 32 bits.
     pub fn new(chunk: &ColumnChunkPages) -> Result<Self, Error> {
+        Self::new_placing_through(chunk, usize::MAX)
+    }
+
+    /// [`Self::new`] for a picker that is asked for no row past `last_row`:
+    /// the runs after that row's are not looked for.
+    pub fn new_placing_through(chunk: &ColumnChunkPages, last_row: usize) -> Result<Self, Error> {
         IndexReader::new(chunk, 32)?;
         let mut pages = Vec::with_capacity(chunk.pages.len());
         // A run mostly holds as many indices as a header of one byte counts.
@@ -142,13 +148,21 @@ impl IndexPicker {
             .iter()
             .map(|page| page.header.num_values as usize)
             .sum();
-        let mut runs = Vec::with_capacity(value_count / USUAL_RUN_LEN + chunk.pages.len() + 1);
+        let placed_count = value_count.min(last_row.saturating_add(1));
+        let mut runs = Vec::with_capacity(placed_count / USUAL_RUN_LEN + chunk.pages.len() + 1);
         let mut first_row = 0;
         for (index, page) in chunk.pages.iter().enumerate() {
             let body = chunk.slice_page_values(page);
             let value_count = page.header.num_values as usize;
-            HybridDecoder::place_runs(body.clone(), index, first_row, value_count, &mut runs)
-                .map_err(Error::Unsupported)?;
+            HybridDecoder::place_runs(
+                body.clone(),
+                index,
+                first_row,
+                value_count,
+                last_row,
+                &mut runs,
+            )
+            .map_err(Error::Unsupported)?;
             pages.push(body);
             first_row += value_count;
         }
@@ -243,7 +257,9 @@ impl<'a> DeltaReader<'a> {
                     .next()
                     .expect("the chunk holds the rows asked for");
                 self.left_in_page = page.header.num_values as usize;
-                self.decoder = Some(DeltaDecoder::new(self.chunk.slice_page_values(page)));
+                self.decoder = Some(DeltaDecoder::new_from_parts(
+                    self.chunk.list_page_value_parts(page),
+                ));
                 continue;
             }
             let count = (out.len() - filled).min(self.left_in_page);
@@ -272,7 +288,9 @@ impl<'a> DeltaReader<'a> {
                     .next()
                     .expect("the chunk holds the rows asked for");
                 self.left_in_page = page.header.num_values as usize;
-                self.decoder = Some(DeltaDecoder::new(self.chunk.slice_page_values(page)));
+                self.decoder = Some(DeltaDecoder::new_from_parts(
+                    self.chunk.list_page_value_parts(page),
+                ));
                 continue;
             }
             let count = (out.len() - filled).min(self.left_in_page);
@@ -353,6 +371,62 @@ impl ByteArrayChunk {
         })
     }
 
+    /// The values at `rows` of `chunk`: rows of the chunk in ascending
+    /// order. Only these values' bytes are copied, wherever memory holds
+    /// them: for a few values of pages too large to bring together.
+    pub fn read_rows(chunk: &ColumnChunkPages, rows: &[usize]) -> Result<Vec<Vec<u8>>, Error> {
+        let mut values = Vec::with_capacity(rows.len());
+        let mut first_row = 0;
+        let mut lengths = Vec::new();
+        for page in &chunk.pages {
+            if page.header.encoding != Encoding::DELTA_LENGTH_BYTE_ARRAY {
+                return Err(Error::Unsupported(format!(
+                    "expected length-prefixed delta pages, found {}",
+                    page.header.encoding
+                )));
+            }
+            let value_count = page.header.num_values as usize;
+            let rows_in_page = rows[values.len()..]
+                .iter()
+                .take_while(|row| **row < first_row + value_count)
+                .count();
+            if rows_in_page > 0 {
+                let parts = chunk.list_page_value_parts(page);
+                let mut decoder = DeltaDecoder::new_from_parts(parts.clone());
+                lengths.clear();
+                lengths.resize(value_count, 0i64);
+                decoder.read(&mut lengths);
+                // Where the next value to copy starts in the page, having
+                // added up the lengths of the values before `summed`.
+                let mut start = decoder.find_end();
+                let mut summed = 0;
+                for row in &rows[values.len()..values.len() + rows_in_page] {
+                    let value = row - first_row;
+                    start += lengths[summed..value].iter().sum::<i64>() as usize;
+                    summed = value;
+                    let length = lengths[value] as usize;
+                    let mut copied = Vec::with_capacity(length);
+                    let mut offset_in_part = start;
+                    for part in &parts {
+                        if offset_in_part >= part.len() {
+                            offset_in_part -= part.len();
+                            continue;
+                        }
+                        let end = (offset_in_part + length - copied.len()).min(part.len());
+                        copied.extend_from_slice(&part[offset_in_part..end]);
+                        offset_in_part = 0;
+                        if copied.len() == length {
+                            break;
+                        }
+                    }
+                    values.push(copied);
+                }
+            }
+            first_row += value_count;
+        }
+        Ok(values)
+    }
+
     /// The value of row `row`, which the chunk must hold.
     pub fn read_value(&self, row: usize) -> &[u8] {
         let page_index = self.pages.partition_point(|page| page.first_row <= row) - 1;
@@ -372,9 +446,39 @@ impl DeltaReader<'_> {
     }
 
     /// [`Self::read_rows`] for a chunk whose values all lie in
-    /// `0..=u32::MAX`.
+    /// `0..=u32::MAX` and rows in strictly ascending order. The values
+    /// between the rows are added up without being told apart.
     pub fn read_u32_rows(&mut self, rows: &[usize], out: &mut Vec<u32>) {
-        self.pick_rows(rows, Self::read_u32, out);
+        // The row of the reader's next value.
+        let mut next_row = 0;
+        let mut picked = 0;
+        while picked < rows.len() {
+            if self.left_in_page == 0 {
+                let page = self
+                    .pages
+                    .next()
+                    .expect("the chunk holds the rows asked for");
+                self.left_in_page = page.header.num_values as usize;
+                self.decoder = Some(DeltaDecoder::new_from_parts(
+                    self.chunk.list_page_value_parts(page),
+                ));
+            }
+            let page_end = next_row + self.left_in_page;
+            let in_page = rows[picked..].partition_point(|row| *row < page_end);
+            let Some(last_row) = in_page.checked_sub(1).map(|last| rows[picked + last]) else {
+                // None of the page's values left is wanted.
+                next_row = page_end;
+                self.left_in_page = 0;
+                continue;
+            };
+            self.decoder
+                .as_mut()
+                .expect("a page is open")
+                .read_u32_rows(&rows[picked..picked + in_page], next_row, out);
+            self.left_in_page -= last_row + 1 - next_row;
+            next_row = last_row + 1;
+            picked += in_page;
+        }
     }
 
     fn pick_rows<T: Copy + Default>(
@@ -481,6 +585,24 @@ mod tests {
     }
 
     #[test]
+    fn chosen_rows_are_read_from_the_pages_of_a_delta_chunk() {
+        // Two pages of twenty values each, from 5 and from 100 in steps of 3.
+        let first = vec![8, 2, 20, 10, 6, 0, 0, 6, 0, 0, 6, 0, 0];
+        let second = vec![8, 2, 20, 200, 1, 6, 0, 0, 6, 0, 0, 6, 0, 0];
+        let chunk = ColumnChunkPages::from_page_bodies(vec![
+            (Encoding::DELTA_BINARY_PACKED, 20, first),
+            (Encoding::DELTA_BINARY_PACKED, 20, second),
+        ]);
+        let mut values = Vec::new();
+
+        DeltaReader::new(&chunk)
+            .unwrap()
+            .read_u32_rows(&[0, 7, 19, 20, 39], &mut values);
+
+        assert_eq!(values, [5, 26, 62, 100, 157]);
+    }
+
+    #[test]
     fn chosen_rows_are_read_from_an_index_chunk() {
         // Three-bit indices: a run of six 5s, then eight packed 0..=7.
         let page = vec![3, 12, 5, 3, 0b1000_1000, 0b1100_0110, 0b1111_1010];
@@ -504,6 +626,35 @@ mod tests {
         let picked = [13, 2, 6, 9].map(|row| picker.pick(row));
 
         assert_eq!(picked, [7, 5, 0, 3]);
+    }
+
+    #[test]
+    fn an_index_is_picked_of_a_chunk_placed_up_to_a_row() {
+        // Three-bit indices: a run of six 5s, then eight packed 0..=7.
+        let page = vec![3, 12, 5, 3, 0b1000_1000, 0b1100_0110, 0b1111_1010];
+        let chunk = ColumnChunkPages::from_page_bodies(vec![(Encoding::RLE_DICTIONARY, 14, page)]);
+        let mut picker = IndexPicker::new_placing_through(&chunk, 3).unwrap();
+
+        let picked = [0, 3].map(|row| picker.pick(row));
+
+        assert_eq!(picked, [5, 5]);
+    }
+
+    #[test]
+    fn chosen_rows_of_a_byte_array_chunk_are_read() {
+        // Lengths 1, 3, 2 and then, in a second page, a single 2.
+        let mut first_page = vec![8, 2, 3, 2, 1, 8, 8, 3, 0, 0, 0];
+        first_page.extend_from_slice(b"abbbcc");
+        let mut second_page = vec![8, 2, 1, 4];
+        second_page.extend_from_slice(b"zz");
+        let chunk = ColumnChunkPages::from_page_bodies(vec![
+            (Encoding::DELTA_LENGTH_BYTE_ARRAY, 3, first_page),
+            (Encoding::DELTA_LENGTH_BYTE_ARRAY, 1, second_page),
+        ]);
+
+        let values = ByteArrayChunk::read_rows(&chunk, &[1, 2, 3]).unwrap();
+
+        assert_eq!(values, [b"bbb".to_vec(), b"cc".to_vec(), b"zz".to_vec()]);
     }
 
     #[test]

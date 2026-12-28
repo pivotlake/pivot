@@ -1,10 +1,15 @@
 //! A scan that hands whole row groups, still encoded, to a consumer on each
-//! worker: the fetch, index and decompress stages of the regular scan, then a
-//! collector in place of the range cutter and the consumer in place of the
-//! decoder.
+//! worker.
+//!
+//! A row group whose pages the page cache all holds is read by the worker
+//! that takes it, from the cache, and consumed there: nothing is handed from
+//! one worker to another, which with many workers costs more than the lookup
+//! itself. The row groups left over go through the fetch, index and
+//! decompress stages of the regular scan, then a collector in place of the
+//! range cutter and the consumer in place of the decoder.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ahash::HashMap;
 use arrow_array::{Array, ArrayRef, Decimal64Array, Decimal128Array, Int64Array, Scalar};
@@ -16,9 +21,10 @@ use dispatch::{
 };
 
 use super::Error;
-use crate::thrift::general::Encoding;
+use crate::thrift::general::{Encoding, PageType};
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::page::{DataPage, DecompressedPage, DecompressedPageType};
+use crate::types::requests::{CachedColumnChunk, ColumnBuffer, RowGroupBuffer, RowGroupRequest};
 use crate::{DecompressorFactory, IndexerFactory, ParquetTable, RowGroupFetcherFactory};
 
 /// The pages of one column chunk.
@@ -45,6 +51,28 @@ impl ColumnChunkPages {
                 Bytes::from(joined)
             }
         }
+    }
+
+    /// The encoded values of `page`, one of this chunk's data pages, without
+    /// the definition levels before them, in the parts memory holds them
+    /// in: nothing is copied.
+    pub fn list_page_value_parts(&self, page: &DataPage) -> Vec<Bytes> {
+        if !self.has_definition_levels {
+            return page.data.clone();
+        }
+        let mut parts = page.data.clone();
+        if parts[0].len() < 4 {
+            parts = vec![Self::join_page_parts(&parts)];
+        }
+        let mut levels_len = 4 + u32::from_le_bytes(parts[0][..4].try_into().unwrap()) as usize;
+        let mut parts_of_levels = 0;
+        while parts_of_levels + 1 < parts.len() && levels_len >= parts[parts_of_levels].len() {
+            levels_len -= parts[parts_of_levels].len();
+            parts_of_levels += 1;
+        }
+        parts.drain(..parts_of_levels);
+        parts[0] = parts[0].slice(levels_len..);
+        parts
     }
 
     /// The encoded values of `page`, one of this chunk's data pages, without
@@ -98,6 +126,70 @@ struct RowGroupContents {
 pub struct RowGroupPages(Box<RowGroupContents>);
 
 impl RowGroupPages {
+    /// The row group `metadata` reads, from the page cache alone. `None`
+    /// when the cache does not hold every page of it, or holds a page the
+    /// staged scan has to look at.
+    fn read_cached(metadata: QueryRowGroupMetadata) -> Option<Self> {
+        let request = RowGroupRequest::from(metadata);
+        if !request.reads_nothing() {
+            return None;
+        }
+        let RowGroupBuffer {
+            metadata,
+            columns: buffers,
+            ..
+        } = request.into_row_group_buffer(None, None);
+        let columns = metadata.projected_leaves();
+        let row_count = metadata.num_rows();
+        let mut chunks = Vec::with_capacity(columns.len());
+        for (leaf, buffer) in columns.iter().zip(buffers) {
+            let ColumnBuffer::Resolved { parts, .. } = buffer else {
+                return None;
+            };
+            let mut chunk = ColumnChunkPages {
+                dictionary: None,
+                pages: Vec::with_capacity(parts.len()),
+                has_definition_levels: metadata.columns()[*leaf].max_def_level > 0,
+            };
+            let mut value_count = 0;
+            for part in parts {
+                let CachedColumnChunk::Decompressed { header, data, .. } = part else {
+                    return None;
+                };
+                match (
+                    header.r#type,
+                    header.dictionary_page_header,
+                    header.data_page_header,
+                ) {
+                    (PageType::DICTIONARY_PAGE, Some(dictionary), _) => {
+                        chunk.dictionary = Some((
+                            dictionary.num_values as usize,
+                            ColumnChunkPages::join_page_parts(&data),
+                        ));
+                    }
+                    (PageType::DATA_PAGE, _, Some(header)) => {
+                        value_count += i64::from(header.num_values);
+                        chunk.pages.push(DataPage {
+                            header,
+                            data,
+                            filter_mask: None,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+            if value_count != row_count {
+                return None;
+            }
+            chunks.push(chunk);
+        }
+        Some(Self(Box::new(RowGroupContents {
+            metadata,
+            columns,
+            chunks,
+        })))
+    }
+
     pub fn row_count(&self) -> usize {
         self.0.metadata.num_rows() as usize
     }
@@ -303,8 +395,12 @@ impl Unary<DecompressedPage, RowGroupPages> for RowGroupCollector {
 /// find out. Once set, no more row groups are handed out or consumed.
 type Refusal = Arc<OnceLock<String>>;
 
-/// Hands a table's row groups out in file order, each to whichever worker
-/// asks next, so that no thread walks the table before the workers start.
+/// Hands a table's row groups out, each to whichever worker asks next, so
+/// that no thread walks the table before the workers start. The row groups
+/// handed out one after the other lie far apart in the table: the workers
+/// ask at the same time, and the page cache keeps one lock a file, which the
+/// workers would all wait for if they were handed the row groups of the same
+/// few files.
 #[derive(Clone)]
 struct RowGroupClaims {
     table: Arc<ParquetTable>,
@@ -315,10 +411,52 @@ struct RowGroupClaims {
     /// How many row groups were handed out; more than there are once all
     /// are.
     next: Arc<AtomicUsize>,
+    /// How far apart two row groups handed out one after the other lie: a
+    /// number with no divisor in common with the count of row groups, so
+    /// that steps of it reach every row group once.
+    stride: usize,
     refusal: Refusal,
 }
 
 impl RowGroupClaims {
+    /// Claims of the row groups at the positions `selected` of `table`, or
+    /// of all of them when `None`.
+    fn new(
+        table: &Arc<ParquetTable>,
+        selected: Option<Arc<[usize]>>,
+        projection: Arc<Projection>,
+        refusal: Refusal,
+    ) -> Self {
+        let row_group_count = match &selected {
+            Some(selected) => selected.len(),
+            None => table.row_groups().len(),
+        };
+        Self {
+            table: Arc::clone(table),
+            selected,
+            projection,
+            next: Arc::new(AtomicUsize::new(0)),
+            stride: Self::choose_stride(row_group_count),
+            refusal,
+        }
+    }
+
+    /// A stride for `count` row groups: near the golden section of the
+    /// count, which keeps any run of steps spread over all of them.
+    fn choose_stride(count: usize) -> usize {
+        let mut stride = (count as f64 * 0.618) as usize + 1;
+        loop {
+            let (mut larger, mut smaller) = (count.max(1), stride);
+            while smaller != 0 {
+                (larger, smaller) = (smaller, larger % smaller);
+            }
+            if larger == 1 {
+                return stride;
+            }
+            stride += 1;
+        }
+    }
+
     fn count_row_groups(&self) -> usize {
         match &self.selected {
             Some(selected) => selected.len(),
@@ -345,16 +483,23 @@ impl Receiver<QueryRowGroupMetadata> for RowGroupClaims {
             return None;
         }
         let claimed = self.next.fetch_add(1, Ordering::Relaxed);
-        (claimed < self.count_row_groups()).then(|| {
+        let count = self.count_row_groups();
+        (claimed < count).then(|| {
+            let place = (claimed as u128 * self.stride as u128 % count as u128) as usize;
             let index = match &self.selected {
-                Some(selected) => selected[claimed],
-                None => claimed,
+                Some(selected) => selected[place],
+                None => place,
             };
+            // Every page of the row group holds the projection for a while,
+            // on whichever worker has the page. One projection for all the
+            // row groups would have all the workers count their holds in
+            // one place, each waiting for the others; a row group's own is
+            // counted by the few workers that have its pages.
             QueryRowGroupMetadata::new(
                 &self.table,
                 index,
                 RowSelection::All,
-                Arc::clone(&self.projection),
+                Arc::new(Projection::clone(&self.projection)),
             )
         })
     }
@@ -431,6 +576,219 @@ impl<C: RowGroupConsumer> Unary<RowGroupPages, C> for ConsumerUnary<C> {
     }
 }
 
+/// The row groups a scan could not read from the page cache alone, by their
+/// positions in the table.
+type Uncached = Arc<Mutex<Vec<usize>>>;
+
+struct CachedConsumerFactory<C> {
+    consumer: C,
+    refusal: Refusal,
+    uncached: Uncached,
+}
+
+/// Takes row groups, reads each from the page cache and consumes it, all on
+/// one worker.
+struct CachedConsumerUnary<C> {
+    consumer: Option<C>,
+    refusal: Refusal,
+    uncached: Uncached,
+}
+
+impl<C: RowGroupConsumer> UnaryFactory<QueryRowGroupMetadata, C> for CachedConsumerFactory<C> {
+    type Unary = CachedConsumerUnary<C>;
+
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
+        Built::new(CachedConsumerUnary {
+            consumer: Some(self.consumer),
+            refusal: self.refusal,
+            uncached: self.uncached,
+        })
+    }
+}
+
+impl<C: RowGroupConsumer> Unary<QueryRowGroupMetadata, C> for CachedConsumerUnary<C> {
+    fn consume(
+        &mut self,
+        metadata: QueryRowGroupMetadata,
+        _output: &mut dyn Sender<C>,
+        _io: &mut dispatch::OperatorIO,
+    ) -> dispatch::UnaryResult<()> {
+        if self.refusal.get().is_some() {
+            return Ok(());
+        }
+        let index = metadata.index();
+        let Some(row_group) = RowGroupPages::read_cached(metadata) else {
+            self.uncached
+                .lock()
+                .expect("no holder of the lock panics")
+                .push(index);
+            return Ok(());
+        };
+        let consumer = self
+            .consumer
+            .as_mut()
+            .expect("a consumer is handed back only at the finish");
+        match consumer.consume(&row_group) {
+            Err(Error::Unsupported(reason)) => {
+                // Another worker may have refused first; either reason does.
+                let _ = self.refusal.set(reason);
+                Ok(())
+            }
+            result => result.map_err(crate::op_err),
+        }
+    }
+
+    fn finish(&mut self, output: &mut dyn Sender<C>) -> dispatch::UnaryResult<bool> {
+        if let Some(mut consumer) = self.consumer.take() {
+            // Every worker is done with its last row group by now, so the
+            // list of those left over is whole. With any left over, the
+            // consumer has more to take and is finished after them.
+            let is_all_read = self
+                .uncached
+                .lock()
+                .expect("no holder of the lock panics")
+                .is_empty();
+            if is_all_read {
+                consumer.finish();
+            }
+            output.send(consumer)?;
+        }
+        Ok(true)
+    }
+}
+
+/// What one worker does with the numbers it takes of a count that is handed
+/// out to all the workers.
+pub trait IndexConsumer: Send + 'static {
+    /// Fails with [`Error::Unsupported`] to end the work with that error.
+    fn consume(&mut self, index: usize) -> Result<(), Error>;
+}
+
+/// Hands the numbers below `count` out, each to whichever worker asks next.
+#[derive(Clone)]
+struct IndexClaims {
+    count: usize,
+    /// How many numbers were handed out; more than `count` once all are.
+    next: Arc<AtomicUsize>,
+    refusal: Refusal,
+}
+
+impl RootChannelFactory<usize> for IndexClaims {
+    type Receiver = Self;
+
+    fn build(self, _context: &OperatorBuildContext) -> Self {
+        self
+    }
+}
+
+impl Receiver<usize> for IndexClaims {
+    fn is_empty(&self) -> bool {
+        self.next.load(Ordering::Relaxed) >= self.count || self.refusal.get().is_some()
+    }
+
+    fn try_recv(&self) -> Option<usize> {
+        if self.is_empty() {
+            return None;
+        }
+        let claimed = self.next.fetch_add(1, Ordering::Relaxed);
+        (claimed < self.count).then_some(claimed)
+    }
+
+    fn steal(&self) -> Option<usize> {
+        self.try_recv()
+    }
+}
+
+struct IndexConsumerFactory<C> {
+    consumer: C,
+    refusal: Refusal,
+}
+
+struct IndexConsumerUnary<C> {
+    consumer: Option<C>,
+    refusal: Refusal,
+}
+
+impl<C: IndexConsumer> UnaryFactory<usize, C> for IndexConsumerFactory<C> {
+    type Unary = IndexConsumerUnary<C>;
+
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
+        Built::new(IndexConsumerUnary {
+            consumer: Some(self.consumer),
+            refusal: self.refusal,
+        })
+    }
+}
+
+impl<C: IndexConsumer> Unary<usize, C> for IndexConsumerUnary<C> {
+    fn consume(
+        &mut self,
+        index: usize,
+        _output: &mut dyn Sender<C>,
+        _io: &mut dispatch::OperatorIO,
+    ) -> dispatch::UnaryResult<()> {
+        if self.refusal.get().is_some() {
+            return Ok(());
+        }
+        let consumer = self
+            .consumer
+            .as_mut()
+            .expect("a consumer is handed back only at the finish");
+        match consumer.consume(index) {
+            Err(Error::Unsupported(reason)) => {
+                // Another worker may have refused first; either reason does.
+                let _ = self.refusal.set(reason);
+                Ok(())
+            }
+            result => result.map_err(crate::op_err),
+        }
+    }
+
+    fn finish(&mut self, output: &mut dyn Sender<C>) -> dispatch::UnaryResult<bool> {
+        if let Some(consumer) = self.consumer.take() {
+            output.send(consumer)?;
+        }
+        Ok(true)
+    }
+}
+
+/// Hands every number below `count` to the consumer of whichever worker
+/// takes it: work on memory, split in `count` parts, done by all the
+/// workers. `create_consumer` is called once per worker; the consumers come
+/// back in no particular order. Fails with the first [`Error::Unsupported`]
+/// a consumer fails with.
+pub fn consume_indices<C: IndexConsumer>(
+    dispatcher: &DataFlowDispatcher,
+    count: usize,
+    create_consumer: impl Fn() -> C,
+) -> Result<Vec<C>, Error> {
+    let workers = dispatcher.worker_count();
+    let claims = IndexClaims {
+        count,
+        next: Arc::new(AtomicUsize::new(0)),
+        refusal: Refusal::default(),
+    };
+    let siblings = Arc::new(AtomicUsize::new(workers));
+    let operators: Vec<_> = (0..workers)
+        .map(|_| {
+            RootUnaryOperatorFactory::new(
+                IndexConsumerFactory {
+                    consumer: create_consumer(),
+                    refusal: Arc::clone(&claims.refusal),
+                },
+                claims.clone(),
+                siblings.clone(),
+                dispatcher.plan_node_id(),
+            )
+        })
+        .collect();
+    let consumers = OperatorSpec::new(dispatcher.clone(), operators).collect()?;
+    match claims.refusal.get() {
+        Some(reason) => Err(Error::Unsupported(reason.clone())),
+        None => Ok(consumers),
+    }
+}
+
 /// Reads `columns` of every row group of `table`, handing each row group to
 /// the consumer of whichever worker takes it. `create_consumer` is called
 /// once per worker; the consumers come back in no particular order. Fails
@@ -454,14 +812,45 @@ pub fn scan_some_row_groups<C: RowGroupConsumer>(
     create_consumer: impl Fn() -> C,
 ) -> Result<Vec<C>, Error> {
     let workers = dispatcher.worker_count();
+    let cached_claims = RowGroupClaims::new(
+        table,
+        selected.map(Arc::from),
+        Arc::new(Projection::columns(columns.iter().copied())),
+        Refusal::default(),
+    );
+    let uncached = Uncached::default();
+    let siblings = Arc::new(AtomicUsize::new(workers));
+    let readers: Vec<_> = (0..workers)
+        .map(|_| {
+            RootUnaryOperatorFactory::new(
+                CachedConsumerFactory {
+                    consumer: create_consumer(),
+                    refusal: Arc::clone(&cached_claims.refusal),
+                    uncached: Arc::clone(&uncached),
+                },
+                cached_claims.clone(),
+                siblings.clone(),
+                dispatcher.plan_node_id(),
+            )
+        })
+        .collect();
+    let consumers: Vec<C> = OperatorSpec::new(dispatcher.clone(), readers).collect()?;
+    if let Some(reason) = cached_claims.refusal.get() {
+        return Err(Error::Unsupported(reason.clone()));
+    }
+    let uncached = std::mem::take(&mut *uncached.lock().expect("no holder of the lock panics"));
+    if uncached.is_empty() {
+        return Ok(consumers);
+    }
+
     let topology = dispatcher.topology();
-    let claims = RowGroupClaims {
-        table: Arc::clone(table),
-        selected: selected.map(Arc::from),
-        projection: Arc::new(Projection::columns(columns.iter().copied())),
-        next: Arc::new(AtomicUsize::new(0)),
-        refusal: Refusal::default(),
-    };
+    let claims = RowGroupClaims::new(
+        table,
+        Some(Arc::from(uncached)),
+        Arc::clone(&cached_claims.projection),
+        Arc::clone(&cached_claims.refusal),
+    );
+    let mut consumers = consumers.into_iter();
     let siblings = Arc::new(AtomicUsize::new(workers));
     let read_medium = table.get_read_medium();
     // Every row group is claimed as one whose pages are cached; a fetcher
@@ -502,7 +891,9 @@ pub fn scan_some_row_groups<C: RowGroupConsumer>(
                 .collect(),
             (0..workers)
                 .map(|_| ConsumerFactory {
-                    consumer: create_consumer(),
+                    consumer: consumers
+                        .next()
+                        .expect("every worker handed its consumer back"),
                     refusal: Arc::clone(&claims.refusal),
                 })
                 .collect(),

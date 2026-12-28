@@ -16,6 +16,9 @@ pub struct HugeWords {
     mapping: *mut libc::c_void,
     mapped_bytes: usize,
     len: usize,
+    /// Whether the processor zeroes memory a cache line of 64 bytes at a
+    /// time, without reading it.
+    zeroes_lines_unread: bool,
 }
 
 // SAFETY: the mapping is owned, and reached only as atomics.
@@ -25,6 +28,37 @@ unsafe impl Sync for HugeWords {}
 
 impl HugeWords {
     pub fn new(len: usize) -> Result<Self, Error> {
+        let (mapping, mapped_bytes) = Self::map(len)?;
+        Ok(Self {
+            mapping,
+            mapped_bytes,
+            len,
+            zeroes_lines_unread: Self::find_whether_lines_zero_unread(),
+        })
+    }
+
+    fn find_whether_lines_zero_unread() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let zeroing: u64;
+            // SAFETY: reads a register every program may read.
+            unsafe {
+                std::arch::asm!(
+                    "mrs {zeroing}, dczid_el0",
+                    zeroing = out(reg) zeroing,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            // Zeroing is allowed, of two to the fourth words of four bytes.
+            zeroing & 0b1_1111 == 4
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        false
+    }
+
+    /// Maps zeroed memory for `len` words on huge pages, and returns where
+    /// and how many bytes.
+    fn map(len: usize) -> Result<(*mut libc::c_void, usize), Error> {
         let bytes = (len.max(1) * 8).div_ceil(HUGE_PAGE_BYTES) * HUGE_PAGE_BYTES;
         // A mapping does not start on a huge page by itself: map one huge
         // page more and give back what lies before and after.
@@ -60,11 +94,31 @@ impl HugeWords {
             libc::madvise(mapping, bytes, libc::MADV_HUGEPAGE);
             mapping
         };
-        Ok(Self {
-            mapping,
-            mapped_bytes: bytes,
-            len,
-        })
+        Ok((mapping, bytes))
+    }
+
+    /// Zeroes the eight words from `index`, which start a cache line: for
+    /// a line about to be written whole, which the processor would
+    /// otherwise read from memory first.
+    #[inline(always)]
+    pub fn zero_line(&self, index: usize) {
+        assert!(index % 8 == 0 && index + 8 <= self.len);
+        #[cfg(target_arch = "aarch64")]
+        if self.zeroes_lines_unread {
+            // SAFETY: the 64 bytes the instruction zeroes are the eight
+            // words from `index`, which lie inside the mapping.
+            unsafe {
+                std::arch::asm!(
+                    "dc zva, {address}",
+                    address = in(reg) (self.mapping as *const AtomicU64).add(index),
+                    options(nostack, preserves_flags)
+                );
+            }
+            return;
+        }
+        for word in &self.as_slice()[index..index + 8] {
+            word.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn as_slice(&self) -> &[AtomicU64] {
@@ -85,7 +139,7 @@ impl HugeWords {
 
 impl Drop for HugeWords {
     fn drop(&mut self) {
-        // SAFETY: the mapping was made by `new` and is not used after this.
+        // SAFETY: the mapping was made by `map` and is not used after this.
         unsafe {
             libc::munmap(self.mapping, self.mapped_bytes);
         }
@@ -107,5 +161,21 @@ mod tests {
         assert_eq!(words.as_slice().len(), 300_000);
         assert_eq!(words.as_slice()[0].load(Ordering::Relaxed), 0);
         assert_eq!(words.as_slice()[299_999].load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn a_line_is_zeroed_and_the_words_beside_it_kept() {
+        let words = HugeWords::new(64).unwrap();
+        for word in words.as_slice() {
+            word.store(7, Ordering::Relaxed);
+        }
+
+        words.zero_line(8);
+
+        let stored: Vec<u64> = words.as_slice()[7..17]
+            .iter()
+            .map(|word| word.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(stored, [7, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
     }
 }

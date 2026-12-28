@@ -82,19 +82,21 @@ impl HybridDecoder {
     }
 
     /// Appends to `runs` where each run of the page's `value_count` indices
-    /// lies. The page is data page `page` of its chunk and starts at row
-    /// `first_row`. Fails for a page whose runs end before its indices do.
+    /// lies, up to the run row `last_row` lies in. The page is data page
+    /// `page` of its chunk and starts at row `first_row`. Fails for a page
+    /// whose runs end before its indices do.
     pub fn place_runs(
         page_body: Bytes,
         page: usize,
         first_row: usize,
         value_count: usize,
+        last_row: usize,
         runs: &mut Vec<PlacedRun>,
     ) -> Result<(), String> {
         let mut decoder = Self::new(page_body);
         let end_row = first_row + value_count;
         let mut row = first_row;
-        while row < end_row {
+        while row < end_row && row <= last_row {
             if decoder.position >= decoder.bytes.len() {
                 return Err("a page's runs end before its indices do".into());
             }

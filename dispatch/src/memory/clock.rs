@@ -94,6 +94,13 @@ struct Lives {
 #[derive(Default)]
 struct PinnedCount(AtomicUsize);
 
+/// How many counts the pinned slots of one cache in one region are spread
+/// over. A slot is counted in the one its index picks, so its first reader
+/// and its last write the same count, and readers of different slots mostly
+/// write different ones: with one count for all of them, every worker taking
+/// or letting go of any slot would wait for the same cache line.
+const PINNED_STRIPES: usize = 256;
+
 struct Slot {
     owner: AtomicU8,
     lives: AtomicU8,
@@ -121,7 +128,9 @@ pub struct Clock {
     /// [`count_pinned`](Self::count_pinned) and
     /// [`count_unpinned`](Self::count_unpinned), which the ring calls as a
     /// slot gains its first reader and loses its last.
-    pinned: Box<[Box<[PinnedCount]>]>,
+    ///
+    /// Each is [`PINNED_STRIPES`] counts, whose sum is the number.
+    pinned: Box<[Box<[Box<[PinnedCount]>]>]>,
     lives: Box<[Lives]>,
 }
 
@@ -158,7 +167,15 @@ impl Clock {
                 .collect(),
             pinned: policies
                 .iter()
-                .map(|_| (0..region_count).map(|_| PinnedCount::default()).collect())
+                .map(|_| {
+                    (0..region_count)
+                        .map(|_| {
+                            (0..PINNED_STRIPES)
+                                .map(|_| PinnedCount::default())
+                                .collect()
+                        })
+                        .collect()
+                })
                 .collect(),
             lives: policies
                 .iter()
@@ -254,7 +271,7 @@ impl Clock {
     /// [`count_unpinned`](Self::count_unpinned) is given.
     pub fn count_pinned(&self, slot: usize) {
         if let Some(cache) = self.owner(slot) {
-            self.pinned[cache.index()][self.region_of(slot)]
+            self.pinned[cache.index()][self.region_of(slot)][slot % PINNED_STRIPES]
                 .0
                 .fetch_add(1, Relaxed);
         }
@@ -267,6 +284,7 @@ impl Clock {
     pub fn count_unpinned(&self, slot: usize, owner: Option<CacheId>) {
         if let Some(cache) = owner {
             let pinned_before = self.pinned[cache.index()][self.region_of(slot)]
+                [slot % PINNED_STRIPES]
                 .0
                 .fetch_sub(1, Relaxed);
             debug_assert!(
@@ -281,8 +299,12 @@ impl Clock {
     /// the other while peers bind, release, pin and unpin, so the answer may
     /// be off by the few slots that changed in between.
     pub fn count_unpinned_in_region(&self, cache: CacheId, region: usize) -> usize {
+        let pinned: usize = self.pinned[cache.index()][region]
+            .iter()
+            .map(|count| count.0.load(Relaxed))
+            .sum();
         self.count_owned_in_region(cache, region)
-            .saturating_sub(self.pinned[cache.index()][region].0.load(Relaxed))
+            .saturating_sub(pinned)
     }
 
     /// The most passes of its hand any slot can survive untouched (the lives
