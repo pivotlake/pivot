@@ -3,7 +3,7 @@
 //! aggregates have no per-row `compile`; they are lowered by the Aggregate
 //! operator (see [`crate::compile`]).
 
-use super::{Expression, Ref};
+use super::{Cast, Expression, Ref};
 use crate::compile;
 use crate::output_definition::{self, DefinitionParameters, write_fields};
 use crate::types::Type;
@@ -61,7 +61,13 @@ impl NumericAggregate {
         let argument_type = argument.result_type()?;
         let argument = argument.define_value(parameters)?;
         Ok(match argument_type {
-            Type::Float32 | Type::Float64 => format!("AggregateFunction::SumOfFloats({argument})"),
+            Type::Float64 => format!("AggregateFunction::SumOfFloats({argument})"),
+            // Floats of 32 bits are added up as ones of 64.
+            Type::Float32 => {
+                let target = "NumberType::Double".to_string();
+                let argument = Cast::define_cast(&argument, target);
+                format!("AggregateFunction::SumOfFloats({argument})")
+            }
             Type::Decimal { scale, .. } => {
                 let fields = [("argument", argument), ("scale", scale.to_string())];
                 write_fields("AggregateFunction::SumOfDecimals", &fields)

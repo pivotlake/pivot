@@ -73,7 +73,6 @@ impl Arithmetic {
             ArithmeticOp::Add => "ArithmeticOperator::Add",
             ArithmeticOp::Sub => "ArithmeticOperator::Subtract",
             ArithmeticOp::Mul => "ArithmeticOperator::Multiply",
-            ArithmeticOp::Rem if self.return_type == Type::Float64 => return Ok(None),
             ArithmeticOp::Rem => "ArithmeticOperator::Remainder",
         };
         match define_number_type(&self.return_type) {

@@ -8,7 +8,9 @@ use crate::pipeline::sort::{bounds_first_rows, can_be_sorted, sort_key};
 use crate::scan::parquet_table::has_types;
 use crate::sql::expression::evaluate;
 use crate::sql::order::{Answers, SortKey, comes_before, has_value_before, limit, sort, take_rows};
-use crate::sql::value::{Row, Rows, Value, are_bytes_before, find_place_of_float};
+use crate::sql::value::{
+    Row, Rows, Value, are_bytes_before, find_place_of_float, find_place_of_single,
+};
 use dispatch::OrderBy;
 use planner::types::Type;
 use vstd::multiset::Multiset;
@@ -30,6 +32,7 @@ pub open spec fn can_be_compared(value: Value, other: Value) -> bool {
         (Value::Time(_), Value::Time(_)) => true,
         (Value::Binary(_), Value::Binary(_)) => true,
         (Value::Float(_), Value::Float(_)) => true,
+        (Value::Real(_), Value::Real(_)) => true,
         (
             Value::Decimal { scale, .. },
             Value::Decimal { scale: other_scale, .. },
@@ -149,6 +152,9 @@ proof fn different_values_are_in_one_order(key: SortKey, value: Value, other: Va
     if let (Value::Float(number), Value::Float(other)) = (value, other) {
         different_floats_have_different_places(number, other);
     }
+    if let (Value::Real(number), Value::Real(other)) = (value, other) {
+        different_singles_have_different_places(number, other);
+    }
 }
 
 proof fn different_floats_have_different_places(number: f64, other: f64)
@@ -156,6 +162,14 @@ proof fn different_floats_have_different_places(number: f64, other: f64)
         number != other,
     ensures
         find_place_of_float(number) != find_place_of_float(other),
+{
+}
+
+proof fn different_singles_have_different_places(number: f32, other: f32)
+    requires
+        number != other,
+    ensures
+        find_place_of_single(number) != find_place_of_single(other),
 {
 }
 

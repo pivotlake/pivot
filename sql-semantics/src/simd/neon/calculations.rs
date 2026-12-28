@@ -5,11 +5,11 @@ use super::*;
 #[cfg(any(test, verus_only))]
 use crate::simd::bits::{take_into_checksum, zeros_before_u8, zeros_before_u16, zeros_before_u32};
 #[cfg(any(test, verus_only))]
-use crate::simd::float_order::{is_larger_number, is_same_number};
-#[cfg(any(test, verus_only))]
 use crate::simd::instructions::ExactNumber;
 #[cfg(any(test, verus_only))]
 use crate::sql::float::{add_floats, divide_floats, multiply_floats, subtract_floats};
+#[cfg(any(test, verus_only))]
+use crate::sql::float_order::{is_larger_number, is_same_number};
 
 promise_sums! {
     int8x16_t as i8x16[16]: vaddq_s8, vsubq_s8;

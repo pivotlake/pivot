@@ -4,8 +4,8 @@ use super::common::*;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{
-    ArrayRef, Date32Array, Decimal64Array, Float64Array, Int32Array, Int64Array, StringArray,
-    StringViewArray,
+    ArrayRef, Date32Array, Decimal64Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    StringArray, StringViewArray,
 };
 use insta::assert_snapshot;
 use parquet_variant_compute::json_to_variant;
@@ -293,6 +293,50 @@ fn spells_out_calculations_and_searches(mut testing_planner: TestingPlanner) {
     assert!(case.contains("Expression::Case{conditions:seq![Expression::Compare{"));
     assert!(not_like.contains("Expression::Not(Box::new(Expression::Like{text:"));
     assert!(contains.contains("place:TextPlace::Anywhere,searched:"));
+}
+
+#[rstest]
+fn spells_out_casts_and_rounding(mut testing_planner: TestingPlanner) {
+    let decimals = Decimal64Array::from(vec![15]).with_precision_and_scale(15, 4);
+    let decimal = Type::Decimal {
+        precision: 15,
+        scale: 4,
+    };
+    let columns = [
+        (
+            "r",
+            Type::Float32,
+            Arc::new(Float32Array::from(vec![0.5])) as ArrayRef,
+        ),
+        ("x", Type::Float64, Arc::new(Float64Array::from(vec![0.5]))),
+        ("d", decimal, Arc::new(decimals.unwrap())),
+    ];
+    testing_planner.add_table("numbers", &columns);
+    let mut define_output = |expression: &str| {
+        let sql = format!("SELECT {expression} FROM numbers");
+        let definition = testing_planner.plan(&sql).unwrap().define_output().unwrap();
+        let (_, output) = definition.module.split_once("fn plan_output").unwrap();
+        output.split_whitespace().collect::<String>()
+    };
+
+    let remainder = define_output("r % r");
+    let integer = define_output("CAST(x AS BIGINT)");
+    let hundreds = define_output("round(d, -2)");
+    let floor = define_output("floor(r)");
+    let too_many_places = define_output("round(x, 23)");
+
+    let real = "operator:ArithmeticOperator::Remainder,right:Box::new(Expression::Column(0)),\
+                result:NumberType::Real,";
+    assert!(remainder.contains(real));
+    assert!(integer.contains(
+        "Expression::Cast{input:Box::new(Expression::Column(0)),target:NumberType::Integer{\
+         smallest:i64::MINasint,"
+    ));
+    assert!(hundreds.contains("places:-2,result:NumberType::Decimal{precision:"));
+    assert!(floor.contains(
+        "Expression::Floor{input:Box::new(Expression::Column(0)),result:NumberType::Real,}"
+    ));
+    assert!(too_many_places.contains("Expression::Call{"));
 }
 
 #[rstest]

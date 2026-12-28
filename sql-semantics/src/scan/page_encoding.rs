@@ -13,7 +13,7 @@ use crate::pipeline::column_type::has_digits;
 #[cfg(verus_only)]
 use crate::scan::delta_encoding::{numbers_from_differences, text_after_lengths};
 #[cfg(verus_only)]
-use crate::sql::float::{float_of_bits, single_of_bits, widen};
+use crate::sql::float::{float_of_bits, single_of_bits};
 #[cfg(verus_only)]
 use crate::sql::value::Value;
 use parquet_engine::PhysicalType;
@@ -142,7 +142,7 @@ pub open spec fn plain_value(
         },
         PhysicalType::Float => match bytes_at(bytes, 4, i) {
             Some(value) if column_type is Float32 => Some(
-                Value::Float(widen(single_of_bits(number_of(value) as u32))),
+                Value::Real(single_of_bits(number_of(value) as u32)),
             ),
             _ => None,
         },

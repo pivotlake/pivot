@@ -321,7 +321,9 @@ impl Function {
         }
     }
 
-    /// Writes down what a call to this function returns. `None` if that is not spelled out.
+    /// Writes down what a call to this function returns. `None` if that is not spelled out, so that
+    /// it is whatever the code of the function returns. `sql::function` in `sql-semantics` has the
+    /// list of these.
     pub(crate) fn define_value(
         &self,
         parameters: &mut DefinitionParameters,
@@ -343,6 +345,7 @@ impl Function {
             Function::Like(like) => like.define_value(parameters).map(Some),
             Function::Arithmetic(arithmetic) => arithmetic.define_value(parameters),
             Function::Divide(divide) => divide.define_value(parameters),
+            Function::Round(round) => round.define_value(parameters),
             Function::DateTrunc(date_trunc) => date_trunc.define_value(parameters),
             Function::TimeBucket(time_bucket) => time_bucket.define_value(parameters),
             Function::VariantGet(variant_get) => variant_get.define_value(parameters),
@@ -353,7 +356,23 @@ impl Function {
             Function::DropCache => Err(output_definition::Error::UndefinedExpression(
                 Expression::Function(self.clone()),
             )),
-            _ => Ok(None),
+            Function::Length(_)
+            | Function::ByteLength(_)
+            | Function::ChangeCase { .. }
+            | Function::FormatBytes(_)
+            | Function::RegexpReplace(_)
+            | Function::RegexpExtract(_)
+            | Function::RegexpFullMatch(_)
+            | Function::RegexpJitReplace(_)
+            | Function::Logarithm(_)
+            | Function::Concat(_)
+            | Function::Substring(_)
+            | Function::DatePart(_)
+            | Function::IntervalArithmetic(_)
+            | Function::TemporalConvert(_)
+            | Function::NormalizedInterval(_)
+            | Function::StructPack(_)
+            | Function::StructExtract(_) => Ok(None),
         }
     }
 

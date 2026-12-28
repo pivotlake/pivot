@@ -35,9 +35,9 @@ impl Divide {
         parameters: &mut DefinitionParameters,
     ) -> Result<Option<String>, output_definition::Error> {
         let types = (self.left.result_type()?, self.right.result_type()?);
-        let is_double = types == (Type::Float64, Type::Float64);
+        let has_same_types = types == (self.return_type.clone(), self.return_type.clone());
         match define_number_type(&self.return_type) {
-            Some(result) if is_double => {
+            Some(result) if has_same_types => {
                 let left = self.left.define_value(parameters)?;
                 let right = self.right.define_value(parameters)?;
                 let operator = "ArithmeticOperator::Divide";

@@ -4,11 +4,11 @@ use super::*;
 #[cfg(any(test, verus_only))]
 use crate::simd::bits::{zeros_before_u32, zeros_before_u64};
 #[cfg(any(test, verus_only))]
-use crate::simd::float_order::is_larger_number;
-#[cfg(any(test, verus_only))]
 use crate::simd::instructions::ExactNumber;
 #[cfg(any(test, verus_only))]
 use crate::sql::float::{add_floats, divide_floats, multiply_floats, subtract_floats};
+#[cfg(any(test, verus_only))]
+use crate::sql::float_order::is_larger_number;
 
 promise_sums! {
     [if has_avx512]

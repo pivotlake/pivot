@@ -709,7 +709,8 @@ fn find_defined_type(value_type: &Type) -> Option<&'static str> {
         Type::UInt32 => "u32",
         Type::UInt64 => "u64",
         Type::Int128 => "i128",
-        Type::Float32 | Type::Float64 => "f64",
+        Type::Float32 => "f32",
+        Type::Float64 => "f64",
         Type::Decimal { .. } => "Decimal",
         Type::Utf8 => "&[u8]",
         Type::Date => "Days",
@@ -798,8 +799,10 @@ pub(crate) fn define_expressions(
     Ok(write_sequence(&expressions))
 }
 
-/// The type of a calculated number. `None` if the definition of calculating does not cover
-/// numbers of `value_type`, or if they are no numbers.
+/// The largest exponent for which the power of ten is a float, without being rounded.
+pub(crate) const LARGEST_EXACT_POWER: u32 = 22;
+
+/// The type of a calculated number. `None` for a type that has no numbers.
 pub(crate) fn define_number_type(value_type: &Type) -> Option<String> {
     let integer = match value_type {
         Type::Int8 => "i8",
@@ -811,6 +814,7 @@ pub(crate) fn define_number_type(value_type: &Type) -> Option<String> {
         Type::UInt32 => "u32",
         Type::UInt64 => "u64",
         Type::Int128 => return Some("NumberType::HugeInteger".to_string()),
+        Type::Float32 => return Some("NumberType::Real".to_string()),
         Type::Float64 => return Some("NumberType::Double".to_string()),
         Type::Decimal { precision, scale } => {
             return Some(format!(

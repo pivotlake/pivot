@@ -6,7 +6,7 @@
 use crate::pipeline::arrow_batch;
 use crate::pipeline::column::Column;
 #[cfg(verus_only)]
-use crate::pipeline::column_type::{can_be_cast, is_null_or_value};
+use crate::pipeline::column_type::{can_be_cast, cast_to_type, is_null_or_value, keeps_values};
 use crate::pipeline::column_value::ColumnValue;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::value_or_null;
@@ -171,8 +171,8 @@ pub trait Batch: Sized {
                     == value_or_null(values@[row]),
     ;
 
-    /// The same values, with `column` held as `column_type`. Fails if that does not have one
-    /// of them, like an integer that needs more bits.
+    /// The batch with `column` cast to `column_type`, as `CAST` does. Fails if that type does not
+    /// have one of the values, like an integer that needs more bits.
     fn cast_column(&self, column: usize, column_type: Type) -> (result: Result<
         Self,
         UnaryError,
@@ -182,7 +182,12 @@ pub trait Batch: Sized {
             can_be_cast(self.column_types()[column as int], column_type),
         ensures
             result matches Ok(cast) ==> {
-                &&& cast.rows() == self.rows()
+                let own_type = self.column_types()[column as int];
+                &&& cast.rows() == self.rows().map_values(
+                    |row: Row|
+                        row.update(column as int, cast_to_type(row[column as int], column_type)),
+                )
+                &&& keeps_values(own_type, column_type) ==> cast.rows() == self.rows()
                 &&& cast.column_types() == self.column_types().update(column as int, column_type)
             },
     ;

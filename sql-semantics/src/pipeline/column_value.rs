@@ -7,7 +7,6 @@ use crate::pipeline::write_arrow::{
     WriteColumn, WriteDecimals, WriteElements, WriteUuids, WriteViews,
 };
 #[cfg(verus_only)]
-use crate::sql::float::widen;
 #[cfg(verus_only)]
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
@@ -514,7 +513,6 @@ impl<'a> ColumnValue<'a> for f64 {
     }
 }
 
-/// It is the same number as a float of 64 bits, which is how proofs see it.
 impl<'a> ColumnValue<'a> for f32 {
     #[cfg(not(verus_only))]
     type Values = Float32Array;
@@ -523,7 +521,7 @@ impl<'a> ColumnValue<'a> for f32 {
     type Writer = WriteElements<PrimitiveBuilder<Float32Type>>;
 
     open spec fn sql_value(self) -> Value {
-        Value::Float(widen(self))
+        Value::Real(self)
     }
 
     open spec fn can_read(column_type: Type) -> bool {

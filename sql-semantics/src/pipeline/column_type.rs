@@ -10,6 +10,8 @@ use crate::pipeline::column_value::{
     is_null_or,
 };
 #[cfg(verus_only)]
+use crate::sql::number::{NumberType, cast};
+#[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 use arrow_schema::{DataType, Field};
 use planner::types::{StructField, Type, physical_arrow_type};
@@ -90,7 +92,8 @@ pub open spec fn is_null_or_value(row: Row, column: int, column_type: Type) -> b
                 precision as nat,
             )
         },
-        Type::Float32 | Type::Float64 => is_null_or::<f64>(row, column),
+        Type::Float32 => is_null_or::<f32>(row, column),
+        Type::Float64 => is_null_or::<f64>(row, column),
         Type::Utf8 => is_null_or::<&[u8]>(row, column),
         Type::Variant => 0 <= column < row.len() && (row[column] is Null || row[column] is Variant),
         Type::Interval => is_null_or::<Interval>(row, column),
@@ -141,12 +144,60 @@ pub open spec fn has_order(column_type: Type) -> bool {
     }
 }
 
-/// Whether a column of type `from` can be cast to type `to` so that all values stay the same.
-/// The cast fails if `to` does not have one of them.
+/// The type that SQL calculates with for the numbers of a column. `None` if it has no numbers.
+pub open spec fn number_type(column_type: Type) -> Option<NumberType> {
+    let integers = |smallest: int, largest: int| Some(NumberType::Integer { smallest, largest });
+    match column_type {
+        Type::Int8 => integers(i8::MIN as int, i8::MAX as int),
+        Type::Int16 => integers(i16::MIN as int, i16::MAX as int),
+        Type::Int32 => integers(i32::MIN as int, i32::MAX as int),
+        Type::Int64 => integers(i64::MIN as int, i64::MAX as int),
+        Type::UInt8 => integers(0, u8::MAX as int),
+        Type::UInt16 => integers(0, u16::MAX as int),
+        Type::UInt32 => integers(0, u32::MAX as int),
+        Type::UInt64 => integers(0, u64::MAX as int),
+        Type::Int128 => Some(NumberType::HugeInteger),
+        Type::Float32 => Some(NumberType::Real),
+        Type::Float64 => Some(NumberType::Double),
+        Type::Decimal { precision, scale } => Some(
+            NumberType::Decimal { precision: precision as nat, scale: scale as int },
+        ),
+        _ => None,
+    }
+}
+
+/// Whether a column of type `from` can be cast to type `to`. The cast fails if `to` does not have
+/// one of the values.
 pub open spec fn can_be_cast(from: Type, to: Type) -> bool {
+    ||| keeps_values(from, to)
+    ||| number_type(from) is Some && number_type(to) is Some && !is_rounded_differently(from, to)
+}
+
+/// What a value of a column is after the column is cast to `column_type`.
+pub open spec fn cast_to_type(value: Value, column_type: Type) -> Value {
+    match number_type(column_type) {
+        Some(target) => cast(value, target),
+        None => value,
+    }
+}
+
+/// Whether Arrow gives other floats for this cast than `cast` says. It turns an integer of 128 bits
+/// into a float of 64 bits before one of 32, and no float is exactly 10^23, or a larger power of
+/// ten.
+pub open spec fn is_rounded_differently(from: Type, to: Type) -> bool {
+    ||| from is Int128 && to is Float32
+    ||| is_float(from) && has_many_places(to)
+    ||| has_many_places(from) && is_float(to)
+}
+
+pub open spec fn has_many_places(column_type: Type) -> bool {
+    column_type matches Type::Decimal { scale, .. } && scale > 22
+}
+
+/// Whether all values stay the same if a column of type `from` is cast to type `to`.
+pub open spec fn keeps_values(from: Type, to: Type) -> bool {
     ||| from == to
     ||| is_integer(from) && is_integer(to)
-    ||| from is Float32 && to is Float64
     ||| from matches Type::Decimal { precision, scale } && to matches Type::Decimal {
         precision: most_digits,
         scale: same_scale,

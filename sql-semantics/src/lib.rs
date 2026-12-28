@@ -17,15 +17,15 @@
 //! Verus does not read `arrow_batch`, `run_on_dispatch` and `proved_plan`, nor the parts of
 //! the other modules that are marked `#[cfg(not(verus_only))]`.
 //!
-//! The rest is not trusted. `facts` has what several proofs share. `examples` has whole
-//! queries written against the interfaces: `answer_plan` returns the rows that pass some
-//! conditions, in two ways, `log_counts` counts rows in groups, `latency_over_time` sums up a
-//! column for each bucket of time, `top_services` returns the largest groups in order,
-//! `slowest_requests` the first rows in order, `document_rows` reads values at a path of a
-//! variant, and `request_teams` joins two tables. `read_pages` decodes the pages of a table in
-//! place of pivot's decoder, also those of variants, and `many_at_once` has loops that use `simd`.
-//! An `answer_plan` builds the chain for a query, and ensures that the chain returns the rows of
-//! the plan.
+//! The rest is not trusted. `facts` has what several proofs share, and `calculations` has
+//! functions that cast and round numbers. `examples` has whole queries written against the
+//! interfaces: `answer_plan` returns the rows that pass some conditions, in two ways,
+//! `log_counts` counts rows in groups, `latency_over_time` sums up a column for each bucket of
+//! time, `top_services` returns the largest groups in order, `slowest_requests` the first rows in
+//! order, `document_rows` reads values at a path of a variant, and `request_teams` joins two
+//! tables. `read_pages` decodes the pages of a table in place of pivot's decoder, also those of
+//! variants, and `many_at_once` has loops that use `simd`. An `answer_plan` builds the chain for a
+//! query, and ensures that the chain returns the rows of the plan.
 //!
 //! Check everything, with the Verus release that `vstd` in `Cargo.toml` belongs to:
 //!
@@ -73,6 +73,7 @@ macro_rules! trusted_body {
     };
 }
 
+pub mod calculations;
 pub mod examples;
 #[cfg(verus_only)]
 pub mod facts;

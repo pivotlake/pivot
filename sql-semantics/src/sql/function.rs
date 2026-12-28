@@ -1,4 +1,24 @@
 //! The functions of pivot that a definition does not spell out.
+//!
+//! To get the result of one of these, an operator has to call pivot's code:
+//!
+//! - Text: `upper`, `lower`, `length`, `strlen`, `||`, `substring`, `format_bytes`, `~`, and the
+//!   functions with a regular expression.
+//! - Time: `extract` and `date_part`, adding an interval to a date or a timestamp or taking it away,
+//!   `make_date`, `make_timestamp`, and `date_trunc` and `time_bucket` for weeks, months and years or
+//!   of a date.
+//! - Numbers: `log2`, and with floats, `round` to more than 22 places and casts from and to decimals
+//!   with more than 22 digits after the point.
+//! - Casts from or to anything but numbers, like text, booleans and dates. One between `TIMESTAMP` and
+//!   `TIMESTAMPTZ` is spelled out.
+//! - Structs: creating one, and reading a field.
+//! - Variants: reading a path as a type with fields.
+//!
+//! A plan has a definition, but nothing can be proved about a comparison of intervals, UUIDs,
+//! variants, structs, lists or maps, or about how a variant is cast to a type that it does not have.
+//!
+//! These have no definition at all, so a plan with one of them cannot be replaced: `VALUES`, table
+//! functions like `generate_series`, and `drop_cache()`.
 
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};

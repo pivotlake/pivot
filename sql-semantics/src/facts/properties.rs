@@ -25,7 +25,7 @@ use crate::sql::operator::{
 use crate::sql::order::{SortKey, comes_before, limit, smaller_of, sort, take_rows};
 use crate::sql::text::matches;
 use crate::sql::time::{find_time_bucket, is_infinite};
-use crate::sql::value::{Row, Rows, Value, find_place_of_float};
+use crate::sql::value::{Row, Rows, Value, find_place_of_float, find_place_of_single};
 use vstd::float::FloatBitsProperties;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -126,6 +126,7 @@ proof fn both_sides_of_a_comparison_agree(value: Value, other: Value)
             }
         },
         (Value::Float(number), Value::Float(other)) => every_float_has_its_own_place(number, other),
+        (Value::Real(number), Value::Real(other)) => every_single_has_its_own_place(number, other),
         _ => {},
     }
 }
@@ -138,6 +139,14 @@ proof fn every_float_has_its_own_place(value: f64, other: f64)
         compare(Value::Float(value), CompareType::Equal, Value::Float(value)) == Value::Boolean(
             true,
         ),
+{
+}
+
+/// The same for floats of 32 bits.
+proof fn every_single_has_its_own_place(value: f32, other: f32)
+    ensures
+        find_place_of_single(value) == find_place_of_single(other) ==> value == other,
+        compare(Value::Real(value), CompareType::Equal, Value::Real(value)) == Value::Boolean(true),
 {
 }
 

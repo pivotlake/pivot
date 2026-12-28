@@ -20,6 +20,8 @@ use crate::sql::aggregate::{AggregateFunction, find_summand};
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;
 #[cfg(verus_only)]
+use crate::sql::number::NumberType;
+#[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
 use arrow_schema::DataType;
@@ -67,7 +69,11 @@ pub open spec fn function_of(slot: AggregationSlot, types: Seq<Type>) -> Aggrega
 pub open spec fn sum_of_column(column: int, types: Seq<Type>) -> AggregateFunction {
     let argument = Expression::Column(column);
     match types[column] {
-        Type::Float32 | Type::Float64 => AggregateFunction::SumOfFloats(argument),
+        Type::Float64 => AggregateFunction::SumOfFloats(argument),
+        // Floats of 32 bits are added up as ones of 64.
+        Type::Float32 => AggregateFunction::SumOfFloats(
+            Expression::Cast { input: Box::new(argument), target: NumberType::Double },
+        ),
         Type::Decimal { scale, .. } => AggregateFunction::SumOfDecimals {
             argument,
             scale: scale as int,

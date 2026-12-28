@@ -4,15 +4,15 @@
 //!   `core::arch`. Pivot only starts on a processor that has them. `avx512` has those that only
 //!   some x86_64 have. Next to each is what it promises to do, and `instructions` tests that the
 //!   processor does it.
-//! - `bits` says what several of them do with single bits, and `float_order` how they compare
-//!   floats, which is not how SQL does. `set_bits` proves how many bits are set.
+//! - `bits` says what several of them do with single bits, and `set_bits` proves how many bits are
+//!   set.
 //! - `marked_rows` turns the result of comparing eight values into the numbers of their rows. It is
 //!   proved, and works with both.
 //! - `prefetch` loads a value into the cache before it is needed.
 
 #[macro_use]
 #[cfg_attr(verus_only, verus::trusted)]
-mod instructions;
+pub(crate) mod instructions;
 
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(verus_only, verus::trusted)]
@@ -23,7 +23,6 @@ pub mod avx512;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod bits;
 #[cfg_attr(verus_only, verus::trusted)]
-pub mod float_order;
 pub mod marked_rows;
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(verus_only, verus::trusted)]

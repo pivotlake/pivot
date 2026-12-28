@@ -2,9 +2,9 @@
 
 use super::*;
 #[cfg(any(test, verus_only))]
-use crate::simd::float_order::{is_larger_number, is_same_number};
-#[cfg(any(test, verus_only))]
 use crate::sql::float::widen_float;
+#[cfg(any(test, verus_only))]
+use crate::sql::float_order::{is_larger_number, is_same_number};
 
 macro_rules! promise_marks {
     ($(

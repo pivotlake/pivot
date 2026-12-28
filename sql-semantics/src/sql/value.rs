@@ -22,9 +22,10 @@ pub enum Value {
     Date(int),
     /// `digits` divided by ten to the power of `scale`. All values of a column have one scale.
     Decimal { digits: int, scale: int },
-    /// A float of either width. One of 32 bits is held as the one of 64 bits that is the same
-    /// number.
+    /// A float of 64 bits, which is a `DOUBLE`.
     Float(f64),
+    /// A float of 32 bits, which is a `REAL`.
+    Real(f32),
     /// The time of a day, in microseconds since its start.
     Time(int),
     /// Neither a month nor a day has a fixed length, so these stay apart.
@@ -67,6 +68,16 @@ pub open spec fn are_bytes_before(left: Seq<u8>, right: Seq<u8>) -> bool
 /// Every float has its own place: `-0.0` is before `0.0`, and NaN is after all numbers, or
 /// before them if its sign is negative.
 pub open spec fn find_place_of_float(value: f64) -> int {
+    let magnitude = value.to_bits_abs_spec() as int;
+    if value.is_sign_negative_spec() {
+        -1 - magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// The same for a float of 32 bits.
+pub open spec fn find_place_of_single(value: f32) -> int {
     let magnitude = value.to_bits_abs_spec() as int;
     if value.is_sign_negative_spec() {
         -1 - magnitude

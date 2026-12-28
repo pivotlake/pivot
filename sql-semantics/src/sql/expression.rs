@@ -4,7 +4,7 @@ pub use crate::sql::compare_type::CompareType;
 use crate::sql::function::PivotFunction;
 use crate::sql::number::{ArithmeticOperator, NumberType};
 #[cfg(verus_only)]
-use crate::sql::number::{calculate, cast};
+use crate::sql::number::{calculate, cast, floor_number, round_number};
 use crate::sql::text::TextPlace;
 #[cfg(verus_only)]
 use crate::sql::text::{has_text, like};
@@ -12,7 +12,7 @@ use crate::sql::text::{has_text, like};
 use crate::sql::time::{find_time_bucket, truncate_time};
 use crate::sql::value::Value;
 #[cfg(verus_only)]
-use crate::sql::value::{Row, are_bytes_before, find_place_of_float};
+use crate::sql::value::{Row, are_bytes_before, find_place_of_float, find_place_of_single};
 #[cfg(verus_only)]
 use crate::sql::variant::value_at_path;
 use planner::types::Type;
@@ -44,6 +44,10 @@ pub enum Expression {
         result: NumberType,
     },
     Cast { input: Box<Expression>, target: NumberType },
+    /// The number with `places` digits after the point (see `round_number`).
+    Round { input: Box<Expression>, places: int, result: NumberType },
+    /// The largest whole number that is not above this one.
+    Floor { input: Box<Expression>, result: NumberType },
     HasText { text: Box<Expression>, place: TextPlace, searched: Box<Expression> },
     Like { text: Box<Expression>, pattern: Box<Expression> },
     /// The start of the bucket that a point in time is in. A bucket starts at `origin` and
@@ -93,6 +97,12 @@ pub open spec fn evaluate(expression: Expression, row: Row) -> Value
             result,
         ),
         Expression::Cast { input, target } => cast(evaluate(*input, row), target),
+        Expression::Round { input, places, result } => round_number(
+            evaluate(*input, row),
+            places,
+            result,
+        ),
+        Expression::Floor { input, result } => floor_number(evaluate(*input, row), result),
         Expression::HasText { text, place, searched } => has_text(
             evaluate(*text, row),
             place,
@@ -238,6 +248,10 @@ pub open spec fn compare(left: Value, compare_type: CompareType, right: Value) -
         ),
         (Value::Float(left), Value::Float(right)) => {
             let (left, right) = (find_place_of_float(left), find_place_of_float(right));
+            Value::Boolean(is_comparison_true(compare_type, left < right, left == right))
+        },
+        (Value::Real(left), Value::Real(right)) => {
+            let (left, right) = (find_place_of_single(left), find_place_of_single(right));
             Value::Boolean(is_comparison_true(compare_type, left < right, left == right))
         },
         _ => arbitrary(),

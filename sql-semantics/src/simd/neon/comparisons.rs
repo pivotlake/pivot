@@ -2,9 +2,9 @@
 
 use super::*;
 #[cfg(any(test, verus_only))]
-use crate::simd::float_order::{is_larger_number, is_same_number};
-#[cfg(any(test, verus_only))]
 use crate::sql::float::widen_float;
+#[cfg(any(test, verus_only))]
+use crate::sql::float_order::{is_larger_number, is_same_number};
 
 promise_comparisons! {
     int8x16_t as i8x16 -> uint8x16_t as u8x16: [u8; 16]: vceqq_s8, vcgtq_s8, vcgeq_s8;

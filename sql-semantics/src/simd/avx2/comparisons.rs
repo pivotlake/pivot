@@ -4,9 +4,9 @@ use super::*;
 #[cfg(any(test, verus_only))]
 use crate::simd::bits::bits_of_u32;
 #[cfg(any(test, verus_only))]
-use crate::simd::float_order::{is_larger_number, is_same_number};
-#[cfg(any(test, verus_only))]
 use crate::sql::float::widen_float;
+#[cfg(any(test, verus_only))]
+use crate::sql::float_order::{is_larger_number, is_same_number};
 
 promise_comparisons! {
     __m256i as i8x32 -> __m256i as u8x32: [u8; 32]: _mm256_cmpeq_epi8, _mm256_cmpgt_epi8;
