@@ -2,7 +2,8 @@
 //! names are as in `avx2`.
 //!
 //! Not every processor has them, so each requires that [`has_avx512`] was true. They are only
-//! fast in code that is compiled for such a processor, and pivot itself is not.
+//! fast in code that is compiled for such a processor. Pivot itself is not, but it compiles a
+//! verified function for the processor that it runs on.
 //!
 //! A comparison returns a number with one bit for each lane, the least significant one for the
 //! first. `bits_of_u8` to `bits_of_u64` say which ones are set.

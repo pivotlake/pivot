@@ -8,6 +8,8 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(target_arch = "x86_64")]
+use sql_semantics::simd::avx512;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -244,6 +246,7 @@ impl FunctionTools {
                 "-Crelocation-model=pic",
             ])
             .args(&self.contents.processor_flags)
+            .args(list_wider_flags())
             // Two functions that are loaded at once have different types, also if they have
             // the same names.
             .arg(format!("-Cmetadata={}", source.display()))
@@ -311,6 +314,19 @@ fn write_files(folder: &Path, files: &BTreeMap<String, String>) -> io::Result<()
         fs::write(path, text)?;
     }
     Ok(())
+}
+
+/// Arguments of the compiler for the instructions that this processor has, but not every one that
+/// pivot runs on. A function can use them because it is only loaded where it was compiled.
+fn list_wider_flags() -> Vec<String> {
+    #[cfg(target_arch = "x86_64")]
+    if avx512::has_avx512() {
+        let features = avx512::FEATURES.iter();
+        return features
+            .map(|feature| format!("-Ctarget-feature=+{feature}"))
+            .collect();
+    }
+    Vec::new()
 }
 
 /// Tells Verus or the compiler where the libraries are that a function uses.
