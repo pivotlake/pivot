@@ -92,9 +92,20 @@ impl ColumnChunkPages {
     /// A chunk without a dictionary or definition levels, from each data
     /// page's encoding, value count and body.
     pub fn from_page_bodies(pages: Vec<(Encoding, usize, Vec<u8>)>) -> Self {
+        Self::from_page_parts(
+            pages
+                .into_iter()
+                .map(|(encoding, value_count, body)| (encoding, value_count, vec![body]))
+                .collect(),
+        )
+    }
+
+    /// [`Self::from_page_bodies`] for pages whose bodies memory holds in
+    /// parts.
+    pub fn from_page_parts(pages: Vec<(Encoding, usize, Vec<Vec<u8>>)>) -> Self {
         let pages = pages
             .into_iter()
-            .map(|(encoding, value_count, body)| DataPage {
+            .map(|(encoding, value_count, parts)| DataPage {
                 header: crate::thrift::headers::DataPageHeader {
                     num_values: value_count as i32,
                     encoding,
@@ -102,7 +113,7 @@ impl ColumnChunkPages {
                     repetition_level_encoding: Encoding::RLE,
                     statistics: None,
                 },
-                data: vec![Bytes::from(body)],
+                data: parts.into_iter().map(Bytes::from).collect(),
                 filter_mask: None,
             })
             .collect();
@@ -517,6 +528,13 @@ pub trait RowGroupConsumer: Send + 'static {
     /// error.
     fn consume(&mut self, row_group: &RowGroupPages) -> Result<(), Error>;
 
+    /// [`Self::consume`] for a consumer that keeps the row groups it takes,
+    /// to read several of them together. It lets go of them by the end of
+    /// [`Self::finish`].
+    fn consume_owned(&mut self, row_group: RowGroupPages) -> Result<(), Error> {
+        self.consume(&row_group)
+    }
+
     /// Called on the worker once it has no more row groups to take, before
     /// the scan returns the consumer.
     fn finish(&mut self) {}
@@ -557,7 +575,7 @@ impl<C: RowGroupConsumer> Unary<RowGroupPages, C> for ConsumerUnary<C> {
             .consumer
             .as_mut()
             .expect("a consumer is handed back only at the finish");
-        match consumer.consume(&row_group) {
+        match consumer.consume_owned(row_group) {
             Err(Error::Unsupported(reason)) => {
                 // Another worker may have refused first; either reason does.
                 let _ = self.refusal.set(reason);
@@ -628,7 +646,7 @@ impl<C: RowGroupConsumer> Unary<QueryRowGroupMetadata, C> for CachedConsumerUnar
             .consumer
             .as_mut()
             .expect("a consumer is handed back only at the finish");
-        match consumer.consume(&row_group) {
+        match consumer.consume_owned(row_group) {
             Err(Error::Unsupported(reason)) => {
                 // Another worker may have refused first; either reason does.
                 let _ = self.refusal.set(reason);

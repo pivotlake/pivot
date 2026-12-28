@@ -3,7 +3,7 @@
 //! more pages than the processor remembers the place of, and every probe
 //! would look its page up first.
 
-use std::sync::atomic::{AtomicU8, AtomicU64};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 use super::Error;
 
@@ -129,6 +129,13 @@ impl HugeWords {
 }
 
 impl HugeWords {
+    /// The words' halves, two a word.
+    pub fn as_halves(&self) -> &[AtomicU32] {
+        // SAFETY: the mapping holds `2 * len` zero-initialized halves,
+        // aligned to a huge page, for as long as `self` lives.
+        unsafe { std::slice::from_raw_parts(self.mapping as *const AtomicU32, self.len * 2) }
+    }
+
     /// The words' bytes, eight a word.
     pub fn as_bytes(&self) -> &[AtomicU8] {
         // SAFETY: the mapping holds `8 * len` zero-initialized bytes for as

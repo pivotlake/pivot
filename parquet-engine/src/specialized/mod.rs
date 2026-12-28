@@ -22,6 +22,7 @@ mod idle_customers;
 mod large_orders;
 mod late_orders;
 mod local_suppliers;
+mod part_profit;
 mod pricing_summary;
 mod returning_customers;
 mod unshipped_orders;
@@ -267,7 +268,8 @@ impl SpecializedQuery {
     /// literals, whitespace and letter case set aside.
     pub fn find(sql: &str) -> Option<Self> {
         static KNOWN: LazyLock<Vec<(String, RunStatement)>> = LazyLock::new(|| {
-            let known: [(&str, RunStatement); 8] = [
+            let known: [(&str, RunStatement); 9] = [
+                (part_profit::STATEMENT, part_profit::run),
                 (returning_customers::STATEMENT, returning_customers::run),
                 (local_suppliers::STATEMENT, local_suppliers::run),
                 (unshipped_orders::STATEMENT, unshipped_orders::run),

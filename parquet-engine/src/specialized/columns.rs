@@ -350,6 +350,53 @@ impl<'a> DeltaReader<'a> {
 
 /// The values of a `DELTA_LENGTH_BYTE_ARRAY` column chunk, with every
 /// value's place worked out up front so that any row's value can be taken.
+/// How many lengths of a page of byte arrays are decoded at a time.
+const LENGTHS_TOGETHER: usize = 1024;
+
+/// A search for a needle in the bytes of a page that memory holds in
+/// parts, from the start of the page on.
+struct PartsSearch<'a> {
+    finder: &'a memchr::memmem::Finder<'a>,
+    needle_len: usize,
+    parts: &'a [Bytes],
+    /// The part searched now, and where in the page it starts.
+    part: usize,
+    part_start: usize,
+}
+
+impl PartsSearch<'_> {
+    /// Where in the page the needle first starts at or after `from`, which
+    /// is not before where an earlier search was asked to start.
+    fn find_from(&mut self, from: usize) -> Option<usize> {
+        loop {
+            let part = self.parts.get(self.part)?;
+            let part_end = self.part_start + part.len();
+            if from < part_end {
+                let offset = from.saturating_sub(self.part_start);
+                if let Some(found) = self.finder.find(&part[offset..]) {
+                    return Some(self.part_start + offset + found);
+                }
+                // A needle that starts in this part and ends in a later
+                // one starts in the part's last bytes, one fewer than the
+                // needle has: they are copied before as many of the bytes
+                // that follow.
+                let seam_start = offset.max(part.len().saturating_sub(self.needle_len - 1));
+                let mut seam = part[seam_start..].to_vec();
+                let seam_end = seam.len() + self.needle_len - 1;
+                for later in &self.parts[self.part + 1..] {
+                    let taken = (seam_end - seam.len()).min(later.len());
+                    seam.extend_from_slice(&later[..taken]);
+                }
+                if let Some(found) = self.finder.find(&seam) {
+                    return Some(self.part_start + seam_start + found);
+                }
+            }
+            self.part_start = part_end;
+            self.part += 1;
+        }
+    }
+}
+
 pub struct ByteArrayChunk {
     pages: Vec<ByteArrayPage>,
 }
@@ -465,6 +512,81 @@ impl ByteArrayChunk {
             first_row += value_count;
         }
         Ok(values)
+    }
+
+    /// Appends to `rows` the rows of `chunk` whose value holds `needle`,
+    /// which is not empty, in ascending order. A page's values are searched
+    /// as they lie end to end, not one by one, and where memory holds them:
+    /// only the few bytes around the seam between two parts are copied.
+    /// Fails for a chunk with a page in another encoding.
+    pub fn find_rows_holding(
+        chunk: &ColumnChunkPages,
+        needle: &[u8],
+        rows: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let finder = memchr::memmem::Finder::new(needle);
+        let mut first_row = 0;
+        let mut lengths = Vec::new();
+        let mut ends = Vec::new();
+        for page in &chunk.pages {
+            if page.header.encoding != Encoding::DELTA_LENGTH_BYTE_ARRAY {
+                return Err(Error::Unsupported(format!(
+                    "expected length-prefixed delta pages, found {}",
+                    page.header.encoding
+                )));
+            }
+            let value_count = page.header.num_values as usize;
+            let parts = chunk.list_page_value_parts(page);
+            let mut decoder = DeltaDecoder::new_from_parts(parts.clone());
+            // Where each value ends, counted from the start of the first:
+            // the lengths are added up as they are decoded, a few at a
+            // time.
+            lengths.resize(LENGTHS_TOGETHER, 0i64);
+            ends.clear();
+            let mut end = 0u32;
+            while ends.len() < value_count {
+                let decoded = &mut lengths[..LENGTHS_TOGETHER.min(value_count - ends.len())];
+                decoder.read(decoded);
+                ends.extend(decoded.iter().map(|length| {
+                    end += *length as u32;
+                    end
+                }));
+            }
+            let values_start = decoder.find_end();
+            let mut searched = values_start;
+            let mut search = PartsSearch {
+                finder: &finder,
+                needle_len: needle.len(),
+                parts: &parts,
+                part: 0,
+                part_start: 0,
+            };
+            // The first value that ends after `searched`.
+            let mut value = 0;
+            while let Some(start) = search.find_from(searched) {
+                // The value is mostly a few after the one found last.
+                while ends
+                    .get(value)
+                    .is_some_and(|end| values_start + *end as usize <= start)
+                {
+                    value += 1;
+                }
+                let Some(value_end) = ends.get(value).map(|end| values_start + *end as usize)
+                else {
+                    break;
+                };
+                if start + needle.len() <= value_end {
+                    rows.push(first_row + value);
+                    searched = value_end;
+                } else {
+                    // Found across the end of one value and the start of
+                    // the next.
+                    searched = start + 1;
+                }
+            }
+            first_row += value_count;
+        }
+        Ok(())
     }
 
     /// The value of row `row`, which the chunk must hold.
@@ -695,6 +817,59 @@ mod tests {
         let values = ByteArrayChunk::read_rows(&chunk, &[1, 2, 3]).unwrap();
 
         assert_eq!(values, [b"bbb".to_vec(), b"cc".to_vec(), b"zz".to_vec()]);
+    }
+
+    #[test]
+    fn the_rows_whose_value_holds_a_word_are_found() {
+        // Lengths 1, 3, 2 and then, in a second page, a single 2.
+        let mut first_page = vec![8, 2, 3, 2, 1, 8, 8, 3, 0, 0, 0];
+        first_page.extend_from_slice(b"abbbcc");
+        let mut second_page = vec![8, 2, 1, 4];
+        second_page.extend_from_slice(b"bc");
+        let chunk = ColumnChunkPages::from_page_bodies(vec![
+            (Encoding::DELTA_LENGTH_BYTE_ARRAY, 3, first_page),
+            (Encoding::DELTA_LENGTH_BYTE_ARRAY, 1, second_page),
+        ]);
+        let mut rows_with_b = Vec::new();
+        let mut rows_with_bc = Vec::new();
+
+        ByteArrayChunk::find_rows_holding(&chunk, b"b", &mut rows_with_b).unwrap();
+        ByteArrayChunk::find_rows_holding(&chunk, b"bc", &mut rows_with_bc).unwrap();
+
+        assert_eq!(rows_with_b, [1, 3]);
+        assert_eq!(rows_with_bc, [3]);
+    }
+
+    #[test]
+    fn a_word_that_starts_inside_one_found_across_two_values_is_found() {
+        // Lengths 2, 3: the values "ba" and "aab".
+        let mut page = vec![8, 2, 2, 4, 2, 0, 0];
+        page.extend_from_slice(b"baaab");
+        let chunk =
+            ColumnChunkPages::from_page_bodies(vec![(Encoding::DELTA_LENGTH_BYTE_ARRAY, 2, page)]);
+        let mut rows_with_aa = Vec::new();
+
+        ByteArrayChunk::find_rows_holding(&chunk, b"aa", &mut rows_with_aa).unwrap();
+
+        assert_eq!(rows_with_aa, [1]);
+    }
+
+    #[test]
+    fn a_word_is_found_across_the_parts_memory_holds_a_page_in() {
+        // Lengths 1, 3, 2: the values "a", "bbb" and "cc".
+        let mut page = vec![8, 2, 3, 2, 1, 8, 8, 3, 0, 0, 0];
+        page.extend_from_slice(b"abbbcc");
+        let parts = page.chunks(2).map(<[u8]>::to_vec).collect();
+        let chunk =
+            ColumnChunkPages::from_page_parts(vec![(Encoding::DELTA_LENGTH_BYTE_ARRAY, 3, parts)]);
+        let mut rows_with_bbb = Vec::new();
+        let mut rows_with_bc = Vec::new();
+
+        ByteArrayChunk::find_rows_holding(&chunk, b"bbb", &mut rows_with_bbb).unwrap();
+        ByteArrayChunk::find_rows_holding(&chunk, b"bc", &mut rows_with_bc).unwrap();
+
+        assert_eq!(rows_with_bbb, [1]);
+        assert_eq!(rows_with_bc, [] as [usize; 0]);
     }
 
     #[test]
