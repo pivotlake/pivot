@@ -9,7 +9,7 @@ use arrow_array::{
 };
 use insta::assert_snapshot;
 use parquet_variant_compute::json_to_variant;
-use planner::output_definition::Error;
+use planner::output_definition::{Error, ReturnedRows};
 use planner::types::Type;
 use rstest::rstest;
 use std::sync::Arc;
@@ -343,7 +343,8 @@ fn defines_an_order_and_any_page_of_it(mut testing_planner: TestingPlanner) {
          has_nulls_first:true,}";
     assert!(output.contains("->Answers{project_in_order(sort(project(aggregate("));
     assert!(output.contains(&format!("seq![{by_count},{by_b},]")));
-    assert!(all_rows.is_ordered && first_page.is_ordered);
+    assert_eq!(all_rows.returned_rows, ReturnedRows::Answers);
+    assert_eq!(first_page.returned_rows, ReturnedRows::Answers);
     assert_ne!(first_page.module, all_rows.module);
     assert!(all_but_two.module.contains("skip("));
     assert_eq!(first_page.module, third_page.module);

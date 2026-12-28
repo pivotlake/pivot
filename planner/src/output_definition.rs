@@ -55,10 +55,22 @@ pub struct OutputDefinition {
     /// The functions of pivot that the definition takes as an argument, because it does not
     /// spell out what they return. Each is a call whose columns are the arguments.
     pub functions: Vec<Expression>,
-    /// Whether the rows have to arrive in the order in which the plan returns them.
-    pub is_ordered: bool,
+    pub returned_rows: ReturnedRows,
     /// The name and type of each column that the plan returns.
     pub columns: Vec<Column>,
+}
+
+/// Which function of the definition says what the plan returns. Each is named after the type
+/// that it has in the definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnedRows {
+    /// `plan_output` is the rows, which can come in any order.
+    Rows,
+    /// `plan_outputs` accepts any rows that the plan may return, in any order.
+    PossibleRows,
+    /// `plan_answers` accepts any list of rows that the plan may return. The rows have to
+    /// arrive in the order of the list.
+    Answers,
 }
 
 /// A table that a plan scans.
@@ -329,8 +341,7 @@ impl DefinitionParameters {
 impl Plan {
     pub fn define_output(&self) -> Result<OutputDefinition, Error> {
         let mut parameters = DefinitionParameters::with_parameters(&self.parameter_types);
-        let is_ordered = self.root.has_ordered_output();
-        let output = if is_ordered {
+        let (returned_rows, output) = if self.root.has_ordered_output() {
             let answers = self.root.define_answers(&mut parameters)?;
             let answers = if parameters.has_choices() {
                 let is_answer = parameters.write_steps(format!("{answers}(output)"));
@@ -338,29 +349,32 @@ impl Plan {
             } else {
                 parameters.write_steps(answers)
             };
-            write_plan_function(
+            let output = write_plan_function(
                 "/// Which lists of rows the plan may return.",
                 "plan_answers",
                 "Answers",
                 &answers,
-            )
+            );
+            (ReturnedRows::Answers, output)
         } else {
             let output = self.root.define_output(&mut parameters)?;
             if parameters.has_choices() {
                 let is_right = parameters.write_steps(format!("output == {output}"));
-                write_plan_function(
+                let output = write_plan_function(
                     "/// Which rows the plan may return. They can be in any order.",
                     "plan_outputs",
                     "PossibleRows",
                     &format!("|output: Rows|\n{}", indent(&is_right)),
-                )
+                );
+                (ReturnedRows::PossibleRows, output)
             } else {
-                write_plan_function(
+                let output = write_plan_function(
                     "/// The rows that the plan returns, in any order.",
                     "plan_output",
                     "Rows",
                     &parameters.write_steps(output),
-                )
+                );
+                (ReturnedRows::Rows, output)
             }
         };
         let constant_count = parameters.count_constants();
@@ -437,7 +451,7 @@ pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {{
             parameter_types: parameters.parameter_types,
             constants: parameters.constants,
             functions: parameters.functions,
-            is_ordered,
+            returned_rows,
             columns: self.output_columns()?,
         })
     }

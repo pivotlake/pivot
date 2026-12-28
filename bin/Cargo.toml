@@ -18,6 +18,7 @@ dispatch = { workspace = true }
 metastore-disk = { workspace = true }
 object-storage = { workspace = true }
 planner = { workspace = true }
+verified-functions = { workspace = true }
 arrow = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }

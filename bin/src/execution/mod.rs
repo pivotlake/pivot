@@ -9,6 +9,7 @@
 
 mod copy;
 mod dataflow;
+mod functions;
 mod planning;
 mod types;
 
@@ -23,6 +24,7 @@ use dataflow::{
 };
 use planner::operator::TransactionStatement;
 use planning::{PlanCache, PlannerPool, plan_query};
+use verified_functions::FunctionStatement;
 
 pub use copy::CopyIngest;
 pub use types::{
@@ -113,6 +115,9 @@ impl Executor {
     /// STDIN). Planning runs in its own transaction, rolled back before
     /// returning.
     pub async fn describe(&self, sql: &str) -> Result<Option<Vec<ResultColumn>>> {
+        if let Some(statement) = FunctionStatement::parse(sql)? {
+            return Ok(functions::describe(&statement));
+        }
         let transaction = self.catalog.begin_transaction();
         let plan = plan_query(
             &self.planner_pool,
@@ -149,6 +154,12 @@ impl Executor {
         T: Send + 'static,
         F: dispatch::OutputConvert<T>,
     {
+        if let Some(statement) = FunctionStatement::parse(&sql)? {
+            return self
+                .execute_function_statement(statement, transaction, convert)
+                .await;
+        }
+
         let started = Instant::now();
         let plan = plan_query(
             &self.planner_pool,

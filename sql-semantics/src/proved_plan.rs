@@ -12,7 +12,7 @@ use parquet_engine::{ParquetTable, load_scanned_row_groups};
 use planner::Plan;
 use planner::catalog::{self, BoundTable, TableReference};
 use planner::compile::stamp_output_names;
-use planner::output_definition::{self, OutputDefinition};
+use planner::output_definition::{self, OutputDefinition, ReturnedRows};
 use planner::types::{Type, physical_arrow_type};
 use std::sync::Arc;
 
@@ -100,7 +100,7 @@ impl ProvedQuery {
             .map_err(output_definition::Error::from)?;
         let chain = (self.create_chain)(dispatcher, &constants, &tables, &functions);
         let batches = RecordBatchOperatorSpec::from_spec(chain);
-        let batches = if definition.is_ordered {
+        let batches = if definition.returned_rows == ReturnedRows::Answers {
             batches.keep_order()
         } else {
             batches

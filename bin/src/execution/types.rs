@@ -191,6 +191,12 @@ pub enum Error {
     InvalidInsertResult(String),
     #[error("{0}")]
     Copy(String),
+    #[error("CREATE FUNCTION and DROP FUNCTION are not supported yet")]
+    UnsupportedFunctionStatement,
+    #[error(transparent)]
+    FunctionSyntax(#[from] verified_functions::SyntaxError),
+    #[error(transparent)]
+    FunctionDefinition(#[from] verified_functions::DefinitionError),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

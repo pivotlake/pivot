@@ -1,0 +1,14 @@
+[package]
+name = "verified-functions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Functions that a user declares with SQL and that run code which Verus proved to return the rows of that SQL."
+
+[dependencies]
+planner = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
