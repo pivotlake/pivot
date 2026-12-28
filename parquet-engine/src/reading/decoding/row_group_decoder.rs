@@ -186,11 +186,13 @@ impl RowGroupDecoder {
         range: &DecodeRange,
         batch_size: usize,
         add_row_group_metadata: bool,
+        drop_failing_rows: bool,
     ) -> Result<Self> {
         let metadata = range.metadata().clone();
         let plan = range.plan().clone();
-        let filter_batches =
-            !add_row_group_metadata && !matches!(metadata.selection(), RowSelection::Indices(_));
+        let filter_batches = drop_failing_rows
+            && !add_row_group_metadata
+            && !matches!(metadata.selection(), RowSelection::Indices(_));
         let mut leaf_decoders = plan.create_leaf_decoders(&metadata)?;
         for (leaf, decoder) in leaf_decoders.iter_mut().enumerate() {
             if let Some(dictionary) = &range.column(leaf).dictionary {

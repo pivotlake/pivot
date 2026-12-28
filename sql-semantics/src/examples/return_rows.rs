@@ -853,6 +853,7 @@ pub fn turn_pages_into_rows(
         let decoder = DecoderFactory {
             batch_size: 8192,
             add_row_group_metadata: false,
+            drop_failing_rows: false,
             allocator: Arc::new(WorkerAllocator::new()),
         };
         wrapped_decoders.push(LocateRowsFactory { decoder });

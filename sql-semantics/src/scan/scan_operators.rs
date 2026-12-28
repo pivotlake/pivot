@@ -93,7 +93,7 @@ pub assume_specification[ DecodeRange::metadata ](range: &DecodeRange) -> (read:
 ;
 
 /// Which of the requested rows these are.
-pub assume_specification[ DecodeRange::rows ](range: &DecodeRange) -> (rows: Range<u32>)
+pub assume_specification[ DecodeRange::rows_of_request ](range: &DecodeRange) -> (rows: Range<u32>)
     ensures
         rows.start == range.first_row(),
         rows.end == range.first_row() + range.requested_rows().len(),
@@ -257,7 +257,7 @@ impl operator::UnaryFactorySpecImpl<DecodeRange, RecordBatch> for DecoderFactory
 
     /// The metadata would add two columns.
     open spec fn can_build(&self) -> bool {
-        self.batch_size > 0 && !self.add_row_group_metadata
+        self.batch_size > 0 && !self.add_row_group_metadata && !self.drop_failing_rows
     }
 }
 

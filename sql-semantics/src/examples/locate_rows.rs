@@ -522,7 +522,7 @@ for LocateRows<Decoder> {
         let start = Location {
             worker,
             request: range.metadata().clone(),
-            first_row: range.rows().start,
+            first_row: range.rows_of_request().start,
         };
         let ghost first = start;
         let mut collected = CollectedItems { items: Vec::new() };

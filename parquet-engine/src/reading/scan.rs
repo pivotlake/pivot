@@ -182,6 +182,7 @@ fn decode_pages(
                 .map(|allocator| DecoderFactory {
                     batch_size: RECORD_BATCH_SIZE,
                     add_row_group_metadata,
+                    drop_failing_rows: true,
                     allocator,
                 })
                 .collect(),
