@@ -4,9 +4,9 @@ mod keep_services;
 mod log_rows;
 mod time_range;
 
+use sql_semantics::examples::read_pages::table::read_table;
 use sql_semantics::examples::partial_results::received_rows_were_scanned;
 use sql_semantics::examples::scan_table::rows_with_columns;
-use sql_semantics::examples::scan_table::scan_table;
 use self::time_range::{TimeRange, comparisons, create_range};
 use self::keep_services::{KeepServices, keeps_services, services_in};
 use self::log_rows::{
@@ -177,7 +177,9 @@ fn read_services(
     let ghost row_groups = table.rows_by_row_group();
     let columns = vec![2, 1];
     assert(columns@ =~= scanned_columns());
-    let batches = scan_table(dispatcher, table, columns);
+    let types = vec![Type::Timestamp, Type::Utf8];
+    assert(types@ =~= pick_columns(table.column_types(), scanned_columns()));
+    let batches = read_table(dispatcher, table, columns, types);
     let worker_count = batches.dispatcher().worker_count();
     let ghost definitions = Seq::new(
         worker_count as nat,

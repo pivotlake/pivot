@@ -12,7 +12,9 @@ use sql_semantics::facts::row_bags::{
 };
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::batch::pick_columns;
-use sql_semantics::pipeline::column::Column;
+use sql_semantics::examples::many_at_once::find_in_range;
+use sql_semantics::examples::many_at_once::range_rows::is_in_range;
+use sql_semantics::pipeline::column::{Column, CountedInteger};
 use sql_semantics::pipeline::column_value::Microseconds;
 use sql_semantics::pipeline::column_value::{ColumnValue, is_null_or, value_or_null};
 use sql_semantics::pipeline::operator;
@@ -21,7 +23,8 @@ use sql_semantics::pipeline::operator::{
     OperatorDefinition, SenderSpec, UnarySpec, all_rows, is_proved, items_sent, items_taken,
     sent_between,
 };
-use sql_semantics::pipeline::ring_memory::SlabAllocator;
+use sql_semantics::pipeline::ring_memory::{RingArray, SlabAllocator};
+use sql_semantics::simd::marked_rows::{MarkedRows, list_passing};
 use sql_semantics::sql::operator::{evaluate_each, project};
 use sql_semantics::sql::value::Row;
 use sql_semantics::sql::value::Rows;
@@ -72,8 +75,8 @@ pub open spec fn keeps_services(range: TimeRange) -> OperatorDefinition<RecordBa
 pub struct KeepServices {
     allocator: SlabAllocator,
     range: TimeRange,
-    /// The rows of one batch that are in the range. It is here to use its memory again.
-    positions: Vec<u32>,
+    /// Created for the first batch that has rows in the range and others.
+    marked: Option<MarkedRows>,
     history: Ghost<Seq<Taken<RecordBatch, RecordBatch>>>,
 }
 
@@ -104,7 +107,11 @@ fn check_times(
             0 <= i < rows@.len() ==> range.contains_row(#[trigger] rows@[i]),
         found is Nothing ==> forall|i: int|
             0 <= i < rows@.len() ==> !range.contains_row(#[trigger] rows@[i]),
+        !(found is Nothing) ==> range.start.0 < range.end.0,
 {
+    if range.start.0 >= range.end.0 {
+        return RowsInRange::Nothing;
+    }
     if times.has_nulls() {
         return RowsInRange::Several;
     }
@@ -151,7 +158,7 @@ impl KeepServices {
         let operator = KeepServices {
             allocator: SlabAllocator::new(false),
             range,
-            positions: Vec::new(),
+            marked: None,
             history: Ghost(Seq::empty()),
         };
         proof {
@@ -163,49 +170,65 @@ impl KeepServices {
         operator
     }
 
-    fn find_positions<'a>(&mut self, times: &'a Column<'a, Microseconds>, rows: Ghost<Seq<Row>>, row_count: u32)
+    spec fn has_complete_marks(&self) -> bool {
+        self.marked matches Some(marked) ==> marked.is_complete()
+    }
+
+    /// The rows in the range, which has a start before its end.
+    fn find_positions<'a>(
+        &mut self,
+        times: &'a Column<'a, Microseconds>,
+        rows: Ghost<Seq<Row>>,
+        row_count: u32,
+    ) -> (result: Result<RingArray<u32>, UnaryError>)
         requires
+            old(self).has_complete_marks(),
+            old(self).range.start.0 < old(self).range.end.0,
             row_count == rows@.len(),
             are_times_of(times@, rows@),
         ensures
             final(self).range == old(self).range,
             final(self).history == old(self).history,
-            are_passing_positions(
-                final(self).positions@,
+            result is Ok ==> final(self).has_complete_marks(),
+            result matches Ok(positions) ==> are_passing_positions(
+                positions@,
                 rows@,
                 |row: Row| old(self).range.contains_row(row),
                 rows@.len() as int,
             ),
     {
-        let ghost passes = |row: Row| old(self).range.contains_row(row);
-        self.positions.clear();
-        for row in 0..row_count
-            invariant
-                row_count == rows@.len(),
-                are_times_of(times@, rows@),
-                self.range == old(self).range,
-                self.history == old(self).history,
-                passes == (|row: Row| old(self).range.contains_row(row)),
-                are_passing_positions(self.positions@, rows@, passes, row as int),
-        {
-            proof {
-                assert(is_log_row(rows@[row as int]));
-                add_passing_position(self.positions@, rows@, passes, row);
+        let integers = Microseconds::as_integers(times.as_slice());
+        let (low, high) = (self.range.start.0, self.range.end.0 - 1);
+        let mut positions = RingArray::with_capacity(&mut self.allocator, row_count as usize + 8)?;
+        let marked = match self.marked.take() {
+            Some(marked) => marked,
+            None => MarkedRows::new(&mut self.allocator)?,
+        };
+        find_in_range(times, integers, low, high, &marked, &mut positions);
+        self.marked = Some(marked);
+        proof {
+            let passes = |row: Row| old(self).range.contains_row(row);
+            let is_listed = is_in_range(times@, integers@, low, high);
+            assert forall|row: int| 0 <= row < rows@.len() implies #[trigger] is_listed(row)
+                == passes(rows@[row]) by {
+                assert(rows@[row][0] == value_or_null(times@[row]));
             }
-            if self.range.contains(times.read(row)) {
-                self.positions.push(row);
-            }
+            listed_rows_pass(rows@, passes, is_listed, rows@.len() as int);
+            assert(positions@ =~= list_passing(is_listed, 0, rows@.len() as int));
         }
+        Ok(positions)
     }
 
     /// The services of the rows in the range, or nothing if there are none.
     fn keep(&mut self, batch: &RecordBatch) -> (result: Result<Option<RecordBatch>, UnaryError>)
         requires
+            old(self).has_complete_marks(),
             batch.column_types() == log_row_types(),
             forall|i: int| 0 <= i < batch.rows().len() ==> is_log_row(#[trigger] batch.rows()[i]),
         ensures
             final(self).range == old(self).range,
             final(self).history == old(self).history,
+            result is Ok ==> final(self).has_complete_marks(),
             result matches Ok(kept) ==> {
                 let passing = batch.rows().to_multiset().filter(
                     |row: Row| old(self).range.contains_row(row),
@@ -239,15 +262,41 @@ impl KeepServices {
             }
             return Ok(Some(services));
         }
-        self.find_positions(&times, Ghost(rows), batch.count_rows());
-        let kept = services.select_rows(&mut self.allocator, &self.positions)?;
+        let positions = self.find_positions(&times, Ghost(rows), batch.count_rows())?;
+        let kept = services.select_rows(&mut self.allocator, positions.as_slice())?;
         proof {
-            passing_positions_select_filter(self.positions@, rows, passes);
-            let passing = rows_at(rows, self.positions@);
+            passing_positions_select_filter(positions@, rows, passes);
+            let passing = rows_at(rows, positions@);
             pick_services(passing);
             assert(kept.rows() =~= passing.map_values(|row: Row| pick_columns(row, seq![1usize])));
         }
         Ok(Some(kept))
+    }
+}
+
+/// The numbers of the rows that pass, as a list of positions.
+proof fn listed_rows_pass(
+    rows: Seq<Row>,
+    passes: spec_fn(Row) -> bool,
+    is_listed: spec_fn(int) -> bool,
+    end: int,
+)
+    requires
+        0 <= end <= rows.len() <= u32::MAX,
+        forall|row: int| 0 <= row < rows.len() ==> #[trigger] is_listed(row) == passes(rows[row]),
+    ensures
+        are_passing_positions(list_passing(is_listed, 0, end), rows, passes, end),
+    decreases end,
+{
+    if end > 0 {
+        listed_rows_pass(rows, passes, is_listed, end - 1);
+        assert(is_listed(end - 1) == passes(rows[end - 1]));
+        add_passing_position(
+            list_passing(is_listed, 0, end - 1),
+            rows,
+            passes,
+            (end - 1) as u32,
+        );
     }
 }
 
@@ -300,7 +349,8 @@ impl operator::UnarySpecImpl<RecordBatch, RecordBatch> for KeepServices {
     }
 
     closed spec fn invariant(&self) -> bool {
-        (keeps_services(self.range).allows)(self.history@, true)
+        &&& self.has_complete_marks()
+        &&& (keeps_services(self.range).allows)(self.history@, true)
     }
 
     closed spec fn history(&self) -> Seq<Taken<RecordBatch, RecordBatch>> {

@@ -25,16 +25,6 @@ impl TimeRange {
             _ => false,
         }
     }
-
-    pub fn contains(&self, time: Option<Microseconds>) -> (is_contained: bool)
-        ensures
-            is_contained == (time matches Some(time) && self.start.0 <= time.0 < self.end.0),
-    {
-        match time {
-            Some(time) => self.start.0 <= time.0 && time.0 < self.end.0,
-            None => false,
-        }
-    }
 }
 
 /// What a plan compares with the time of a row.
