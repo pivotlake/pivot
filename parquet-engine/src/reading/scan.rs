@@ -180,6 +180,7 @@ fn decode_pages(
                     eq_predicates: eq_predicates.clone(),
                     outstanding_row_groups: outstanding_row_groups.clone(),
                     allocator,
+                    keep_dictionary_pages: false,
                 })
                 .collect(),
         )

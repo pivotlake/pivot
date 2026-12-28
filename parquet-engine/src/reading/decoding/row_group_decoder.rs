@@ -8,7 +8,9 @@
 //! column.
 
 use crate::reading::decoding::ScanEqualityPredicate;
-use crate::reading::decoding::column_decoder::{ColumnDecoder, Error, Result, create_leaf_decoder};
+use crate::reading::decoding::column_decoder::{
+    ColumnDecoder, Error, Result, VariantRead, create_leaf_decoder,
+};
 use crate::reading::decoding::leaf_decoders::LeafDecoder;
 use crate::reading::range_cutter::row_group_pages::{DecodeRange, PageContent, StoredPage};
 use crate::reading::record_batch_metadata::{with_row_index, with_row_positions};
@@ -114,6 +116,30 @@ impl DecodePlan {
         })
     }
 
+    /// The decoded leaf whose values are those of output column `column`, if
+    /// there is one.
+    pub fn unchanged_scalar_leaf(&self, column: usize) -> Option<usize> {
+        let decoder = &self.column_decoders[column];
+        if decoder.output_field().data_type().is_nested() {
+            return None;
+        }
+        decoder.untransformed_leaf()
+    }
+
+    /// What output column `column` reads out of a variant, if it does.
+    pub fn variant_read(&self, column: usize) -> Option<VariantRead<'_>> {
+        self.column_decoders[column].variant_read()
+    }
+
+    /// The decoded leaves that tell, for the variants of any output column,
+    /// which rows have the shredded object around them.
+    pub fn object_presence_leaves(&self) -> Vec<usize> {
+        self.column_decoders
+            .iter()
+            .flat_map(|column| column.object_presence_leaves())
+            .collect()
+    }
+
     /// How many leaves are decoded.
     pub fn leaf_count(&self) -> usize {
         self.file_leaves.len()
@@ -135,8 +161,8 @@ impl DecodePlan {
         for (leaf, constant) in &self.eq_constants {
             leaf_decoders[*leaf].set_eq_constant(constant);
         }
-        for column in &self.column_decoders {
-            column.track_object_validity(&mut leaf_decoders);
+        for leaf in self.object_presence_leaves() {
+            leaf_decoders[leaf].track_parent_validity();
         }
         Ok(leaf_decoders)
     }

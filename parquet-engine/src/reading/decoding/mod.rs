@@ -23,6 +23,7 @@ pub(crate) mod leaf_decoders;
 
 mod column_decoder;
 pub use column_decoder::Error as ColumnDecoderError;
+pub(crate) use column_decoder::VariantRead;
 
 mod row_group_decoder;
 pub(crate) use row_group_decoder::DecodePlan;
@@ -483,6 +484,7 @@ pub(crate) mod tests {
             Arc::new(eq_predicates),
             None,
             Arc::new(WorkerAllocator::new()),
+            false,
             dispatch::CustomStatSender::default(),
         )
     }
