@@ -2,15 +2,20 @@
 
 use planner::types::Type;
 use sql_semantics::pipeline::column_value::*;
+#[cfg(verus_only)]
 use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
+#[cfg(verus_only)]
 use sql_semantics::sql::join::*;
 use sql_semantics::sql::number::*;
+#[cfg(verus_only)]
 use sql_semantics::sql::operator::*;
+#[cfg(verus_only)]
 use sql_semantics::sql::order::*;
 use sql_semantics::sql::text::*;
 use sql_semantics::sql::value::*;
+#[cfg(verus_only)]
 use sql_semantics::sql::window::*;
 use vstd::prelude::*;
 

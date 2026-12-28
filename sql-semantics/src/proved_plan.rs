@@ -14,6 +14,7 @@ use planner::catalog::{self, BoundTable, TableReference};
 use planner::compile::stamp_output_names;
 use planner::output_definition::{self, OutputDefinition, ReturnedRows};
 use planner::types::{Type, physical_arrow_type};
+use std::convert::Infallible;
 use std::sync::Arc;
 
 /// Why a proved chain cannot run in place of a plan.
@@ -123,6 +124,19 @@ fn load_row_groups(table: &dyn BoundTable) -> Result<Arc<ParquetTable>, Error> {
         return Err(Error::DeletedRows(table.table_reference()));
     }
     Ok(row_groups)
+}
+
+/// What the compiler finds in place of a name that only proofs use, and that a build without
+/// them does not have. The name stays taken, so that code cannot use something else that has it.
+/// Nothing can create this type.
+pub struct ProofOnly {
+    never: Infallible,
+}
+
+/// Takes the name as well where a function can have it. Nothing can call this.
+#[allow(non_snake_case)]
+pub fn ProofOnly(proof_only: ProofOnly) {
+    match proof_only.never {}
 }
 
 /// Gives the columns of all batches the types that the plan returns them as. The

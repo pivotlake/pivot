@@ -39,6 +39,7 @@ metastore-disk = { path = "metastore-disk" }
 parquet-engine = { path = "parquet-engine" }
 planner = { path = "planner" }
 object-storage = { path = "object-storage" }
+sql-semantics = { path = "sql-semantics" }
 verified-functions = { path = "verified-functions" }
 
 # The vendored arrow-rs fork (git submodule). `parquet` is the strict,

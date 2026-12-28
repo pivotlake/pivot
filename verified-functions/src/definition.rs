@@ -1,9 +1,9 @@
 //! Which rows a function has to return, and the promise that its code is checked against.
 
 use crate::statement::FunctionDeclaration;
-use planner::Planner;
 use planner::catalog::CatalogTransaction;
 use planner::output_definition::{self, OutputDefinition, ReturnedRows};
+use planner::{Planner, built_in_table_function};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -11,6 +11,8 @@ use thiserror::Error;
 pub enum DefinitionError {
     #[error(transparent)]
     Planning(#[from] planner::Error),
+    #[error("the name `{0}` belongs to a function that pivot has built in")]
+    BuiltInName(String),
     #[error("cannot define the rows of the function: {0}")]
     Undefined(#[from] output_definition::Error),
 }
@@ -29,6 +31,9 @@ impl FunctionDefinition {
         planner: &mut Planner,
         transaction: Arc<dyn CatalogTransaction>,
     ) -> Result<Self, DefinitionError> {
+        if built_in_table_function(&declaration.name).is_some() {
+            return Err(DefinitionError::BuiltInName(declaration.name));
+        }
         let arguments = declaration.arguments.iter();
         let argument_types: Vec<_> = arguments
             .map(|argument| argument.sql_type.clone())

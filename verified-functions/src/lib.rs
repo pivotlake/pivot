@@ -9,7 +9,14 @@
 //! ```
 
 mod definition;
+mod library;
+mod source;
 mod statement;
+mod tools;
+mod verified_function;
 
 pub use definition::{DefinitionError, FunctionDefinition};
+pub use source::{FunctionSource, MAX_ARCHIVE_BYTES, SourceError};
 pub use statement::{Argument, FunctionDeclaration, FunctionStatement, SyntaxError};
+pub use tools::{CreationError, FunctionTools, ToolsError};
+pub use verified_function::VerifiedFunction;

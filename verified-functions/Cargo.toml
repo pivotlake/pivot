@@ -7,8 +7,27 @@ publish.workspace = true
 description = "Functions that a user declares with SQL and that run code which Verus proved to return the rows of that SQL."
 
 [dependencies]
+arrow-array = { workspace = true }
+dispatch = { workspace = true }
 planner = { workspace = true }
+sql-semantics = { workspace = true }
+# Loads the compiled code of a function.
+libloading = "0.8.9"
+# Limits the memory of the processes that check and compile a function, and stops them.
+libc = { workspace = true }
+nix = { version = "0.31.2", features = ["process", "signal"] }
+# Reads the source of a function to check it.
+proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
+quote = "1.0.46"
+syn = { version = "2.0.118", features = ["full"] }
+tar = { version = "0.4", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process", "sync", "time"] }
 
 [dev-dependencies]
 rstest = { workspace = true }
