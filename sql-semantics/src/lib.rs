@@ -7,6 +7,7 @@
 //! - `query` says what it means that a query returns the right rows.
 //! - `pipeline` has what a chain of operators is built with, and `scan` has how a chain
 //!   reads the rows of a table. Next to each interface is the code behind it.
+//! - `simd` says what the instructions of the processor do that work on several values at once.
 //! - Each `pivot_plan` says which rows a plan returns. Pivot writes such a module
 //!   for a plan, and `proved_plan` runs a chain in place of a plan only if pivot
 //!   writes the module that the chain is proved for. The chain is proved for any row
@@ -80,4 +81,5 @@ pub mod proved_plan;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod query;
 pub mod scan;
+pub mod simd;
 pub mod sql;

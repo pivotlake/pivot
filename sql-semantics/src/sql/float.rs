@@ -33,6 +33,17 @@ pub uninterp spec fn single_of_bits(bits: u32) -> f32;
 /// The float of 64 bits that is the same number as `value`.
 pub uninterp spec fn widen(value: f32) -> f64;
 
+pub open spec fn bits_of_float(value: f64) -> u64 {
+    value.to_bits_spec()
+}
+
+#[verifier::when_used_as_spec(bits_of_float)]
+pub assume_specification[ f64::to_bits ](value: f64) -> (bits: u64)
+    ensures
+        bits == value.to_bits_spec(),
+;
+
+#[verifier::when_used_as_spec(float_of_bits)]
 pub assume_specification[ f64::from_bits ](bits: u64) -> (float: f64)
     ensures
         float == float_of_bits(bits),
@@ -46,6 +57,8 @@ pub assume_specification[ f32::from_bits ](bits: u32) -> (float: f32)
 ;
 
 #[verifier::external_body]
+#[verifier::when_used_as_spec(widen)]
+#[inline(always)]
 pub fn widen_float(value: f32) -> (float: f64)
     ensures
         float == widen(value),
@@ -54,6 +67,8 @@ pub fn widen_float(value: f32) -> (float: f64)
 }
 
 #[verifier::external_body]
+#[verifier::when_used_as_spec(float_sum)]
+#[inline(always)]
 pub fn add_floats(left: f64, right: f64) -> (sum: f64)
     ensures
         sum == float_sum(left, right),
@@ -62,6 +77,8 @@ pub fn add_floats(left: f64, right: f64) -> (sum: f64)
 }
 
 #[verifier::external_body]
+#[verifier::when_used_as_spec(float_difference)]
+#[inline(always)]
 pub fn subtract_floats(left: f64, right: f64) -> (difference: f64)
     ensures
         difference == float_difference(left, right),
@@ -70,6 +87,8 @@ pub fn subtract_floats(left: f64, right: f64) -> (difference: f64)
 }
 
 #[verifier::external_body]
+#[verifier::when_used_as_spec(float_product)]
+#[inline(always)]
 pub fn multiply_floats(left: f64, right: f64) -> (product: f64)
     ensures
         product == float_product(left, right),
@@ -78,6 +97,8 @@ pub fn multiply_floats(left: f64, right: f64) -> (product: f64)
 }
 
 #[verifier::external_body]
+#[verifier::when_used_as_spec(float_quotient)]
+#[inline(always)]
 pub fn divide_floats(left: f64, right: f64) -> (quotient: f64)
     ensures
         quotient == float_quotient(left, right),
