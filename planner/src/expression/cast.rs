@@ -12,6 +12,9 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{
+    self, DefinitionParameters, LARGEST_EXACT_POWER, define_number_type, write_box, write_fields,
+};
 use crate::types::{Type, UTC_TIMEZONE, physical_arrow_type};
 use arrow_array::builder::StringViewBuilder;
 use arrow_array::cast::AsArray;
@@ -43,6 +46,41 @@ impl Display for Cast {
 }
 
 impl Cast {
+    /// `None` if the result is not spelled out.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let source_type = self.source.result_type()?;
+        if self.is_timestamp_retag() || source_type == self.target {
+            return self.source.define_value(parameters).map(Some);
+        }
+        let is_defined = match (&source_type, &self.target) {
+            // The definition divides and multiplies by the exact power of ten, which Arrow only
+            // does for these.
+            (Type::Decimal { scale, .. }, Type::Float32 | Type::Float64)
+            | (Type::Float32 | Type::Float64, Type::Decimal { scale, .. }) => {
+                u32::from(scale.unsigned_abs()) <= LARGEST_EXACT_POWER
+            }
+            (source, _) => define_number_type(source).is_some(),
+        };
+        let Some(target) = define_number_type(&self.target).filter(|_| is_defined) else {
+            return Ok(None);
+        };
+        let mut input = self.source.define_value(parameters)?;
+        if (&source_type, &self.target) == (&Type::Int128, &Type::Float32) {
+            // Arrow rounds it to a float of 64 bits first.
+            input = Cast::define_cast(&input, "NumberType::Double".to_string());
+        }
+        Ok(Some(Cast::define_cast(&input, target)))
+    }
+
+    /// Writes down the cast of `input` to the number type `target`.
+    pub(crate) fn define_cast(input: &str, target: String) -> String {
+        let fields = [("input", write_box(input)), ("target", target)];
+        write_fields("Expression::Cast", &fields)
+    }
+
     /// The expression being converted.
     pub fn source(&self) -> &Expression {
         &self.source

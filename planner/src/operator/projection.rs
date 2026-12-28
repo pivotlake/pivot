@@ -2,6 +2,7 @@
 
 use crate::compile::{Error, ExprEvalFn, ExprFn};
 use crate::expression::{Expression, Ref};
+use crate::output_definition::{self, DefinitionParameters, define_expressions, write_call};
 use crate::types::Type;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, Field, Schema};
@@ -44,6 +45,32 @@ impl Projection {
                 })
                 .collect(),
         }
+    }
+
+    /// The same projection, which also returns the given columns of its input after its own.
+    pub(crate) fn with_columns(&self, columns: Vec<(usize, Type)>) -> Self {
+        let mut projections = self.projections.clone();
+        projections.extend(Self::of_columns(columns).projections);
+        Self { projections }
+    }
+
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let projections = define_expressions(&self.projections, parameters)?;
+        Ok(write_call("project", &[input, projections]))
+    }
+
+    /// The same as [`Self::define_output`] for an input whose rows are in an order.
+    pub(crate) fn define_answers(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let projections = define_expressions(&self.projections, parameters)?;
+        Ok(write_call("project_in_order", &[input, projections]))
     }
 
     pub fn compile(

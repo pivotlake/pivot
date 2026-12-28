@@ -2,6 +2,9 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{
+    self, DefinitionParameters, define_number_type, write_box, write_fields,
+};
 use crate::types::{MAX_DECIMAL64_PRECISION, MICROS_PER_DAY, NANOS_PER_MICRO, Type};
 use arrow::compute::kernels::arity::{binary, unary};
 use arrow::compute::kernels::numeric::{add, add_wrapping, mul_wrapping, sub, sub_wrapping};
@@ -59,6 +62,34 @@ impl Display for Arithmetic {
 }
 
 impl Arithmetic {
+    /// `None` if the result is not spelled out.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let (left, right) = (self.left.result_type()?, self.right.result_type()?);
+        let has_same_types = match &self.return_type {
+            Type::Decimal { .. } => {
+                matches!(left, Type::Decimal { .. }) && matches!(right, Type::Decimal { .. })
+            }
+            result => left == *result && right == *result,
+        };
+        let operator = match self.op {
+            ArithmeticOp::Add => "ArithmeticOperator::Add",
+            ArithmeticOp::Sub => "ArithmeticOperator::Subtract",
+            ArithmeticOp::Mul => "ArithmeticOperator::Multiply",
+            ArithmeticOp::Rem => "ArithmeticOperator::Remainder",
+        };
+        match define_number_type(&self.return_type) {
+            Some(result) if has_same_types => {
+                let left = self.left.define_value(parameters)?;
+                let right = self.right.define_value(parameters)?;
+                Ok(Some(define_calculation(&left, operator, &right, result)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         // Only a DATE moved by an INTEGER number of days is bound to a DATE.
         let moves_date = self.return_type == Type::Date;
@@ -113,6 +144,22 @@ impl Arithmetic {
             }) as ExprEvalFn
         }))
     }
+}
+
+/// Writes down a calculation with numbers whose result is of the type `result`.
+pub(crate) fn define_calculation(
+    left: &str,
+    operator: &str,
+    right: &str,
+    result: String,
+) -> String {
+    let fields = [
+        ("left", write_box(left)),
+        ("operator", operator.to_string()),
+        ("right", write_box(right)),
+        ("result", result),
+    ];
+    write_fields("Expression::Arithmetic", &fields)
 }
 
 /// Two dates give the number of days between them, and any other operands what

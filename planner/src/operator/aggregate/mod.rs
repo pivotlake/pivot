@@ -26,6 +26,9 @@ pub(super) mod reinterpret;
 use self::reinterpret::{reinterpret_output, temporal_to_int};
 use crate::compile::Error;
 use crate::expression::{AggregateFunc, Expression};
+use crate::output_definition::{
+    self, DefinitionParameters, define_expressions, write_call, write_sequence,
+};
 use crate::types::Type;
 use arrow_schema::DataType;
 use dispatch::{
@@ -64,6 +67,33 @@ fn render(exprs: &[Expression]) -> String {
 }
 
 impl Aggregate {
+    /// Defines the output without [`Self::output_limit`]: it only leaves out groups that the
+    /// operator above, which has a definition of its own, would drop.
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let groups = define_expressions(&self.groups, parameters)?;
+        let mut has_several_answers = false;
+        let mut functions = Vec::with_capacity(self.expressions.len());
+        for expression in &self.expressions {
+            let Expression::AggregateFunc(function) = expression else {
+                let expression = expression.clone();
+                return Err(output_definition::Error::UndefinedExpression(expression));
+            };
+            has_several_answers |= function.has_several_answers()?;
+            functions.push(function.define_value(parameters)?);
+        }
+        let inputs = [input, groups, write_sequence(&functions)];
+        if has_several_answers {
+            let outputs = write_call("aggregate_to_any", &inputs);
+            Ok(parameters.add_choice_of_rows(outputs))
+        } else {
+            Ok(write_call("aggregate", &inputs))
+        }
+    }
+
     pub fn compile(
         &self,
         input: RecordBatchOperatorSpec,

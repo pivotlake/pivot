@@ -5,6 +5,9 @@
 
 use super::{Expression, extract_variant_path};
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{
+    self, DefinitionParameters, name_type, write_box, write_fields, write_sequence,
+};
 use crate::types::{Type, physical_arrow_type};
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
@@ -35,6 +38,32 @@ impl VariantGet {
     /// Returns whether a variant can be read as `t`.
     pub(crate) fn supports_cast_to(t: &Type) -> bool {
         !matches!(t, Type::Variant)
+    }
+
+    /// Defines the value as what the variant has at the path. `None` if a definition cannot name
+    /// the type that it is cast to.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let as_type = match &self.as_type {
+            Some(as_type) => match name_type(as_type) {
+                Some(name) => format!("Some({name})"),
+                None => return Ok(None),
+            },
+            None => "None".to_string(),
+        };
+        let path: Vec<String> = self
+            .path
+            .iter()
+            .map(|field| format!("{field:?}@"))
+            .collect();
+        let fields = [
+            ("variant", write_box(&self.input.define_value(parameters)?)),
+            ("path", write_sequence(&path)),
+            ("as_type", as_type),
+        ];
+        Ok(Some(write_fields("Expression::ValueAtPath", &fields)))
     }
 
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {

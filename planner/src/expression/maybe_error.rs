@@ -8,6 +8,7 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn};
+use crate::output_definition::{self, DefinitionParameters, write_box, write_fields};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_array::{BooleanArray, RecordBatch};
 use std::fmt::{self, Display};
@@ -33,6 +34,16 @@ impl Display for MaybeError {
 }
 
 impl MaybeError {
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let check = self.check.define_value(parameters)?;
+        let value = self.value.define_value(parameters)?;
+        let fields = [("check", write_box(&check)), ("value", write_box(&value))];
+        Ok(write_fields("Expression::FailIf", &fields))
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         let check_builder = self.check.compile()?;
         let message_builder = self.message.compile()?;
