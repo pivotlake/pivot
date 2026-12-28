@@ -186,7 +186,6 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         UnaryOperatorFactory<O, O2, SingleWorkerUnaryFactory<UF>, SingleWorkerMpscFactory<O>, OF>,
     >
     where
-        O: Send + 'static,
         O2: Send + 'static,
         UF: UnaryFactory<O, O2>,
     {
@@ -225,10 +224,14 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
 impl<O: Send + 'static> OperatorSpec<O, Box<dyn OperatorFactory<O>>> {
     /// The items of this spec and of every spec in `others`, in whatever order they arrive.
     /// All of them run concurrently in the one dataflow.
-    pub fn union_all(
+    #[allow(clippy::type_complexity)] // the fully-spelled builder factory type is the point
+    pub fn union_all<I: IntoIterator<Item = Self>>(
         self,
-        others: impl IntoIterator<Item = Self>,
-    ) -> OperatorSpec<O, impl OperatorFactory<O> + 'static> {
+        others: I,
+    ) -> OperatorSpec<
+        O,
+        MergedInputsFactory<O, StealableChannelFactory<O>, DefaultUnaryFactory<Forward<O>>>,
+    > {
         let worker_count = self.factories.len();
         let channels = stealable::<O>(self.dispatcher.topology());
         let transforms = DefaultUnaryFactory::<Forward<O>>::create_for_workers(worker_count);
@@ -291,9 +294,9 @@ impl<O: Send + 'static> OperatorSpec<O, Box<dyn OperatorFactory<O>>> {
 /// in-memory, any-type counterpart of `table_input`.
 /// Chain [`map_each`](OperatorSpec::map_each) to process each item in parallel.
 #[allow(clippy::type_complexity)]
-pub fn values_input<T: Send + 'static>(
+pub fn values_input<T: Send + 'static, I: IntoIterator<Item = T>>(
     dispatcher: &DataFlowDispatcher,
-    items: impl IntoIterator<Item = T>,
+    items: I,
 ) -> OperatorSpec<
     T,
     RootUnaryOperatorFactory<T, T, DefaultUnaryFactory<Forward<T>>, InjectorSourceFactory<T>>,

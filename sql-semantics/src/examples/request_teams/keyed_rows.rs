@@ -2,9 +2,9 @@
 
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::chain;
-#[cfg(verus_only)]
 use crate::pipeline::chain::worker_count;
+#[cfg(verus_only)]
+use crate::pipeline::channels;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, is_null_or, value_or_null};
 #[cfg(verus_only)]
@@ -57,7 +57,7 @@ pub struct RowsForWorker<R> {
 }
 
 #[cfg(verus_only)]
-impl<R: 'static> chain::WorkerIdOutputSpecImpl for RowsForWorker<R> {
+impl<R: 'static> channels::WorkerIdOutputSpecImpl for RowsForWorker<R> {
     open spec fn worker(&self) -> int {
         self.worker as int
     }

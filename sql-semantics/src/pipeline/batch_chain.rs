@@ -3,14 +3,26 @@
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    BoxedChain, arrives_at_any_worker, arrives_at_one_worker, operators_can_send, worker_count,
+    BoxedChain, can_send_each, chains_of, one_worker_can_send, operators_can_send, sends_types,
+    worker_count,
 };
 #[cfg(verus_only)]
-use crate::pipeline::operator::OperatorDefinition;
+use crate::pipeline::channels::{arrives_at_any_worker, arrives_at_one_worker, is_merged_from};
+#[cfg(verus_only)]
+use crate::pipeline::operator::{OperatorDefinition, UnaryFactorySpec, is_proved};
+#[cfg(verus_only)]
+use crate::query::rows_of_workers;
+#[cfg(verus_only)]
+use crate::sql::value::{Row, Value};
 use arrow_array::RecordBatch;
 use dispatch::RecordBatchOperatorSpec;
 #[cfg(verus_only)]
-use dispatch::{DataFlowDispatcher, OperatorFactory, OperatorSpec};
+use dispatch::{
+    DataFlowDispatcher, FanInChannelFactory, MergedInputsFactory, OperatorFactory, OperatorSpec,
+    SingleWorkerUnaryFactory, UnaryFactory,
+};
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -117,6 +129,143 @@ pub assume_specification[ RecordBatchOperatorSpec::into_spec ](
         chain.worker_count() == batches.worker_count(),
         forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
             chain.can_send(sent, is_finished) == batches.can_send(sent, is_finished),
+;
+
+/// Says that the batches are in an order, as they are after a sort. The next operators then keep
+/// it. It is only of use if one worker sends all batches.
+pub assume_specification[ RecordBatchOperatorSpec::keep_order ](
+    chain: RecordBatchOperatorSpec,
+) -> (ordered: RecordBatchOperatorSpec)
+    ensures
+        ordered.is_in_order(),
+        ordered.worker_count() == chain.worker_count(),
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            ordered.can_send(sent, is_finished) == chain.can_send(sent, is_finished),
+;
+
+/// Whether the batches of all `chains` can be one stream. Their columns have the same `types`, and
+/// a column has no NULL if `nullable` says so.
+pub open spec fn can_be_united(
+    chains: Seq<RecordBatchOperatorSpec>,
+    types: Seq<Type>,
+    nullable: Seq<bool>,
+) -> bool {
+    &&& nullable.len() == types.len()
+    &&& forall|c: int|
+        0 <= c < chains.len() ==> {
+            &&& #[trigger] chains[c].worker_count() == chains[0].worker_count()
+            &&& sends_types(chains[c], types)
+        }
+    &&& forall|c: int, sent: Seq<Seq<RecordBatch>>, row: Row, column: int|
+        #![trigger
+            chains[c].can_send(sent, false),
+            rows_of_workers(sent).count(row),
+            nullable[column]
+        ]
+        {
+            &&& 0 <= c < chains.len()
+            &&& sent.len() == chains[c].worker_count()
+            &&& chains[c].can_send(sent, false)
+            &&& rows_of_workers(sent).count(row) > 0
+            &&& 0 <= column < nullable.len()
+            &&& !nullable[column]
+        } ==> row[column] != Value::Null
+}
+
+/// The rows of all chains, which run at the same time. Any worker can send any batch.
+pub assume_specification[ RecordBatchOperatorSpec::union_all ](
+    first: RecordBatchOperatorSpec,
+    others: Vec<RecordBatchOperatorSpec>,
+    nullable: Vec<bool>,
+) -> (all: RecordBatchOperatorSpec)
+    requires
+        exists|types: Seq<Type>| #[trigger]
+            can_be_united(seq![first] + others@, types, nullable@),
+    ensures
+        all.worker_count() == first.worker_count(),
+        !all.is_in_order(),
+        forall|types: Seq<Type>| #[trigger]
+            can_be_united(seq![first] + others@, types, nullable@) ==> sends_types(all, types),
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            all.can_send(sent, is_finished) ==> exists|sent_by_chain: Seq<Seq<Seq<RecordBatch>>>|
+                {
+                    let from_chains = rows_of_workers(sent_by_chain.flatten_alt());
+                    &&& #[trigger] can_send_each(
+                        seq![first] + others@,
+                        sent_by_chain,
+                        is_finished,
+                    )
+                    &&& sent.len() == first.worker_count()
+                    &&& rows_of_workers(sent).subset_of(from_chains)
+                    &&& is_finished ==> rows_of_workers(sent) == from_chains
+                },
+;
+
+/// Adds an operator that only runs on `worker`, and takes the batches of all chains. The columns of
+/// the chains can have different types.
+pub assume_specification<
+    O: 'static,
+    UF: UnaryFactory<RecordBatch, O>,
+    I: IntoIterator<Item = RecordBatchOperatorSpec>,
+>[ RecordBatchOperatorSpec::merge_on_single_worker::<O, UF, I> ](
+    first: RecordBatchOperatorSpec,
+    others: I,
+    worker: usize,
+    transform: UF,
+) -> (merged: OperatorSpec<
+    O,
+    MergedInputsFactory<
+        RecordBatch,
+        FanInChannelFactory<RecordBatch>,
+        SingleWorkerUnaryFactory<UF>,
+    >,
+>)
+    requires
+        is_proved::<RecordBatch, O, UF::Unary>(),
+        worker < first.worker_count(),
+        transform.can_build(),
+        forall|c: int|
+            0 <= c < chains_of(first, others).len() ==> #[trigger] chains_of(
+                first,
+                others,
+            )[c].worker_count() == first.worker_count(),
+        forall|
+            sent_by_chain: Seq<Seq<Seq<RecordBatch>>>,
+            received: Seq<RecordBatch>,
+            sources: Seq<int>,
+            i: int,
+        |
+            {
+                &&& can_send_each(chains_of(first, others), sent_by_chain, false)
+                &&& #[trigger] is_merged_from(
+                    received,
+                    sent_by_chain.flatten_alt(),
+                    sources,
+                    false,
+                )
+                &&& 0 <= i < received.len()
+            } ==> (transform.definition().accepts)(received.take(i), #[trigger] received[i]),
+    ensures
+        merged.worker_count() == first.worker_count(),
+        forall|sent: Seq<Seq<O>>, is_finished: bool| #[trigger]
+            merged.can_send(sent, is_finished) ==> exists|
+                sent_by_chain: Seq<Seq<Seq<RecordBatch>>>,
+            |
+                {
+                    &&& #[trigger] can_send_each(
+                        chains_of(first, others),
+                        sent_by_chain,
+                        is_finished,
+                    )
+                    &&& sent.len() == first.worker_count()
+                    &&& one_worker_can_send(
+                        transform.definition(),
+                        worker as int,
+                        sent_by_chain.flatten_alt(),
+                        sent,
+                        is_finished,
+                    )
+                },
 ;
 
 } // verus!

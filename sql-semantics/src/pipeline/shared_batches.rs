@@ -8,7 +8,9 @@
 #[cfg(verus_only)]
 use crate::pipeline::batch_chain::BatchOrder;
 #[cfg(verus_only)]
-use crate::pipeline::chain::{Chain, arrives_at_any_worker, sends_types};
+use crate::pipeline::chain::{Chain, sends_types};
+#[cfg(verus_only)]
+use crate::pipeline::channels::arrives_at_any_worker;
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
 use dispatch::RecordBatchOperatorSpec;

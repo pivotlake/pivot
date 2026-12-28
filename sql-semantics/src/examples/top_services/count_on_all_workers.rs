@@ -18,7 +18,7 @@ use crate::examples::top_services::count_services::CountServicesFactory;
 #[cfg(verus_only)]
 use crate::examples::top_services::count_services::count_services_is_proved;
 #[cfg(verus_only)]
-use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types, rows_in};
+use crate::facts::arrivals::{received_batches_have_types, rows_in};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
 #[cfg(verus_only)]
@@ -26,9 +26,10 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    Chain, Channels, arrives_at_any_worker, arrives_at_its_worker, definitions_of,
-    operator_can_send, operators_can_send, worker_count,
+    Chain, definitions_of, operator_can_send, operators_can_send, worker_count,
 };
+#[cfg(verus_only)]
+use crate::pipeline::channels::{Channels, arrives_at_any_worker};
 #[cfg(verus_only)]
 use crate::pipeline::operator::{OperatorDefinition, Taken, builds};
 #[cfg(verus_only)]
@@ -214,30 +215,6 @@ pub fn count_on_all_workers(
         }
     }
     counts
-}
-
-/// The counts that arrive are ones that were sent.
-pub proof fn received_counts_are_right(
-    sent: Seq<Seq<PartialCounts>>,
-    received: Seq<Seq<PartialCounts>>,
-    rows: Rows,
-    merging_worker_count: int,
-    w: int,
-    i: int,
-)
-    requires
-        are_partial_counts_of(sent, rows, merging_worker_count, false),
-        arrives_at_its_worker(sent, received, false),
-        0 <= w < received.len(),
-        0 <= i < received[w].len(),
-    ensures
-        received[w][i].is_right(merging_worker_count),
-{
-    let partial = received[w][i];
-    assert(received[w].to_multiset().contains(partial));
-    let all = sent.flatten_alt();
-    assert(all.to_multiset().contains(partial));
-    each_item_is_in_a_list(sent, all.index_of(partial));
 }
 
 } // verus!

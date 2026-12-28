@@ -5,7 +5,9 @@
 
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::{Chain, Channels, operators_can_send};
+use crate::pipeline::chain::{Chain, operators_can_send};
+#[cfg(verus_only)]
+use crate::pipeline::channels::Channels;
 use crate::pipeline::operator::OperatorDefinition;
 #[cfg(verus_only)]
 use crate::pipeline::operator::{Taken, UnarySpec, is_proved};

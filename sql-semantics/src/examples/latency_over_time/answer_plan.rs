@@ -43,8 +43,11 @@ use crate::pipeline::batch::pick_columns;
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    Chain, Channels, WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker,
-    definitions_of, operator_can_send, operators_can_send, worker_count,
+    Chain, definitions_of, operator_can_send, operators_can_send, worker_count,
+};
+#[cfg(verus_only)]
+use crate::pipeline::channels::{
+    Channels, WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker,
 };
 #[cfg(verus_only)]
 use crate::pipeline::column_value::ColumnValue;

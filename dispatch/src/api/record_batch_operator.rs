@@ -246,9 +246,9 @@ impl RecordBatchOperatorSpec {
     /// Each factory is wrapped in a [`NullaryOperatorFactory`] and the actual nullary is
     /// built on the worker thread. This is useful for source-like or side-effect-only
     /// operators such as DDL.
-    pub fn from_nullary<NF: NullaryFactory<RecordBatch>>(
+    pub fn from_nullary<NF: NullaryFactory<RecordBatch>, I: IntoIterator<Item = NF>>(
         dispatcher: &DataFlowDispatcher,
-        nullary_factories: impl IntoIterator<Item = NF>,
+        nullary_factories: I,
     ) -> Self {
         Self::from_spec(OperatorSpec::new(
             dispatcher.clone(),
@@ -363,12 +363,24 @@ impl RecordBatchOperatorSpec {
 
     /// Feed every stream directly to one worker, retaining each batch's schema.
     /// The transform finishes only after every input has drained.
-    pub fn merge_on_single_worker<O: 'static, UF: UnaryFactory<RecordBatch, O>>(
+    #[allow(clippy::type_complexity)] // the fully-spelled builder factory type is the point
+    pub fn merge_on_single_worker<
+        O: 'static,
+        UF: UnaryFactory<RecordBatch, O>,
+        I: IntoIterator<Item = Self>,
+    >(
         self,
-        others: impl IntoIterator<Item = Self>,
+        others: I,
         worker: usize,
         transform: UF,
-    ) -> OperatorSpec<O, impl OperatorFactory<O> + 'static> {
+    ) -> OperatorSpec<
+        O,
+        MergedInputsFactory<
+            RecordBatch,
+            crate::FanInChannelFactory<RecordBatch>,
+            SingleWorkerUnaryFactory<UF>,
+        >,
+    > {
         let workers = self.worker_count();
         self.merge_inputs(
             others,

@@ -21,11 +21,12 @@ use crate::facts::row_bags::{
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    Chain, Channels, WorkerIdOutputSpec, arrives_at_its_worker, definitions_of, operator_can_send,
-    operators_can_send, worker_count,
+    Chain, definitions_of, operator_can_send, operators_can_send, worker_count,
 };
 #[cfg(verus_only)]
 use crate::pipeline::chain_after::can_be_all_sent;
+#[cfg(verus_only)]
+use crate::pipeline::channels::{Channels, WorkerIdOutputSpec, arrives_at_its_worker};
 #[cfg(verus_only)]
 use crate::pipeline::operator::{OperatorDefinition, Taken, builds};
 use crate::sql::value::Rows;

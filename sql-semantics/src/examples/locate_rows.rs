@@ -9,7 +9,7 @@ use super::return_rows::Reader;
 use crate::facts::arrivals::rows_of_two_lists;
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::chain::WorkerIdOutputSpec;
+use crate::pipeline::channels::WorkerIdOutputSpec;
 use crate::pipeline::collected_items::CollectedItems;
 #[cfg(verus_only)]
 use crate::pipeline::collected_items::all_was_collected;
@@ -20,7 +20,7 @@ use crate::pipeline::operator::{
 };
 use crate::pipeline::operator::{Taken, create_error};
 #[cfg(verus_only)]
-use crate::pipeline::{chain, operator};
+use crate::pipeline::{chain, channels, operator};
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, read_types};
 #[cfg(verus_only)]
@@ -64,7 +64,7 @@ impl Location {
 }
 
 #[cfg(verus_only)]
-impl chain::WorkerIdOutputSpecImpl for LocatedBatch {
+impl channels::WorkerIdOutputSpecImpl for LocatedBatch {
     open spec fn worker(&self) -> int {
         self.location.worker as int
     }

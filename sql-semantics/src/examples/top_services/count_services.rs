@@ -27,7 +27,7 @@ use crate::pipeline::operator::{
 };
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
-use crate::pipeline::{chain, operator};
+use crate::pipeline::{chain, channels, operator};
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
 use dispatch::{
@@ -60,7 +60,7 @@ impl PartialCounts {
 }
 
 #[cfg(verus_only)]
-impl chain::WorkerIdOutputSpecImpl for PartialCounts {
+impl channels::WorkerIdOutputSpecImpl for PartialCounts {
     open spec fn worker(&self) -> int {
         self.worker as int
     }

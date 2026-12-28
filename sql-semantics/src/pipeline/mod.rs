@@ -12,8 +12,9 @@
 //! - `new_column` writes the columns of a new batch.
 //! - `ring_memory` has lists that an operator keeps in pivot's own memory.
 //! - `chain` says what dispatch promises about running a chain of operators on several
-//!   workers: which worker runs which operator, and where the items in the channels
-//!   between two operators go.
+//!   workers: which worker runs which operator. `channels` says where the items between two
+//!   operators go.
+//! - `sources` says how a chain starts that does not scan a table.
 //! - `batch_chain` is a chain of batches that pivot's own operators can be added to. `aggregate`,
 //!   `group_by`, `join`, `limit`, `map`, `row_filter`, `sort`, `unnest` and `window` say what these
 //!   do. With `shared_batches`, several chains read what another one sends.
@@ -36,6 +37,8 @@ pub mod bytes;
 pub mod chain;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod chain_after;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod channels;
 pub mod collected_items;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column;
@@ -67,6 +70,8 @@ pub mod shared_batches;
 pub mod slots;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod sort;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod sources;
 #[cfg_attr(verus_only, verus::trusted)]
 #[cfg_attr(verus_only, verifier::external)]
 mod start_after;

@@ -10,6 +10,7 @@ pub mod arrivals;
 pub mod group_bags;
 pub mod join_properties;
 pub mod joined_rows;
+pub mod merged_lists;
 pub mod projected_rows;
 pub mod properties;
 pub mod row_bags;

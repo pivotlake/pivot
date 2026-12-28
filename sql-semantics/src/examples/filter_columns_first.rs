@@ -2443,12 +2443,7 @@ impl FilterColumnsFirst {
         let Location { request, first_row, .. } = location;
         let row_group = request.index();
         proof {
-            self.accepted_rows_can_arrive(taken_in, info_of_batch(self.query, taken_in));
-            assert(self.knows(self.now@, info_of_batch(self.query, taken_in)));
-            whole_columns_have_their_types(
-                other_columns(self.query),
-                self.now@.table.column_types(),
-            );
+            self.other_columns_can_arrive(taken_in);
         }
         let joined = self.consume_other_columns(row_group, first_row, batch, Ghost(sent))?;
         let ghost waiting = *self;
@@ -2457,6 +2452,35 @@ impl FilterColumnsFirst {
             Self::is_right_after_batch(before, waiting, *self, taken_in, Some(joined));
         }
         Ok(Some(joined))
+    }
+
+    /// A batch with the other columns of a row group is one that the worker waits for.
+    proof fn other_columns_can_arrive(&self, located: LocatedBatch)
+        requires
+            self.invariant(),
+            located.batch.rows().len() > 0,
+            (self.definition().accepts)(items_taken(self.history()), located),
+            located.location.request.request().columns != first_columns(self.query),
+            located.location.request.request().row_group <= usize::MAX,
+            self.kept@.contains_key(located.location.request.request().row_group as usize),
+        ensures
+            ({
+                let request = located.location.request.request();
+                let info = ReadFor::OtherColumns { row_group: request.row_group as usize };
+                let first_row = located.location.first_row as int;
+                &&& info == info_of_batch(self.query, located)
+                &&& self.now@.can_arrive(info, first_row, located.batch.rows())
+                &&& self.now@.request(info) == request
+            }),
+            located.batch.column_types() == pick_columns(
+                self.now@.table.column_types(),
+                other_columns(self.query),
+            ),
+    {
+        let info = info_of_batch(self.query, located);
+        self.accepted_rows_can_arrive(located, info);
+        assert(self.knows(self.now@, info));
+        whole_columns_have_their_types(other_columns(self.query), self.now@.table.column_types());
     }
 
     /// While the filtered column of a row group is pending, no request was sent for its

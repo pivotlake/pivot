@@ -14,9 +14,9 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::batch_chain::{
     BatchOrder, adds_operator, are_built_by, can_bring, can_send_batch,
 };
-use crate::pipeline::chain::{
-    Chain, arrives_at_any_worker, arrives_at_one_worker, is_merged_from, items_from,
-    operator_can_send, operators_can_send,
+use crate::pipeline::chain::{Chain, operator_can_send, operators_can_send};
+use crate::pipeline::channels::{
+    arrives_at_any_worker, arrives_at_one_worker, is_merged_from, items_from,
 };
 use crate::pipeline::map::{can_return, sends_results};
 use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, items_sent, items_taken};

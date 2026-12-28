@@ -38,12 +38,12 @@ use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
 use crate::pipeline::batch::{Batch, has_columns, pick_columns};
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::{
-    Chain, Channels, arrives_at_any_worker, operator_can_send, operators_can_send, worker_count,
-};
+use crate::pipeline::chain::{Chain, operator_can_send, operators_can_send, worker_count};
 use crate::pipeline::chain_after::{AllSent, chain_after};
 #[cfg(verus_only)]
 use crate::pipeline::chain_after::{can_be_all_sent, creates_after};
+#[cfg(verus_only)]
+use crate::pipeline::channels::{Channels, arrives_at_any_worker};
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, is_null_or};
 #[cfg(verus_only)]

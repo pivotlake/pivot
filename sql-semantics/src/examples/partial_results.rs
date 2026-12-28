@@ -11,7 +11,7 @@ use crate::facts::row_bags::{
     rows_of_items, rows_of_lists, rows_of_one_item_are_among_all, same_rows_of_each,
 };
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::{WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker};
+use crate::pipeline::channels::{WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker};
 use crate::pipeline::operator::all_rows;
 use crate::query::rows_of_workers;
 use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};

@@ -3,14 +3,19 @@
 //! The chain that sends the rows only runs once. Without rows, the counts are NULL.
 
 #[cfg(verus_only)]
-use crate::facts::arrivals::{rows_in, rows_of_workers_are_rows_of_batches};
+use crate::facts::arrivals::{rows_in, rows_of_two_chains, rows_of_workers_are_rows_of_batches};
 #[cfg(verus_only)]
-use crate::facts::row_bags::{fewer_items_have_fewer_rows, rows_of_both};
+use crate::facts::row_bags::fewer_items_have_fewer_rows;
 #[cfg(verus_only)]
 use crate::pipeline::aggregate::{can_be_aggregated, is_wide_cell};
-use crate::pipeline::chain::union_all;
 #[cfg(verus_only)]
-use crate::pipeline::chain::{Chain, are_items_of_both, arrives_at_any_worker, sends_types};
+use crate::pipeline::batch_chain::can_be_united;
+#[cfg(verus_only)]
+use crate::pipeline::chain::{Chain, can_send_each, sends_types};
+#[cfg(verus_only)]
+use crate::pipeline::channels::arrives_at_any_worker;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::pivot_type;
 #[cfg(verus_only)]
 use crate::pipeline::group_by::distinct_count::{can_count_keys, count_keys, counted_columns};
 #[cfg(verus_only)]
@@ -99,8 +104,14 @@ pub fn count_keys_of_two_columns(
     let first_count = count_keys_of(first_reader, types, first);
     let second_count = count_keys_of(second_reader, types, second);
     let ghost (one, other) = (first_count, second_count);
-    let both = union_all(first_count.into_spec(), second_count.into_spec());
-    let both = RecordBatchOperatorSpec::from_spec(both);
+    let others = vec![second_count];
+    let can_be_null = vec![true];
+    let ghost chains = seq![one] + others@;
+    proof {
+        assert(chains =~= seq![one, other]);
+        assert(can_be_united(chains, seq![Type::Int128], can_be_null@));
+    }
+    let both = first_count.union_all(others, can_be_null);
     let counts = shared.run_with(both);
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] counts.can_send(sent, true) implies
@@ -113,16 +124,15 @@ pub fn count_keys_of_two_columns(
                     count_different(all, first),
                 ).insert(count_different(all, second))
             } by {
-            let (first_sent, second_sent) = choose|
-                first_sent: Seq<Seq<RecordBatch>>,
-                second_sent: Seq<Seq<RecordBatch>>,
-            |
+            let sent_by_chain = choose|sent_by_chain: Seq<Seq<Seq<RecordBatch>>>|
                 {
-                    &&& first_sent.len() == second_sent.len() == rows.worker_count()
-                    &&& #[trigger] one.can_send(first_sent, true)
-                    &&& #[trigger] other.can_send(second_sent, true)
-                    &&& are_items_of_both(first_sent, second_sent, sent, true)
+                    &&& #[trigger] can_send_each(chains, sent_by_chain, true)
+                    &&& rows_of_workers(sent) == rows_of_workers(sent_by_chain.flatten_alt())
                 };
+            let (first_sent, second_sent) = (sent_by_chain[0], sent_by_chain[1]);
+            assert(chains[0].can_send(first_sent, true));
+            assert(chains[1].can_send(second_sent, true));
+            assert(sent_by_chain =~= seq![first_sent, second_sent]);
             let first_taken = choose|taken: Seq<Seq<RecordBatch>>|
                 {
                     &&& taken.len() == rows.worker_count()
@@ -143,7 +153,7 @@ pub fn count_keys_of_two_columns(
             assert(rows.can_send(taken, true));
             same_rows_arrive(taken, first_taken);
             same_rows_arrive(taken, second_taken);
-            rows_of_both_chains(first_sent, second_sent, sent);
+            rows_of_two_chains(first_sent, second_sent);
             assert(rows_of_workers(sent) =~= Multiset::singleton(
                 count_different(rows_of_workers(taken), first),
             ).insert(count_different(rows_of_workers(taken), second)));
@@ -167,26 +177,6 @@ proof fn same_rows_arrive(sent: Seq<Seq<RecordBatch>>, received: Seq<Seq<RecordB
     assert(rows_of_workers(received) =~= rows_of_workers(sent));
 }
 
-proof fn rows_of_both_chains(
-    first: Seq<Seq<RecordBatch>>,
-    second: Seq<Seq<RecordBatch>>,
-    sent: Seq<Seq<RecordBatch>>,
-)
-    requires
-        are_items_of_both(first, second, sent, true),
-    ensures
-        rows_of_workers(sent) == rows_of_workers(first).add(rows_of_workers(second)),
-{
-    let (all, both) = (sent.flatten_alt(), first.flatten_alt() + second.flatten_alt());
-    rows_of_workers_are_rows_of_batches(sent);
-    rows_of_workers_are_rows_of_batches(first);
-    rows_of_workers_are_rows_of_batches(second);
-    rows_of_both(first.flatten_alt(), second.flatten_alt(), rows_in());
-    fewer_items_have_fewer_rows(all, both, rows_in());
-    fewer_items_have_fewer_rows(both, all, rows_in());
-    assert(rows_of_workers(sent) =~= rows_of_workers(first).add(rows_of_workers(second)));
-}
-
 fn count_keys_of(
     rows: RecordBatchOperatorSpec,
     types: Ghost<Seq<Type>>,
@@ -196,6 +186,7 @@ fn count_keys_of(
         has_keys(rows, types@, column),
     ensures
         count.worker_count() == rows.worker_count(),
+        sends_types(count, seq![Type::Int128]),
         forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             count.can_send(sent, true) ==> sent.len() == rows.worker_count() && exists|
                 taken: Seq<Seq<RecordBatch>>,
@@ -226,6 +217,8 @@ fn count_keys_of(
     proof {
         let functions = slots@.map_values(|slot: AggregationSlot| function_of(slot, count_types));
         assert(functions =~= seq![AggregateFunction::Sum(Expression::Column(0))]);
+        assert(slots@.map_values(|slot: AggregationSlot| pivot_type(slot.output_type))
+            =~= seq![Type::Int128]);
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] result.can_send(sent, true) implies
             exists|taken: Seq<Seq<RecordBatch>>|
             {

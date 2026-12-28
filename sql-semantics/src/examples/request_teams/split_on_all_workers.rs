@@ -26,9 +26,10 @@ use crate::pipeline::batch::{Batch, has_columns, pick_columns};
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    Chain, Channels, arrives_at_any_worker, definitions_of, operator_can_send, operators_can_send,
-    worker_count,
+    Chain, definitions_of, operator_can_send, operators_can_send, worker_count,
 };
+#[cfg(verus_only)]
+use crate::pipeline::channels::{Channels, arrives_at_any_worker};
 #[cfg(verus_only)]
 use crate::pipeline::operator::{OperatorDefinition, builds};
 #[cfg(verus_only)]

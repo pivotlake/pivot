@@ -32,7 +32,7 @@ use crate::pipeline::operator::{
 use crate::pipeline::operator::{Taken, create_error};
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
-use crate::pipeline::{chain, operator};
+use crate::pipeline::{chain, channels, operator};
 #[cfg(verus_only)]
 use crate::sql::aggregate::{
     AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
@@ -452,7 +452,7 @@ impl PartialSummaries {
 }
 
 #[cfg(verus_only)]
-impl chain::WorkerIdOutputSpecImpl for PartialSummaries {
+impl channels::WorkerIdOutputSpecImpl for PartialSummaries {
     open spec fn worker(&self) -> int {
         0
     }

@@ -1,12 +1,11 @@
 //! Facts about the items that operators on several workers send each other.
 
 use crate::facts::row_bags::{
-    item_is_only_in_its_list, rows_of_items, rows_of_lists, same_rows_of_each,
+    item_is_only_in_its_list, rows_of_both, rows_of_items, rows_of_lists, same_rows_of_each,
 };
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::{
-    WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker, have_types,
-};
+use crate::pipeline::chain::have_types;
+use crate::pipeline::channels::{WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker};
 use crate::pipeline::operator::{Taken, all_rows, continue_history, items_sent, items_taken};
 use crate::query::{arrive_in_order, rows_of_workers};
 use crate::sql::value::{Row, Rows};
@@ -264,6 +263,24 @@ pub proof fn rows_of_workers_are_rows_of_batches(sent: Seq<Seq<RecordBatch>>)
         |batches: Seq<RecordBatch>| rows_of_items(batches, rows_in()),
     );
     rows_of_lists(sent, rows_in());
+}
+
+/// The rows of two chains, as those of one chain with the workers of both.
+pub proof fn rows_of_two_chains(first: Seq<Seq<RecordBatch>>, second: Seq<Seq<RecordBatch>>)
+    ensures
+        seq![first, second].flatten_alt() == first + second,
+        rows_of_workers(first + second) == rows_of_workers(first).add(rows_of_workers(second)),
+{
+    let rows_of = |batches: Seq<RecordBatch>| all_rows(batches).to_multiset();
+    assert(seq![first, second].flatten_alt() =~= first + second) by {
+        reveal_with_fuel(Seq::flatten_alt, 3);
+        assert(seq![first, second].drop_last() =~= seq![first]);
+        assert(seq![first].drop_last() =~= Seq::empty());
+    }
+    rows_of_workers_are_rows_of_items(first);
+    rows_of_workers_are_rows_of_items(second);
+    rows_of_workers_are_rows_of_items(first + second);
+    rows_of_both(first, second, rows_of);
 }
 
 /// Rows that arrive in an order are all rows of the workers.

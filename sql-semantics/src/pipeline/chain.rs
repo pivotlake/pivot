@@ -10,18 +10,21 @@
 #[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
+use crate::pipeline::channels::{Channels, is_merged_from, workers_in};
+#[cfg(verus_only)]
 use crate::pipeline::operator::{
     OperatorDefinition, Taken, UnaryFactorySpec, is_proved, items_sent, items_taken,
 };
 #[cfg(verus_only)]
+use crate::pipeline::sources::items_in;
+#[cfg(verus_only)]
 use arrow_array::RecordBatch;
 use dispatch::{
-    ChannelFactory, DataFlowDispatcher, OperatorFactory, OperatorSpec, Receiver,
-    ReturnToWorkerMpscFactory, Sender, StealableChannelFactory, Topology, UnaryFactory,
-    UnaryOperatorFactory, WorkerIdOutput,
+    ChannelFactory, DataFlowDispatcher, DefaultUnaryFactory, Forward, MergedInputsFactory,
+    OperatorFactory, OperatorSpec, SingleWorkerUnaryFactory, UnaryFactory, UnaryOperatorFactory,
 };
 #[cfg(verus_only)]
-use dispatch::{return_to_worker_mpsc, stealable, stealable_fifo};
+use dispatch::{SingleWorkerMpscFactory, StealableChannelFactory, Topology};
 #[cfg(verus_only)]
 use planner::types::Type;
 use vstd::prelude::*;
@@ -32,14 +35,8 @@ verus! {
 #[verifier::external_body]
 pub struct ExDataFlowDispatcher(DataFlowDispatcher);
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExTopology(Topology);
-
 /// How many workers run a chain.
 pub uninterp spec fn worker_count(dispatcher: DataFlowDispatcher) -> nat;
-
-pub uninterp spec fn workers_in(topology: Topology) -> nat;
 
 pub assume_specification[ DataFlowDispatcher::worker_count ](
     dispatcher: &DataFlowDispatcher,
@@ -54,207 +51,15 @@ pub assume_specification[ DataFlowDispatcher::topology ](
 ) -> (topology: Topology)
     ensures
         workers_in(topology) == worker_count(*dispatcher),
+        topology.workers_per_node > 0,
 ;
 
-/// Each item arrives once, at any worker.
-pub open spec fn arrives_at_any_worker<T>(
-    sent: Seq<Seq<T>>,
-    received: Seq<Seq<T>>,
-    is_finished: bool,
-) -> bool {
-    let all_sent = sent.flatten_alt().to_multiset();
-    let all_received = received.flatten_alt().to_multiset();
-    &&& received.len() == sent.len()
-    &&& all_received.subset_of(all_sent)
-    &&& is_finished ==> all_received == all_sent
-}
-
-/// Each item arrives once, at the worker it names.
-pub open spec fn arrives_at_its_worker<T: WorkerIdOutput>(
-    sent: Seq<Seq<T>>,
-    received: Seq<Seq<T>>,
-    is_finished: bool,
-) -> bool {
-    &&& received.len() == sent.len()
-    &&& forall|w: int|
-        0 <= w < received.len() ==> {
-            let sent_to_it = sent.flatten_alt().to_multiset().filter(
-                |item: T| item.worker() == w,
-            );
-            let received_by_it = (#[trigger] received[w]).to_multiset();
-            &&& received_by_it.subset_of(sent_to_it)
-            &&& is_finished ==> received_by_it == sent_to_it
-        }
-}
-
-/// Each item arrives once, at `worker`. What one worker sent stays in its order.
-pub open spec fn arrives_at_one_worker<T>(
-    sent: Seq<Seq<T>>,
-    received: Seq<Seq<T>>,
-    worker: int,
-    is_finished: bool,
-) -> bool {
-    &&& received.len() == sent.len()
-    &&& 0 <= worker < received.len()
-    &&& exists|senders: Seq<int>| #[trigger]
-        is_merged_from(received[worker], sent, senders, is_finished)
-    &&& forall|other: int|
-        0 <= other < received.len() && other != worker ==> (#[trigger] received[other]).len() == 0
-}
-
-/// Whether `merged` starts with the first items of all `lists`, those of each list in their order,
-/// and has all of them once it `is_finished`. Item `i` is from the list `sources[i]`.
-pub open spec fn is_merged_from<T>(
-    merged: Seq<T>,
-    lists: Seq<Seq<T>>,
-    sources: Seq<int>,
-    is_finished: bool,
-) -> bool {
-    &&& sources.len() == merged.len()
-    &&& forall|i: int| 0 <= i < sources.len() ==> 0 <= #[trigger] sources[i] < lists.len()
-    &&& forall|l: int|
-        0 <= l < lists.len() ==> {
-            let own = items_from(merged, sources, l);
-            &&& own.is_prefix_of(#[trigger] lists[l])
-            &&& is_finished ==> own == lists[l]
-        }
-}
-
-/// The items of `merged` that are from list `l`.
-pub open spec fn items_from<T>(merged: Seq<T>, sources: Seq<int>, l: int) -> Seq<T>
-    decreases merged.len(),
-{
-    if merged.len() == 0 {
-        Seq::empty()
-    } else {
-        let earlier = items_from(merged.drop_last(), sources, l);
-        if sources[merged.len() - 1] == l {
-            earlier.push(merged.last())
-        } else {
-            earlier
-        }
-    }
-}
-
-/// An item that says which worker it has to go to.
-#[verifier::external_trait_specification]
-#[verifier::external_trait_extension(WorkerIdOutputSpec via WorkerIdOutputSpecImpl)]
-pub trait ExWorkerIdOutput: 'static {
-    type ExternalTraitSpecificationFor: WorkerIdOutput;
-
-    spec fn worker(&self) -> int;
-
-    fn worker_id(&self) -> (worker: usize)
-        ensures
-            worker == self.worker(),
-    ;
-}
-
-#[verifier::external_trait_specification]
-pub trait ExReceiver<I> {
-    type ExternalTraitSpecificationFor: Receiver<I>;
-}
-
-/// One worker's end of the channels between two operators.
-#[verifier::external_trait_specification]
-pub trait ExChannelFactory<T>: Send {
-    type ExternalTraitSpecificationFor: ChannelFactory<T>;
-
-    type Sender: Sender<T> + 'static;
-
-    type Receiver: Receiver<T> + 'static;
-}
-
-/// What proofs know about the channels between two operators. There is one end for each worker.
-pub trait Channels<T> {
-    /// Whether these are the ends of the same channels. Ends that were created apart are not.
-    spec fn are_connected(&self) -> bool;
-
-    /// Whether the channels can be given `item`.
-    spec fn can_carry(&self, item: T) -> bool;
-
-    /// Whether the workers can have received `received` once they sent `sent`.
-    spec fn can_deliver(
-        &self,
-        sent: Seq<Seq<T>>,
-        received: Seq<Seq<T>>,
-        is_finished: bool,
-    ) -> bool;
-}
-
-impl<T, C: ChannelFactory<T>> Channels<T> for Vec<C> {
-    uninterp spec fn are_connected(&self) -> bool;
-
-    uninterp spec fn can_carry(&self, item: T) -> bool;
-
-    uninterp spec fn can_deliver(
-        &self,
-        sent: Seq<Seq<T>>,
-        received: Seq<Seq<T>>,
-        is_finished: bool,
-    ) -> bool;
-}
-
-/// Whether `channels` bring each item to any worker, once.
-pub open spec fn reach_any_worker<T, C: Channels<T>>(channels: C) -> bool {
-    &&& channels.are_connected()
-    &&& forall|item: T| #[trigger] channels.can_carry(item)
-    &&& forall|sent: Seq<Seq<T>>, received: Seq<Seq<T>>, is_finished: bool| #[trigger]
-        channels.can_deliver(sent, received, is_finished) ==> arrives_at_any_worker(
-            sent,
-            received,
-            is_finished,
-        )
-}
-
-/// Whether `channels` bring each item to the worker it names, once.
-pub open spec fn reach_named_worker<T: WorkerIdOutput, C: Channels<T>>(
-    channels: C,
-    worker_count: int,
-) -> bool {
-    &&& channels.are_connected()
-    &&& forall|item: T|
-        0 <= item.worker() < worker_count ==> #[trigger] channels.can_carry(item)
-    &&& forall|sent: Seq<Seq<T>>, received: Seq<Seq<T>>, is_finished: bool| #[trigger]
-        channels.can_deliver(sent, received, is_finished) ==> arrives_at_its_worker(
-            sent,
-            received,
-            is_finished,
-        )
-}
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExStealableChannelFactory<T: Send>(StealableChannelFactory<T>);
-
-pub assume_specification<T: Send>[ stealable::<T> ](topology: Topology) -> (channels: Vec<
-    StealableChannelFactory<T>,
->)
+/// Takes turns between the workers, for operators that have to run on one of them.
+pub assume_specification[ DataFlowDispatcher::next_worker ](
+    dispatcher: &DataFlowDispatcher,
+) -> (worker: usize)
     ensures
-        channels.len() == workers_in(topology),
-        reach_any_worker::<T, _>(channels),
-;
-
-pub assume_specification<T: Send>[ stealable_fifo::<T> ](topology: Topology) -> (channels: Vec<
-    StealableChannelFactory<T>,
->)
-    ensures
-        channels.len() == workers_in(topology),
-        reach_any_worker::<T, _>(channels),
-;
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-#[verifier::reject_recursive_types(T)]
-pub struct ExReturnToWorkerMpscFactory<T>(ReturnToWorkerMpscFactory<T>);
-
-pub assume_specification<T: 'static + Send + WorkerIdOutput>[ return_to_worker_mpsc::<T> ](
-    count: usize,
-) -> (channels: Vec<ReturnToWorkerMpscFactory<T>>)
-    ensures
-        channels.len() == count,
-        reach_named_worker::<T, _>(channels, count as int),
+        worker < worker_count(*dispatcher),
 ;
 
 #[verifier::external_trait_specification]
@@ -331,42 +136,70 @@ pub open spec fn sends_types<C: Chain<RecordBatch>>(chain: C, types: Seq<Type>) 
         chain.can_send(sent, is_finished) ==> have_types(sent, types)
 }
 
-/// Each item of `first` and `second` is once in `sent`.
-pub open spec fn are_items_of_both<T>(
-    first: Seq<Seq<T>>,
-    second: Seq<Seq<T>>,
-    sent: Seq<Seq<T>>,
+/// Whether each of `chains` can have sent what `sent` has for it.
+pub open spec fn can_send_each<O, C: Chain<O>>(
+    chains: Seq<C>,
+    sent: Seq<Seq<Seq<O>>>,
     is_finished: bool,
 ) -> bool {
-    let both = (first.flatten_alt() + second.flatten_alt()).to_multiset();
-    let all_sent = sent.flatten_alt().to_multiset();
-    &&& all_sent.subset_of(both)
-    &&& is_finished ==> all_sent == both
+    &&& sent.len() == chains.len()
+    &&& forall|c: int|
+        0 <= c < chains.len() ==> (#[trigger] sent[c]).len() == chains[c].worker_count()
+            && chains[c].can_send(sent[c], is_finished)
 }
 
-/// The items of both chains, which run at the same time. Any worker can send any item, and the
-/// items of one chain can come before, between and after those of the other.
-#[verifier::external_body]
-pub fn union_all<O: Send + 'static>(first: BoxedChain<O>, second: BoxedChain<O>) -> (both:
-    BoxedChain<O>)
-    requires
-        first.worker_count() == second.worker_count(),
-    ensures
-        both.worker_count() == first.worker_count(),
-        forall|sent: Seq<Seq<O>>, is_finished: bool| #[trigger]
-            both.can_send(sent, is_finished) ==> exists|
-                first_sent: Seq<Seq<O>>,
-                second_sent: Seq<Seq<O>>,
-            |
-                {
-                    &&& first_sent.len() == second_sent.len() == first.worker_count()
-                    &&& #[trigger] first.can_send(first_sent, is_finished)
-                    &&& #[trigger] second.can_send(second_sent, is_finished)
-                    &&& are_items_of_both(first_sent, second_sent, sent, is_finished)
-                },
-{
-    first.union_all([second]).boxed()
+/// The first chain, and then the others.
+pub open spec fn chains_of<C, I>(first: C, others: I) -> Seq<C> {
+    seq![first] + items_in::<C, I>(others)
 }
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(I)]
+#[verifier::reject_recursive_types(C)]
+#[verifier::reject_recursive_types(UF)]
+pub struct ExMergedInputsFactory<I, C, UF>(MergedInputsFactory<I, C, UF>);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(U)]
+pub struct ExDefaultUnaryFactory<U>(DefaultUnaryFactory<U>);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(T)]
+pub struct ExForward<T>(Forward<T>);
+
+/// The items of all chains, which run at the same time. Any worker can send any item, and the
+/// items of one chain can come before, between and after those of another.
+pub assume_specification<O: Send + 'static, I: IntoIterator<Item = BoxedChain<O>>>[ BoxedChain::<
+    O,
+>::union_all::<I> ](first: BoxedChain<O>, others: I) -> (all: OperatorSpec<
+    O,
+    MergedInputsFactory<O, StealableChannelFactory<O>, DefaultUnaryFactory<Forward<O>>>,
+>)
+    requires
+        forall|c: int|
+            0 <= c < items_in::<BoxedChain<O>, I>(others).len() ==> (
+            #[trigger] items_in::<BoxedChain<O>, I>(others)[c]).worker_count()
+                == first.worker_count(),
+    ensures
+        all.worker_count() == first.worker_count(),
+        forall|sent: Seq<Seq<O>>, is_finished: bool| #[trigger]
+            all.can_send(sent, is_finished) ==> exists|sent_by_chain: Seq<Seq<Seq<O>>>|
+                {
+                    let from_chains = sent_by_chain.flatten_alt().flatten_alt().to_multiset();
+                    let sent_on = sent.flatten_alt().to_multiset();
+                    &&& #[trigger] can_send_each(
+                        chains_of(first, others),
+                        sent_by_chain,
+                        is_finished,
+                    )
+                    &&& sent.len() == first.worker_count()
+                    &&& sent_on.subset_of(from_chains)
+                    &&& is_finished ==> sent_on == from_chains
+                },
+;
 
 /// Whether one worker's operator can have sent `sent` once it received `received`.
 pub open spec fn operator_can_send<I, O>(
@@ -448,6 +281,72 @@ pub assume_specification<
                     &&& operators_can_send(
                         definitions_of(unaries@),
                         received,
+                        next_sent,
+                        is_finished,
+                    )
+                },
+;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(UF)]
+pub struct ExSingleWorkerUnaryFactory<UF>(SingleWorkerUnaryFactory<UF>);
+
+/// Whether an operator on `worker` can have sent `sent`, once the items of all `lists` came there.
+/// The other workers send nothing.
+pub open spec fn one_worker_can_send<I, O>(
+    definition: OperatorDefinition<I, O>,
+    worker: int,
+    lists: Seq<Seq<I>>,
+    sent: Seq<Seq<O>>,
+    is_finished: bool,
+) -> bool {
+    &&& 0 <= worker < sent.len()
+    &&& exists|received: Seq<I>, sources: Seq<int>|
+        {
+            &&& #[trigger] is_merged_from(received, lists, sources, is_finished)
+            &&& operator_can_send(definition, received, sent[worker], is_finished)
+        }
+    &&& forall|other: int|
+        0 <= other < sent.len() && other != worker ==> (#[trigger] sent[other]).len() == 0
+}
+
+/// Adds an operator that only runs on `worker`, and takes the items of all workers.
+pub assume_specification<
+    O: Send + 'static,
+    OF: OperatorFactory<O> + Send + 'static,
+    O2: Send + 'static,
+    UF: UnaryFactory<O, O2>,
+>[ OperatorSpec::<O, OF>::chain_on_single_worker::<O2, UF> ](
+    chain: OperatorSpec<O, OF>,
+    worker: usize,
+    unary: UF,
+) -> (next: OperatorSpec<
+    O2,
+    UnaryOperatorFactory<O, O2, SingleWorkerUnaryFactory<UF>, SingleWorkerMpscFactory<O>, OF>,
+>)
+    requires
+        is_proved::<O, O2, UF::Unary>(),
+        worker < chain.worker_count(),
+        unary.can_build(),
+        forall|sent: Seq<Seq<O>>, received: Seq<O>, sources: Seq<int>, i: int|
+            {
+                &&& sent.len() == chain.worker_count()
+                &&& chain.can_send(sent, false)
+                &&& #[trigger] is_merged_from(received, sent, sources, false)
+                &&& 0 <= i < received.len()
+            } ==> (unary.definition().accepts)(received.take(i), #[trigger] received[i]),
+    ensures
+        next.worker_count() == chain.worker_count(),
+        forall|next_sent: Seq<Seq<O2>>, is_finished: bool| #[trigger]
+            next.can_send(next_sent, is_finished) ==> exists|sent: Seq<Seq<O>>|
+                {
+                    &&& sent.len() == next_sent.len() == chain.worker_count()
+                    &&& #[trigger] chain.can_send(sent, is_finished)
+                    &&& one_worker_can_send(
+                        unary.definition(),
+                        worker as int,
+                        sent,
                         next_sent,
                         is_finished,
                     )

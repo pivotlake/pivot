@@ -3,9 +3,9 @@
 //! A chain that sends its own requests for rows puts its scan together from these. They return
 //! every row that was requested.
 
+use crate::pipeline::channels;
 #[cfg(verus_only)]
-use crate::pipeline::chain::WorkerIdOutputSpec;
-use crate::pipeline::chain::{self};
+use crate::pipeline::channels::WorkerIdOutputSpec;
 use crate::pipeline::operator::{self};
 #[cfg(verus_only)]
 use crate::pipeline::operator::{
@@ -42,7 +42,7 @@ verus! {
 pub struct ExDecompressedPage(DecompressedPage);
 
 #[verifier::assume_external_impl]
-impl chain::WorkerIdOutputSpecImpl for DecompressedPage {
+impl channels::WorkerIdOutputSpecImpl for DecompressedPage {
     uninterp spec fn worker(&self) -> int;
 }
 
