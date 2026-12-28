@@ -9,6 +9,9 @@ use dispatch::{DataFlowDispatcher, RECORD_BATCH_SIZE, RecordBatchOperatorSpec, v
 
 use crate::compile::{Error, ExprFn};
 use crate::expression::Expression;
+use crate::output_definition::{
+    self, DefinitionParameters, define_expressions, write_call, write_sequence,
+};
 
 #[derive(Debug)]
 pub struct Values {
@@ -22,6 +25,18 @@ impl fmt::Display for Values {
 }
 
 impl Values {
+    pub(crate) fn define_output(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| define_expressions(row, parameters))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(write_call("list_rows", &[write_sequence(&rows)]))
+    }
+
     pub(crate) fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,

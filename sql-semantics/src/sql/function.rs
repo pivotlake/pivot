@@ -17,8 +17,8 @@
 //! A plan has a definition, but nothing can be proved about a comparison of intervals, UUIDs,
 //! variants, structs, lists or maps, or about how a variant is cast to a type that it does not have.
 //!
-//! These have no definition at all, so a plan with one of them cannot be replaced: `VALUES`, table
-//! functions like `generate_series`, and `drop_cache()`.
+//! These have no definition at all, so a plan with one of them cannot be replaced: table functions
+//! like `generate_series`, and `drop_cache()`.
 
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};

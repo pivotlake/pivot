@@ -489,6 +489,42 @@ fn defines_operators_that_put_rows_together(mut testing_planner: TestingPlanner)
 }
 
 #[rstest]
+fn defines_rows_that_are_written_in_the_query(mut testing_planner: TestingPlanner) {
+    let mut define_output = |sql: &str| {
+        let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+        let (_, output) = definition.module.split_once("fn plan_output").unwrap();
+        output.split_whitespace().collect::<String>()
+    };
+
+    let values = define_output("SELECT * FROM (VALUES (10, 20), (30, NULL))");
+    let long_list = define_output("SELECT a FROM example_table WHERE b IN (1, 2, 3, 4, 50)");
+    let other_list = define_output("SELECT a FROM example_table WHERE b IN (6, 7, 8, 9, 90)");
+    let no_table = define_output("SELECT unnest([10, 20])");
+
+    assert!(values.contains(
+        "list_rows(seq![\
+        seq![Expression::Constant(constants[0]),Expression::Constant(constants[1]),],\
+        seq![Expression::Constant(constants[2]),Expression::Constant(Value::Null),],],)"
+    ));
+    assert!(long_list.contains("semi_join("));
+    assert!(long_list.contains("list_rows(seq![seq![Expression::Constant(constants[0]),],"));
+    assert!(long_list.contains("seq![Expression::Constant(constants[4]),],],)"));
+    assert_eq!(long_list, other_list);
+    assert!(
+        no_table.contains("unnest(list_rows(seq![seq![Expression::Constant(Value::Null),],],)")
+    );
+}
+
+#[rstest]
+fn accepts_any_row_if_there_is_no_table(mut testing_planner: TestingPlanner) {
+    let definition = testing_planner.plan("SELECT 1").unwrap().define_output();
+
+    let output: String = definition.unwrap().module.split_whitespace().collect();
+    assert!(output.contains("accepts_row(table:int,row:Row)->bool{true}"));
+    assert!(output.contains("accepts_table_types(table:int,types:Seq<Type>)->bool{true}"));
+}
+
+#[rstest]
 #[case("l.a, r.b FROM l LEFT JOIN r ON l.a = r.a", "left_join(")]
 #[case("l.a, r.b FROM l RIGHT JOIN r ON l.a = r.a", "left_join(")]
 #[case("l.a FROM l SEMI JOIN r ON l.a = r.a", "semi_join(")]
@@ -642,7 +678,7 @@ fn refuses_a_function_whose_sql_does_not_fit(
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 
-    let values = define("SELECT * FROM (VALUES (1), (2))");
+    let table_function = define("SELECT * FROM generate_series(1, 10)");
 
-    assert!(matches!(values, Err(Error::UndefinedOperator(_))));
+    assert!(matches!(table_function, Err(Error::UndefinedOperator(_))));
 }

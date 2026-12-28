@@ -633,6 +633,11 @@ impl PlanNode {
                 let input = self.inputs[0].define_output(parameters)?;
                 window.define_output(input, &input_types, parameters)
             }
+            Operator::Values(values) => values.define_output(parameters),
+            Operator::DummyScan(_) => {
+                let row = write_sequence(&["Expression::Constant(Value::Null)".to_string()]);
+                Ok(write_call("list_rows", &[write_sequence(&[row])]))
+            }
             Operator::Unnest(unnest) => {
                 let input = self.inputs[0].define_output(parameters)?;
                 unnest.define_output(input, parameters)
@@ -860,6 +865,9 @@ pub(crate) fn write_sequence(items: &[String]) -> String {
 }
 
 fn join_facts(facts: &[String]) -> String {
+    if facts.is_empty() {
+        return "true".to_string();
+    }
     let facts: Vec<String> = facts.iter().map(|fact| format!("&&& {fact}")).collect();
     facts.join("\n")
 }

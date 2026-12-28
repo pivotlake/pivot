@@ -3,7 +3,7 @@
 use crate::facts::properties::project_adds_a_row;
 use crate::facts::row_bags::rows_of_items;
 use crate::sql::expression::Expression;
-use crate::sql::operator::{evaluate_each, filter, passes_all, project};
+use crate::sql::operator::{evaluate_each, filter, list_rows, passes_all, project};
 use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -56,6 +56,26 @@ pub proof fn project_each(rows: Seq<Row>, expressions: Seq<Expression>)
         assert(evaluated =~= earlier.map_values(
             |row: Row| evaluate_each(expressions, row),
         ).push(evaluate_each(expressions, rows.last())));
+    }
+}
+
+/// Rows that are written in a query have the values of one of its lists.
+pub proof fn a_listed_row_is_one_of_the_lists(rows: Seq<Seq<Expression>>, row: Row)
+    ensures
+        list_rows(rows).count(row) > 0 <==> exists|i: int|
+            0 <= i < rows.len() && row == evaluate_each(#[trigger] rows[i], Seq::empty()),
+{
+    let listed = rows.map_values(|list: Seq<Expression>| evaluate_each(list, Seq::empty()));
+    if list_rows(rows).count(row) > 0 {
+        assert(listed.contains(row));
+        let i = choose|i: int| 0 <= i < listed.len() && listed[i] == row;
+        assert(row == evaluate_each(rows[i], Seq::empty()));
+    }
+    if exists|i: int| 0 <= i < rows.len() && row == evaluate_each(#[trigger] rows[i], Seq::empty()) {
+        let i = choose|i: int|
+            0 <= i < rows.len() && row == evaluate_each(#[trigger] rows[i], Seq::empty());
+        assert(listed[i] == row);
+        assert(listed.contains(row));
     }
 }
 

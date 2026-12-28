@@ -64,6 +64,12 @@ pub open spec fn union_all(first: Rows, second: Rows) -> Rows {
     first.add(second)
 }
 
+/// `VALUES (..), (..)`: a row for each list of expressions, which have no column to read. A plan
+/// also has these for the values of a long `IN (..)`, and one row for a query without `FROM`.
+pub open spec fn list_rows(rows: Seq<Seq<Expression>>) -> Rows {
+    rows.map_values(|row: Seq<Expression>| evaluate_each(row, Seq::empty())).to_multiset()
+}
+
 /// `SELECT *, unnest(list), ..`: every row once for each element of the longest list, with that
 /// element of each list in a column of its own. After the end of a shorter list, that is NULL.
 pub open spec fn unnest(input: Rows, lists: Seq<Seq<Expression>>) -> Rows {
