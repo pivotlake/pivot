@@ -214,5 +214,6 @@ define_column_types! {
     (crate::pipeline::column_value::TimeOfDay, Time),
     (crate::pipeline::column_value::Interval, Interval),
     (crate::pipeline::column_value::Uuid, Uuid),
+    (f32, Float32),
     (f64, Float64),
 }

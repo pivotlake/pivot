@@ -6,7 +6,11 @@
 //! - `table_reads` says what a request for rows of a table asks for, and `request_injector`
 //!   where an operator sends one.
 //! - `scan_operators` has the operators that turn what comes back into batches.
+//! - `stored_pages` is for an operator that decodes the pages itself, and `page_encoding` says
+//!   what their bytes mean.
 
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod page_encoding;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod parquet_table;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -17,5 +21,7 @@ pub mod request_injector;
 pub mod row_group_filter;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod scan_operators;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod stored_pages;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod table_reads;

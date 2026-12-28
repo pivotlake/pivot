@@ -6,7 +6,7 @@
 //! - `column_type` says which values the columns of each type can have, and `stored_integer`
 //!   which integers Arrow holds for them.
 //! - `extract` reads what a variant has at a path.
-//! - `bytes` hashes and compares texts.
+//! - `bytes` hashes and compares texts, and reads numbers from bytes.
 //! - `operator` says what an operator of dispatch has to do to be proved. `collected_items` is
 //!   for an operator that uses another one.
 //! - `new_column` writes the columns of a new batch.

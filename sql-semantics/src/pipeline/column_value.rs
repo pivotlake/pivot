@@ -7,21 +7,25 @@ use crate::pipeline::write_arrow::{
     WriteColumn, WriteDecimals, WriteElements, WriteUuids, WriteViews,
 };
 #[cfg(verus_only)]
+use crate::sql::float::widen;
+#[cfg(verus_only)]
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use arrow_array::types::{
-    BinaryViewType, Date32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    IntervalMonthDayNanoType, StringViewType, Time64MicrosecondType, TimestampMicrosecondType,
-    TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    BinaryViewType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, IntervalMonthDayNanoType, StringViewType, Time64MicrosecondType,
+    TimestampMicrosecondType, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type,
 };
 #[cfg(not(verus_only))]
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
-    FixedSizeBinaryArray, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    IntervalMonthDayNanoArray, StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, IntervalMonthDayNanoArray, StringViewArray, Time64MicrosecondArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 #[cfg(not(verus_only))]
 use arrow_schema::DECIMAL128_MAX_PRECISION;
@@ -501,6 +505,34 @@ impl<'a> ColumnValue<'a> for f64 {
     #[cfg(not(verus_only))]
     fn into_array(self) -> ArrayRef {
         Arc::new(Float64Array::from_value(self, 1))
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        unsafe { values.value_unchecked(row) }
+    }
+}
+
+/// It is the same number as a float of 64 bits, which is how proofs see it.
+impl<'a> ColumnValue<'a> for f32 {
+    #[cfg(not(verus_only))]
+    type Values = Float32Array;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<Float32Type>>;
+
+    open spec fn sql_value(self) -> Value {
+        Value::Float(widen(self))
+    }
+
+    open spec fn can_read(column_type: Type) -> bool {
+        column_type == Self::column_type()
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(Float32Array::from_value(self, 1))
     }
 
     #[cfg(not(verus_only))]

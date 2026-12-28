@@ -1,4 +1,4 @@
-//! Hashes and compares texts, many bytes at a time.
+//! Hashes and compares texts, and reads numbers, many bytes at a time.
 
 #[cfg(not(verus_only))]
 use ahash::RandomState;
@@ -33,6 +33,43 @@ pub fn are_same_bytes(left: &[u8], right: &[u8]) -> (is_same: bool)
         is_same == (left@ == right@),
 {
     trusted_body!(left == right)
+}
+
+/// `bytes` as one number, with the least significant byte first.
+pub open spec fn number_of(bytes: Seq<u8>) -> nat
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        0
+    } else {
+        bytes[0] as nat + 256 * number_of(bytes.drop_first())
+    }
+}
+
+/// The number that the 4 bytes from `start` on are. Nothing checks the bounds while the query runs.
+#[verifier::external_body]
+#[inline(always)]
+pub fn read_u32(bytes: &[u8], start: usize) -> (number: u32)
+    requires
+        start + 4 <= bytes.len(),
+    ensures
+        number == number_of(bytes@.subrange(start as int, start + 4)),
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(u32::from_le(unsafe { bytes.as_ptr().add(start).cast::<u32>().read_unaligned() }))
+}
+
+/// The same for 8 bytes.
+#[verifier::external_body]
+#[inline(always)]
+pub fn read_u64(bytes: &[u8], start: usize) -> (number: u64)
+    requires
+        start + 8 <= bytes.len(),
+    ensures
+        number == number_of(bytes@.subrange(start as int, start + 8)),
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(u64::from_le(unsafe { bytes.as_ptr().add(start).cast::<u64>().read_unaligned() }))
 }
 
 } // verus!

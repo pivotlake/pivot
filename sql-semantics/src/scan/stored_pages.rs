@@ -1,0 +1,220 @@
+//! What pivot promises about the pages of a `DecodeRange`, for an operator that decodes them
+//! itself.
+//!
+//! Such an operator takes the place of pivot's `Decoder`, or gives that the ranges that it does
+//! not want to decode. The promise is `DecodeRange::stored_column`: the values of the table
+//! are what `page_encoding` says that the bytes of the pages mean.
+
+#[cfg(verus_only)]
+use crate::scan::page_encoding::value_in_page;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::{Table, read_types};
+#[cfg(verus_only)]
+use crate::scan::scan_operators::RowsToDecode;
+#[cfg(verus_only)]
+use crate::scan::table_reads::{RequestedRow, can_be_read, is_from_table};
+#[cfg(verus_only)]
+use crate::sql::expression::evaluate;
+#[cfg(verus_only)]
+use crate::sql::value::Value;
+use bytes::Bytes;
+#[cfg(verus_only)]
+use parquet_engine::{DecodeRange, PhysicalType};
+use parquet_engine::{DictionaryPage, PageBytes, StoredColumn, StoredPage};
+#[cfg(verus_only)]
+use planner::types::Type;
+#[cfg(verus_only)]
+use std::ops::Deref;
+#[cfg(verus_only)]
+use std::sync::Arc;
+use vstd::prelude::*;
+
+verus! {
+
+/// A part of the bytes of a page.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExBytes(Bytes);
+
+pub uninterp spec fn buffer_bytes(buffer: Bytes) -> Seq<u8>;
+
+pub assume_specification[ <Bytes as Deref>::deref ](buffer: &Bytes) -> (bytes: &[u8])
+    ensures
+        bytes@ == buffer_bytes(*buffer),
+;
+
+pub assume_specification[ Bytes::len ](buffer: &Bytes) -> (len: usize)
+    ensures
+        len == buffer_bytes(*buffer).len(),
+;
+
+/// The bytes of all `buffers`, one after the other.
+pub open spec fn joined(buffers: Seq<Bytes>) -> Seq<u8> {
+    buffers.map_values(|buffer: Bytes| buffer_bytes(buffer)).flatten_alt()
+}
+
+#[verifier::external_type_specification]
+pub struct ExDictionaryPage(DictionaryPage);
+
+#[verifier::external_type_specification]
+pub struct ExPageBytes<'a>(PageBytes<'a>);
+
+/// A page of a column.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExStoredPage(StoredPage);
+
+pub uninterp spec fn first_row_of(page: &StoredPage) -> u32;
+
+#[verifier::when_used_as_spec(first_row_of)]
+pub assume_specification[ StoredPage::first_row ](page: &StoredPage) -> (row: u32)
+    ensures
+        row == first_row_of(page),
+;
+
+pub uninterp spec fn row_count_of(page: &StoredPage) -> u32;
+
+#[verifier::when_used_as_spec(row_count_of)]
+pub assume_specification[ StoredPage::row_count ](page: &StoredPage) -> (count: u32)
+    ensures
+        count == row_count_of(page),
+;
+
+pub uninterp spec fn bytes_of<'a>(page: &'a StoredPage) -> PageBytes<'a>;
+
+#[verifier::when_used_as_spec(bytes_of)]
+pub assume_specification<'a>[ StoredPage::bytes ](page: &'a StoredPage) -> (bytes: PageBytes<'a>)
+    ensures
+        bytes == bytes_of(page),
+;
+
+/// The pages of a column.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExStoredColumn<'a>(StoredColumn<'a>);
+
+pub uninterp spec fn physical_type_of(column: &StoredColumn<'_>) -> PhysicalType;
+
+#[verifier::when_used_as_spec(physical_type_of)]
+pub assume_specification<'a>[ StoredColumn::<'a>::physical_type ](
+    column: &StoredColumn<'a>,
+) -> (physical_type: PhysicalType)
+    ensures
+        physical_type == physical_type_of(column),
+;
+
+pub uninterp spec fn max_level_of(column: &StoredColumn<'_>) -> u16;
+
+#[verifier::when_used_as_spec(max_level_of)]
+pub assume_specification<'a>[ StoredColumn::<'a>::max_definition_level ](
+    column: &StoredColumn<'a>,
+) -> (level: u16)
+    ensures
+        level == max_level_of(column),
+;
+
+pub uninterp spec fn pages_of<'a>(column: &StoredColumn<'a>) -> &'a [Arc<StoredPage>];
+
+#[verifier::when_used_as_spec(pages_of)]
+pub assume_specification<'a>[ StoredColumn::<'a>::pages ](column: &StoredColumn<'a>) -> (pages:
+    &'a [Arc<StoredPage>])
+    ensures
+        pages == pages_of(column),
+;
+
+pub uninterp spec fn dictionary_page_of<'a>(column: &StoredColumn<'a>) -> Option<
+    &'a DictionaryPage,
+>;
+
+/// There is one if `RangeCutterFactory::keep_dictionary_pages` was set, and the file has one.
+#[verifier::when_used_as_spec(dictionary_page_of)]
+pub assume_specification<'a>[ StoredColumn::<'a>::dictionary_page ](
+    column: &StoredColumn<'a>,
+) -> (page: Option<&'a DictionaryPage>)
+    ensures
+        page == dictionary_page_of(column),
+;
+
+/// The value that `page` has for its row at `row`, or `None` if `page_encoding` does not say.
+pub open spec fn stored_value_of(
+    column: StoredColumn<'_>,
+    column_type: Type,
+    page: StoredPage,
+    row: nat,
+) -> Option<Value> {
+    let max_level = column.max_definition_level() as nat;
+    let physical_type = column.physical_type();
+    match (page.bytes(), column.dictionary_page()) {
+        (PageBytes::Plain(buffers), _) => {
+            let page = joined(buffers@);
+            value_in_page(page, max_level, row, None, physical_type, column_type)
+        },
+        (PageBytes::Dictionary(buffers), Some(dictionary)) => {
+            let page = joined(buffers@);
+            let dictionary = Some(joined(dictionary.buffers@));
+            value_in_page(page, max_level, row, dictionary, physical_type, column_type)
+        },
+        _ => None,
+    }
+}
+
+/// The type of what `range` has in `column`.
+pub open spec fn type_in_range(range: DecodeRange, column: int) -> Type {
+    read_types(range.request().columns, range.request().table.column_types())[column]
+}
+
+/// What the table has for `column` of the request, in the row group's row at `position`.
+pub open spec fn value_in_table(range: DecodeRange, column: int, position: int) -> Value {
+    evaluate(range.request().columns[column], range.request().row_group_rows()[position])
+}
+
+/// Whether the values that the table has for `column` of the request are those of the pages of
+/// `stored`.
+pub open spec fn has_values_of(
+    stored: StoredColumn<'_>,
+    range: DecodeRange,
+    column: int,
+) -> bool {
+    let column_type = type_in_range(range, column);
+    forall|i: int, row: nat|
+        #![trigger stored_value_of(stored, column_type, *stored.pages()[i], row)]
+        0 <= i < stored.pages().len() && row < stored.pages()[i].row_count() ==> {
+            let page = *stored.pages()[i];
+            &&& page.first_row() + row < range.request().row_group_rows().len()
+            &&& stored_value_of(stored, column_type, page, row) matches Some(value)
+                ==> value_in_table(range, column, page.first_row() + row) == value
+        }
+}
+
+/// The pages of `column`, if its values are stored one by one. It takes pivot's own decoder to
+/// read a variant, a struct, or a column that the file does not have.
+pub assume_specification[ DecodeRange::stored_column ](range: &DecodeRange, column: usize) -> (stored:
+    Option<StoredColumn<'_>>)
+    requires
+        column < range.request().columns.len(),
+    ensures
+        stored matches Some(stored) ==> has_values_of(stored, *range, column as int),
+;
+
+/// The rows that the range is for are those of the table that were asked for.
+pub axiom fn range_is_from_table(range: &DecodeRange)
+    ensures
+        can_be_read(range.request()),
+        0 <= range.first_row(),
+        range.first_row() + range.requested_rows().len() <= range.request().positions.len(),
+        forall|i: int|
+            0 <= i < range.requested_rows().len() ==> is_from_table(
+                RequestedRow {
+                    request: range.request(),
+                    index: range.first_row() + i,
+                    row: #[trigger] range.requested_rows()[i],
+                },
+            ),
+;
+
+/// To be called when a range was decoded, unless the range is given to pivot's decoder. The
+/// decoder keeps some memory until all ranges of a row group are.
+pub assume_specification[ DecodeRange::decoded ](range: DecodeRange)
+;
+
+} // verus!

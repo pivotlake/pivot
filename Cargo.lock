@@ -5925,6 +5925,7 @@ dependencies = [
  "arrow-ord",
  "arrow-schema",
  "arrow-select",
+ "bytes",
  "crossbeam-queue",
  "dispatch",
  "object-storage",

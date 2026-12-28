@@ -66,6 +66,7 @@ fn keeps_values_of_each_type() {
     assert_is_kept!("é".as_bytes(), &[u8]);
     assert_is_kept!(Microseconds(7), Microseconds);
     assert_is_kept!(Nanoseconds(-7), Nanoseconds);
+    assert_is_kept!(-0.37, f32);
     assert_is_kept!(f64::INFINITY, f64);
     assert_is_kept!(Days(3), Days);
     assert_is_kept!(TimeOfDay(86_399_999_999), TimeOfDay);
