@@ -9,27 +9,17 @@ use arrow_array::{
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::take::take_record_batch;
+use common::decoded_tables::{cut_ranges, read_selected_rows, scan_table};
 use common::{sort_rows, write_table_with, write_table_with_pivot};
-use dispatch::{
-    DataFlowError, Dispatch, Projection, copy_out, return_to_worker_mpsc, stealable_fifo,
-};
+use dispatch::{Dispatch, Projection, copy_out};
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterPropertiesBuilder;
-use parquet_engine::{
-    DecodeRange, DecompressedPage, PageBytes, ParquetTable, QueryRowGroupMetadata,
-    RangeCutterFactory, RowSelection, StoredPage, WorkerAllocator, table_input,
-};
+use parquet_engine::{PageBytes, ParquetTable, RowSelection, StoredPage};
 use planner::types::Type;
-use sql_semantics::examples::read_pages::ReadPagesFactory;
 use sql_semantics::examples::read_pages::table::read_table;
-use sql_semantics::pipeline::chain::BoxedChain;
-use sql_semantics::scan::request_injector::RequestInjector;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(verus_only)]
-use tempfile::TempDir;
-use vstd::prelude::Ghost;
 
 const ROW_COUNT: usize = 50_000;
 
@@ -157,59 +147,14 @@ fn create_batch(columns: Vec<(Type, ArrayRef)>, has_nulls: bool) -> (RecordBatch
     )
 }
 
-/// Reads the pages with the rows that `selection` has of each row group.
-fn cut_ranges(
-    dispatch: &Dispatch,
-    table: &Arc<ParquetTable>,
-    types: &[Type],
-    selection: &RowSelection,
-) -> BoxedChain<DecodeRange> {
-    let dispatcher = dispatch.dispatcher();
-    let columns = Arc::new(Projection::columns(0..types.len()));
-    let requests = (0..table.row_groups().len()).map(|row_group| {
-        QueryRowGroupMetadata::new(table, row_group, selection.clone(), columns.clone())
-    });
-    let (injector, mut senders) =
-        RequestInjector::create(dispatcher, table, requests.collect(), Ghost::assume_new());
-    for sender in &mut senders {
-        sender.close();
-    }
-    let cutters = (0..4).map(|_| RangeCutterFactory {
-        eq_predicates: Arc::new(Vec::new()),
-        outstanding_row_groups: None,
-        allocator: Arc::new(WorkerAllocator::new()),
-        keep_dictionary_pages: true,
-    });
-    let ranges = injector.read_pages(dispatcher).chain(
-        return_to_worker_mpsc::<DecompressedPage>(4),
-        cutters.collect(),
-    );
-    ranges.boxed()
-}
-
-/// Reads the rows that `selection` has of each row group.
-fn read_selected_rows(
-    dispatch: &Dispatch,
-    table: &Arc<ParquetTable>,
-    types: &[Type],
-    selection: &RowSelection,
-) -> Result<Vec<RecordBatch>, DataFlowError> {
-    let ranges = cut_ranges(dispatch, table, types, selection);
-    let channels = stealable_fifo(ranges.dispatcher().topology());
-    let operators = (0..4).map(|_| ReadPagesFactory {
-        column_types: types.to_vec(),
-    });
-    let batches = ranges.chain(channels, operators.collect());
-    batches.map_each(|batch| copy_out(&batch)).collect()
-}
-
 /// What the pages of each column have their values in.
 fn list_encodings(
     dispatch: &Dispatch,
     table: &Arc<ParquetTable>,
     types: &[Type],
 ) -> Vec<BTreeSet<&'static str>> {
-    let ranges = cut_ranges(dispatch, table, types, &RowSelection::All);
+    let columns = Projection::columns(0..types.len());
+    let ranges = cut_ranges(dispatch, table, &columns, &RowSelection::All);
     let column_count = types.len();
     let encodings = ranges.map_each(move |range| {
         let encodings = (0..column_count).map(|column| {
@@ -236,14 +181,6 @@ fn list_encodings(
     all
 }
 
-/// Reads the rows with pivot's own scan.
-fn scan_table(dispatch: &Dispatch, table: &Arc<ParquetTable>, types: &[Type]) -> RecordBatch {
-    let columns = Projection::columns(0..types.len());
-    let batches = table_input(dispatch.dispatcher(), table, columns, false).into_spec();
-    let batches = batches.map_each(|batch| copy_out(&batch)).collect();
-    sort_rows(&batches.unwrap())
-}
-
 /// Asserts that `read` has the rows of `expected`, whose columns can have other names.
 fn assert_same_columns(read: &[RecordBatch], expected: &RecordBatch) {
     let read = sort_rows(read);
@@ -258,9 +195,10 @@ fn assert_same_columns(read: &[RecordBatch], expected: &RecordBatch) {
 
 /// Asserts that the operator reads the same rows of a table as pivot's scan.
 fn assert_reads_table(dispatch: &Dispatch, table: &Arc<ParquetTable>, types: &[Type]) {
-    let read = read_selected_rows(dispatch, table, types, &RowSelection::All);
-    let scanned = scan_table(dispatch, table, types);
-    assert_same_columns(&read.unwrap(), &scanned);
+    let columns = Projection::columns(0..types.len());
+    let read = read_selected_rows(dispatch, table, &columns, types, &RowSelection::All);
+    let scanned = scan_table(dispatch, table, &columns).unwrap();
+    assert_same_columns(&read.unwrap(), &sort_rows(&scanned));
 }
 
 /// Writes columns of every type, and asserts that they are read.
@@ -386,7 +324,8 @@ fn fails_for_an_encoding_that_pivot_does_not_read() {
         set_encoding(properties, [1], Encoding::DELTA_BYTE_ARRAY)
     });
 
-    let read = read_selected_rows(&dispatch, &table, &types, &RowSelection::All);
+    let columns = Projection::columns([0, 1]);
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &RowSelection::All);
     dispatch.exit();
 
     assert!(read.is_err());
@@ -397,13 +336,14 @@ fn reads_the_selected_rows() {
     let dispatch = Dispatch::spin_up(4, 512, None);
     let (rows, types) = create_columns(300, true);
     let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
-    let scanned = scan_table(&dispatch, &table, &types);
+    let columns = Projection::columns(0..types.len());
+    let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
     let every_seventh = Vec::from_iter((3..ROW_COUNT as u32).step_by(7));
 
     let range = RowSelection::Range(6_500..30_001);
-    let in_range = read_selected_rows(&dispatch, &table, &types, &range);
+    let in_range = read_selected_rows(&dispatch, &table, &columns, &types, &range);
     let indices = RowSelection::Indices(every_seventh.clone().into());
-    let at_indices = read_selected_rows(&dispatch, &table, &types, &indices);
+    let at_indices = read_selected_rows(&dispatch, &table, &columns, &types, &indices);
     dispatch.exit();
 
     let expected = scanned.slice(6_500, 30_001 - 6_500);
@@ -428,10 +368,10 @@ fn reads_all_rows_of_a_table() {
         read_types.collect(),
     );
     let read = batches.map_each(|batch| copy_out(&batch)).collect();
-    let scanned = scan_table(&dispatch, &table, &types);
+    let scanned = scan_table(&dispatch, &table, &Projection::columns(columns)).unwrap();
     dispatch.exit();
 
-    assert_same_columns(&read.unwrap(), &scanned.project(&columns).unwrap());
+    assert_same_columns(&read.unwrap(), &sort_rows(&scanned));
 }
 
 /// A page is split where a buffer of the ring ends that the file was read into.
@@ -449,7 +389,8 @@ fn reads_pages_that_are_split_over_buffers() {
     });
 
     assert_reads_table(&dispatch, &table, &types);
-    let ranges = cut_ranges(&dispatch, &table, &types, &RowSelection::All);
+    let columns = Projection::columns([0, 1]);
+    let ranges = cut_ranges(&dispatch, &table, &columns, &RowSelection::All);
     let counted = ranges.map_each(|range| {
         let pages = range.stored_column(1).unwrap().pages();
         let is_split = |page: &&Arc<StoredPage>| {

@@ -1,5 +1,6 @@
 //! The values, rows and tables a query works on.
 
+use crate::sql::variant::VariantValue;
 #[cfg(verus_only)]
 use vstd::float::FloatBitsProperties;
 use vstd::multiset::Multiset;
@@ -37,10 +38,6 @@ pub enum Value {
     /// The keys, each with its value.
     Map(Seq<(Value, Value)>),
 }
-
-/// What a variant holds. Only the functions that read a path of one say something about it.
-#[verifier::external_body]
-pub struct VariantValue {}
 
 /// The values of a row, by column index.
 pub type Row = Seq<Value>;

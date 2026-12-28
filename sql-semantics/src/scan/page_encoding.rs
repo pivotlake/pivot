@@ -129,8 +129,8 @@ pub open spec fn plain_value(
             None
         },
         PhysicalType::ByteArray => match text_at(bytes, i) {
-            Some(text) if column_type is Utf8 => Some(Value::Text(text)),
-            _ => None,
+            Some(text) => value_of_bytes(text, column_type),
+            None => None,
         },
         PhysicalType::Int32 => match bytes_at(bytes, 4, i) {
             Some(value) => value_of_32_bits(number_of(value) as u32, column_type),
@@ -156,6 +156,15 @@ pub open spec fn plain_value(
             Some(value) => value_of_digits(signed_number_of(value), column_type),
             None => None,
         },
+    }
+}
+
+/// The value of a column that can have any number of bytes.
+pub open spec fn value_of_bytes(bytes: Seq<u8>, column_type: Type) -> Option<Value> {
+    match column_type {
+        Type::Utf8 => Some(Value::Text(bytes)),
+        Type::Binary => Some(Value::Binary(bytes)),
+        _ => None,
     }
 }
 
@@ -334,9 +343,7 @@ pub open spec fn encoded_value(
             _ => None,
         },
         ValueEncoding::DeltaLengthByteArray => match text_after_lengths(values, i) {
-            Some(text) if physical_type is ByteArray && column_type is Utf8 => Some(
-                Value::Text(text),
-            ),
+            Some(text) if physical_type is ByteArray => value_of_bytes(text, column_type),
             _ => None,
         },
         ValueEncoding::Rle => match boolean_runs(values) {
@@ -360,6 +367,23 @@ pub open spec fn boolean_runs(bytes: Seq<u8>) -> Option<Seq<u8>> {
         Some(bytes.subrange(4, end as int))
     } else {
         None
+    }
+}
+
+/// The level of a row of `page`.
+pub open spec fn level_in_page(page: Seq<u8>, max_level: nat, row: nat) -> Option<nat> {
+    match split_page(page, max_level) {
+        Some((level_bytes, _)) => {
+            let levels = page_levels(level_bytes, max_level);
+            if max_level == 0 {
+                Some(0)
+            } else if row < levels.len() {
+                Some(levels[row as int])
+            } else {
+                None
+            }
+        },
+        None => None,
     }
 }
 

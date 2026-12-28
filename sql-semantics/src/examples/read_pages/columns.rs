@@ -3,10 +3,12 @@
 use super::page_values::{HeldValue, PageValues};
 #[cfg(verus_only)]
 use super::page_values::{encoding_of, held_type, read_held};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
 use crate::pipeline::column_type::is_null_or_value;
+use crate::pipeline::column_value::Bytes;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::value_or_null;
 use crate::pipeline::new_column::ColumnBuilder;
@@ -24,13 +26,14 @@ use crate::scan::page_encoding::{
 };
 #[cfg(verus_only)]
 use crate::scan::stored_pages::{
-    encoded_page, has_values_of, joined, stored_value_of, type_in_range, value_in_table,
+    are_in_order, encoded_page, has_page_with, has_position, joined, page_with, stored_at,
+    stored_value_of,
 };
 #[cfg(verus_only)]
 use crate::sql::value::Value;
-use arrow_array::ArrayRef;
+use arrow_array::{ArrayRef, RecordBatch};
 use dispatch::UnaryError;
-use parquet_engine::{DecodeRange, PageBytes, StoredColumn};
+use parquet_engine::{PageBytes, StoredColumn};
 use planner::types::Type;
 use vstd::prelude::*;
 
@@ -85,43 +88,34 @@ impl RowsToRead<'_> {
     }
 }
 
-/// Which values of a range to decode.
+/// Which values of a column to decode.
 pub struct ColumnToRead<'a> {
-    pub range: Ghost<DecodeRange>,
-    pub column: Ghost<int>,
     pub stored: StoredColumn<'a>,
     pub column_type: &'a Type,
     pub rows: RowsToRead<'a>,
 }
 
 impl ColumnToRead<'_> {
-    pub open spec fn is_valid(&self) -> bool {
-        &&& has_values_of(self.stored, self.range@, self.column@)
-        &&& type_in_range(self.range@, self.column@) == *self.column_type
-        &&& self.rows.len() <= MAX_NEW_ROWS
-    }
-
     /// The value of a row of the page at `i`.
-    pub open spec fn stored_value(&self, i: int, row: nat) -> Option<Value> {
-        let column_type = type_in_range(self.range@, self.column@);
-        stored_value_of(self.stored, column_type, *self.stored.pages()[i], row)
+    spec fn stored_value(&self, i: int, row: nat) -> Option<Value> {
+        stored_value_of(self.stored, *self.column_type, *self.stored.pages()[i], row)
     }
 
-    /// Whether `held` stands for what the table has in the column's row at `position`.
-    pub open spec fn is_table_value(&self, position: int, held: Value) -> bool {
+    /// Whether `held` stands for what the column has in the row group's row at `position`.
+    spec fn is_stored_value(&self, position: int, held: Value) -> bool {
         let value = read_held(held, *self.column_type);
-        is_null_or_value(seq![value], 0, *self.column_type) ==> value == value_in_table(
-            self.range@,
-            self.column@,
+        is_null_or_value(seq![value], 0, *self.column_type) ==> stored_at(
+            self.stored,
+            *self.column_type,
             position,
-        )
+        ) == Some(value)
     }
 
     /// Whether `values` are those of the first rows to read.
-    pub open spec fn are_first_values(&self, values: Seq<Value>) -> bool {
+    spec fn are_first_values(&self, values: Seq<Value>) -> bool {
         &&& values.len() <= self.rows.len()
         &&& forall|i: int|
-            0 <= i < values.len() ==> self.is_table_value(
+            0 <= i < values.len() ==> self.is_stored_value(
                 self.rows.position(i),
                 #[trigger] values[i],
             )
@@ -130,7 +124,42 @@ impl ColumnToRead<'_> {
     /// Decodes the values. Fails if the type has no `HeldValue`.
     pub fn read(&self, allocator: &mut SlabAllocator) -> (result: Result<ArrayRef, UnaryError>)
         requires
-            self.is_valid(),
+            0 < self.rows.len() <= MAX_NEW_ROWS,
+        ensures
+            result matches Ok(values) ==> has_stored_values(
+                values,
+                self.stored,
+                *self.column_type,
+                self.rows,
+            ),
+    {
+        let held = self.read_held_values(allocator)?;
+        let batch = RecordBatch::create(vec![held]);
+        let batch = batch.reinterpret_column(0, self.column_type.clone())?;
+        let values = batch.column(0).clone();
+        proof {
+            batch.values_have_their_types();
+            assert forall|i: int| 0 <= i < self.rows.len() implies stored_at(
+                self.stored,
+                *self.column_type,
+                #[trigger] self.rows.position(i),
+            ) == Some(values.values()[i]) by {
+                assert(self.is_stored_value(self.rows.position(i), held.values()[i]));
+                assert(batch.rows()[i][0] == read_held(held.values()[i], *self.column_type));
+                assert(is_null_or_value(batch.rows()[i], 0, batch.column_types()[0]));
+                assert(is_null_or_value(seq![values.values()[i]], 0, *self.column_type));
+            }
+        }
+        Ok(values)
+    }
+
+    /// The same as the types that Arrow holds the values as.
+    fn read_held_values(&self, allocator: &mut SlabAllocator) -> (result: Result<
+        ArrayRef,
+        UnaryError,
+    >)
+        requires
+            self.rows.len() <= MAX_NEW_ROWS,
         ensures
             result matches Ok(values) ==> {
                 &&& values.values().len() == self.rows.len()
@@ -193,6 +222,7 @@ impl ColumnToRead<'_> {
             Type::Float32 => self.read_pages::<f32>(allocator, &pages),
             Type::Float64 => self.read_pages::<f64>(allocator, &pages),
             Type::Utf8 => self.read_pages::<&[u8]>(allocator, &pages),
+            Type::Binary => self.read_pages::<Bytes>(allocator, &pages),
             _ => Err(create_error("a column has a type that is not read here")),
         }
     }
@@ -203,7 +233,7 @@ impl ColumnToRead<'_> {
         pages: &OpenPages<'a>,
     ) -> (result: Result<ArrayRef, UnaryError>)
         requires
-            self.is_valid(),
+            self.rows.len() <= MAX_NEW_ROWS,
             pages.are_of(self.stored),
             held_type(*self.column_type) == T::column_type(),
         ensures
@@ -219,7 +249,7 @@ impl ColumnToRead<'_> {
         let mut count = 0;
         for i in 0..stored_pages.len()
             invariant
-                self.is_valid(),
+                self.rows.len() <= MAX_NEW_ROWS,
                 pages.are_of(self.stored),
                 held_type(*self.column_type) == T::column_type(),
                 stored_pages == self.stored.pages(),
@@ -254,7 +284,7 @@ impl ColumnToRead<'_> {
         count: usize,
     ) -> (result: Result<usize, UnaryError>)
         requires
-            self.is_valid(),
+            self.rows.len() <= MAX_NEW_ROWS,
             pages.are_of(self.stored),
             held_type(*self.column_type) == T::column_type(),
             i < self.stored.pages().len(),
@@ -269,7 +299,8 @@ impl ColumnToRead<'_> {
                 &&& final(values).column_type() == old(values).column_type()
             },
     {
-        let page = &*self.stored.pages()[i];
+        let stored_pages = self.stored.pages();
+        let page = &*stored_pages[i];
         let bytes = pages.bytes[i].as_slice();
         let max_level = self.stored.max_definition_level();
         let page_rows = page.row_count() as usize;
@@ -297,10 +328,11 @@ impl ColumnToRead<'_> {
         let mut next_value: usize = 0;
         for row in 0..page_rows
             invariant
-                self.is_valid(),
+                self.rows.len() <= MAX_NEW_ROWS,
                 pages.are_of(self.stored),
                 held_type(*self.column_type) == T::column_type(),
                 i < self.stored.pages().len(),
+                are_in_order(self.stored.pages()@),
                 *page == *self.stored.pages()[i as int],
                 has_bytes_of(bytes@, page.bytes()),
                 max_level == self.stored.max_definition_level(),
@@ -372,7 +404,9 @@ impl ColumnToRead<'_> {
                 };
                 proof {
                     assert(!is_there ==> stored_value == Some(Value::Null));
-                    assert(self.is_table_value(
+                    assert(has_position(*page, self.rows.position(count as int)));
+                    a_page_has_the_value(self.stored, i as int, self.rows.position(count as int));
+                    assert(self.is_stored_value(
                         self.rows.position(count as int),
                         value_or_null(value),
                     ));
@@ -386,6 +420,36 @@ impl ColumnToRead<'_> {
         }
         Ok(count)
     }
+}
+
+/// Whether `values` are what `stored` has in `rows`.
+pub open spec fn has_stored_values(
+    values: ArrayRef,
+    stored: StoredColumn<'_>,
+    column_type: Type,
+    rows: RowsToRead<'_>,
+) -> bool {
+    &&& values.values().len() == rows.len()
+    &&& values.column_type() == column_type
+    &&& forall|i: int|
+        0 <= i < rows.len() ==> stored_at(stored, column_type, #[trigger] rows.position(i)) == Some(
+            values.values()[i],
+        )
+}
+
+/// No other page has the row.
+proof fn a_page_has_the_value(stored: StoredColumn<'_>, i: int, position: int)
+    requires
+        are_in_order(stored.pages()@),
+        0 <= i < stored.pages().len(),
+        has_position(*stored.pages()[i], position),
+    ensures
+        has_page_with(stored, position),
+        page_with(stored, position) == *stored.pages()[i],
+{
+    let found = choose|i: int|
+        0 <= i < stored.pages().len() && #[trigger] has_position(*stored.pages()[i], position);
+    assert(found == i);
 }
 
 /// Whether `bytes` are those of a page that `stored` are the buffers of.

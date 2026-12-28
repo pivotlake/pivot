@@ -23,8 +23,9 @@
 //! column for each bucket of time, `top_services` returns the largest groups in order,
 //! `slowest_requests` the first rows in order, `document_rows` reads values at a path of a
 //! variant, and `request_teams` joins two tables. `read_pages` decodes the pages of a table in
-//! place of pivot's decoder, and `many_at_once` has loops that use `simd`. An `answer_plan`
-//! builds the chain for a query, and ensures that the chain returns the rows of the plan.
+//! place of pivot's decoder, also those of variants, and `many_at_once` has loops that use `simd`.
+//! An `answer_plan` builds the chain for a query, and ensures that the chain returns the rows of
+//! the plan.
 //!
 //! Check everything, with the Verus release that `vstd` in `Cargo.toml` belongs to:
 //!

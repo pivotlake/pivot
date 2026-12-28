@@ -3,7 +3,8 @@
 //!
 //! Such an operator takes the place of pivot's `Decoder`, or gives that the ranges that it does
 //! not want to decode. The promise is `DecodeRange::stored_column`: the values of the table
-//! are what `page_encoding` says that the bytes of the pages mean.
+//! are what `page_encoding` says that the bytes of the pages mean. `stored_variants` has the same
+//! for the columns that a file stores a variant in.
 
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{ValueEncoding, value_in_page};
@@ -120,7 +121,15 @@ pub assume_specification<'a>[ StoredColumn::<'a>::pages ](column: &StoredColumn<
     &'a [Arc<StoredPage>])
     ensures
         pages == pages_of(column),
+        are_in_order(pages@),
 ;
+
+/// Whether each page has later rows than those before it.
+pub open spec fn are_in_order(pages: Seq<Arc<StoredPage>>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < pages.len() ==> (#[trigger] pages[i]).first_row() + pages[i].row_count() <= (
+        #[trigger] pages[j]).first_row()
+}
 
 pub uninterp spec fn dictionary_page_of<'a>(column: &StoredColumn<'a>) -> Option<
     &'a DictionaryPage,
@@ -160,7 +169,8 @@ pub open spec fn encoded_page(
     }
 }
 
-/// The value that `page` has for its row at `row`, or `None` if `page_encoding` does not say.
+/// The value that `page` of `column` has for its row at `row`, or `None` if `page_encoding` does not
+/// say.
 pub open spec fn stored_value_of(
     column: StoredColumn<'_>,
     column_type: Type,
@@ -177,6 +187,36 @@ pub open spec fn stored_value_of(
             column_type,
         ),
         None => None,
+    }
+}
+
+/// Whether `page` has the row group's row at `position`.
+pub open spec fn has_position(page: StoredPage, position: int) -> bool {
+    page.first_row() <= position < page.first_row() + page.row_count()
+}
+
+/// Whether one of the pages of `column` has the row.
+pub open spec fn has_page_with(column: StoredColumn<'_>, position: int) -> bool {
+    exists|i: int|
+        0 <= i < column.pages().len() && #[trigger] has_position(*column.pages()[i], position)
+}
+
+pub open spec fn page_with(column: StoredColumn<'_>, position: int) -> StoredPage {
+    let i = choose|i: int|
+        0 <= i < column.pages().len() && #[trigger] has_position(*column.pages()[i], position);
+    *column.pages()[i]
+}
+
+/// The value that `column` has in the row group's row at `position`, or `None` if none of its pages
+/// has the row, or if `page_encoding` does not say.
+pub open spec fn stored_at(column: StoredColumn<'_>, column_type: Type, position: int) -> Option<
+    Value,
+> {
+    let page = page_with(column, position);
+    if has_page_with(column, position) {
+        stored_value_of(column, column_type, page, (position - page.first_row()) as nat)
+    } else {
+        None
     }
 }
 
@@ -197,19 +237,18 @@ pub open spec fn has_values_of(
     range: DecodeRange,
     column: int,
 ) -> bool {
-    let column_type = type_in_range(range, column);
-    forall|i: int, row: nat|
-        #![trigger stored_value_of(stored, column_type, *stored.pages()[i], row)]
-        0 <= i < stored.pages().len() && row < stored.pages()[i].row_count() ==> {
-            let page = *stored.pages()[i];
-            &&& page.first_row() + row < range.request().row_group_rows().len()
-            &&& stored_value_of(stored, column_type, page, row) matches Some(value)
-                ==> value_in_table(range, column, page.first_row() + row) == value
-        }
+    forall|position: int|
+        #![trigger stored_at(stored, type_in_range(range, column), position)]
+        #![trigger value_in_table(range, column, position)]
+        0 <= position < range.request().row_group_rows().len() ==> (stored_at(
+            stored,
+            type_in_range(range, column),
+            position,
+        ) matches Some(value) ==> value_in_table(range, column, position) == value)
 }
 
-/// The pages of `column`, if its values are stored one by one. It takes pivot's own decoder to
-/// read a variant, a struct, or a column that the file does not have.
+/// The pages of `column`, if its values are stored one by one. `DecodeRange::stored_variant` has
+/// those of a variant. It takes pivot's own decoder to read a column that the file does not have.
 pub assume_specification[ DecodeRange::stored_column ](range: &DecodeRange, column: usize) -> (stored:
     Option<StoredColumn<'_>>)
     requires

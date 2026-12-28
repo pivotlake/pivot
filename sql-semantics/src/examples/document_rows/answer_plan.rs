@@ -19,6 +19,8 @@ use crate::facts::projected_rows::{
 };
 #[cfg(verus_only)]
 use crate::facts::table_rows::each_row_is_in_a_row_group;
+#[cfg(verus_only)]
+use crate::facts::variant_paths::{paths_can_be_read_as_one, values_at_paths_have_their_type};
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
@@ -26,7 +28,7 @@ use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::is_null_or;
 #[cfg(verus_only)]
-use crate::pipeline::extract::{cast_of, path_of, values_at_paths_have_their_type};
+use crate::pipeline::extract::{cast_of, path_of};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -46,8 +48,6 @@ use crate::sql::function::PivotFunction;
 use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
-#[cfg(verus_only)]
-use crate::sql::variant::paths_can_be_read_as_one;
 use arrow_array::RecordBatch;
 use dispatch::{DataFlowDispatcher, Projection, VariantExtract};
 use parquet_engine::{

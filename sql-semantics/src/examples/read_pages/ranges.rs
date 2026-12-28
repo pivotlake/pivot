@@ -1,13 +1,10 @@
 //! Decodes all columns of a range.
 
 use super::columns::{ColumnToRead, RowsToRead};
-#[cfg(verus_only)]
-use super::page_values::{held_type, read_held};
+use super::variants::VariantToRead;
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
-#[cfg(verus_only)]
-use crate::pipeline::column_type::is_null_or_value;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::operator::create_error;
@@ -20,8 +17,6 @@ use crate::scan::scan_operators::RowsToDecode;
 use crate::scan::stored_pages::{range_is_from_table, value_in_table};
 #[cfg(verus_only)]
 use crate::scan::table_reads::{ReadRequest, RequestedRow, is_from_table};
-#[cfg(verus_only)]
-use crate::sql::value::Value;
 use arrow_array::{ArrayRef, RecordBatch};
 use dispatch::UnaryError;
 use parquet_engine::{DecodeRange, RowSelection};
@@ -72,90 +67,32 @@ pub fn read_rows(
     };
     let ghost request = range.request();
     proof {
-        assert forall|i: int| 0 <= i < count implies #[trigger] request.positions[
-            first_row + i
-        ] == rows.position(i) by {}
+        assert forall|i: int| 0 <= i < count implies #[trigger] rows.position(i)
+            == request.positions[first_row + i] by {}
     }
     let mut columns: Vec<ArrayRef> = Vec::new();
     for column in 0..column_types.len()
         invariant
             types_of(*range) == column_types@,
-            count <= MAX_NEW_ROWS,
+            0 < count <= MAX_NEW_ROWS,
             rows.len() == count,
+            forall|i: int|
+                0 <= i < count ==> 0 <= #[trigger] rows.position(i)
+                    < range.request().row_group_rows().len(),
             columns.len() == column,
             forall|c: int|
-                0 <= c < columns.len() ==> is_column_of(
-                    *range,
-                    c,
-                    rows,
-                    #[trigger] columns[c],
-                ),
+                0 <= c < columns.len() ==> is_column_of(*range, c, rows, #[trigger] columns[c]),
     {
-        let Some(stored) = range.stored_column(column) else {
-            return Err(create_error("a column is not stored one value at a time"));
-        };
-        let to_read = ColumnToRead {
-            range: Ghost(*range),
-            column: Ghost(column as int),
-            stored,
-            column_type: &column_types[column],
-            rows,
-        };
-        let values = to_read.read(allocator)?;
-        proof {
-            assert forall|i: int| 0 <= i < count implies is_value_in_table(
-                *range,
-                column as int,
-                rows.position(i),
-                #[trigger] values.values()[i],
-            ) by {
-                assert(to_read.is_table_value(rows.position(i), values.values()[i]));
-            }
-        }
+        let values = read_column(allocator, range, column, &column_types[column], rows)?;
         columns.push(values);
     }
     let ghost read = columns@;
-    let mut batch = RecordBatch::create(columns);
+    let batch = RecordBatch::create(columns);
     proof {
         assert forall|c: int| 0 <= c < read.len() implies #[trigger] batch.column_types()[c]
-            == held_type(column_types[c]) by {
+            == column_types[c] by {
             assert(is_column_of(*range, c, rows, read[c]));
         }
-        assert(is_partly_reinterpreted(batch, read, column_types@, 0, count as nat));
-    }
-    for column in 0..column_types.len()
-        invariant
-            types_of(*range) == column_types@,
-            read.len() == column_types.len(),
-            forall|c: int|
-                0 <= c < read.len() ==> is_column_of(
-                    *range,
-                    c,
-                    rows,
-                    #[trigger] read[c],
-                ),
-            is_partly_reinterpreted(batch, read, column_types@, column as int, count as nat),
-    {
-        let ghost earlier = batch;
-        batch = batch.reinterpret_column(column, column_types[column].clone())?;
-        proof {
-            assert forall|i: int, c: int| 0 <= i < count && 0 <= c < column_types.len() implies
-                #[trigger] batch.rows()[i][c] == if c < column + 1 {
-                read_held(read[c].values()[i], column_types[c])
-            } else {
-                read[c].values()[i]
-            } by {
-                assert(earlier.rows()[i].len() == column_types.len());
-                assert(earlier.rows()[i][c] == if c < column {
-                    read_held(read[c].values()[i], column_types[c])
-                } else {
-                    read[c].values()[i]
-                });
-            }
-        }
-    }
-    proof {
-        batch.values_have_their_types();
         assert(batch.column_types() =~= column_types@);
         let requested_rows = range.requested_rows().subrange(start as int, start + count);
         assert forall|i: int| 0 <= i < count implies #[trigger] batch.rows()[i]
@@ -166,10 +103,6 @@ pub fn read_rows(
             assert forall|c: int| 0 <= c < column_types.len() implies #[trigger] batch.rows()[i][c]
                 == value_in_table(*range, c, rows.position(i)) by {
                 assert(is_column_of(*range, c, rows, read[c]));
-                assert(is_value_in_table(*range, c, rows.position(i), read[c].values()[i]));
-                assert(is_null_or_value(batch.rows()[i], c, batch.column_types()[c]));
-                let value = batch.rows()[i][c];
-                assert(is_null_or_value(seq![value], 0, column_types[c]));
             }
             assert(batch.rows()[i] =~= requested_rows[i]);
         }
@@ -178,23 +111,45 @@ pub fn read_rows(
     Ok(batch)
 }
 
-/// Whether `held` stands for what the table has there.
-spec fn is_value_in_table(
-    range: DecodeRange,
-    column: int,
-    position: int,
-    held: Value,
-) -> bool {
-    let column_type = types_of(range)[column];
-    let value = read_held(held, column_type);
-    is_null_or_value(seq![value], 0, column_type) ==> value == value_in_table(
-        range,
-        column,
-        position,
-    )
+/// Reads the values that `column` of `range` has in `rows`.
+fn read_column(
+    allocator: &mut SlabAllocator,
+    range: &DecodeRange,
+    column: usize,
+    column_type: &Type,
+    rows: RowsToRead<'_>,
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        column < types_of(*range).len(),
+        *column_type == types_of(*range)[column as int],
+        0 < rows.len() <= MAX_NEW_ROWS,
+        forall|i: int|
+            0 <= i < rows.len() ==> 0 <= #[trigger] rows.position(i)
+                < range.request().row_group_rows().len(),
+    ensures
+        result matches Ok(values) ==> is_column_of(*range, column as int, rows, values),
+{
+    if let Some(stored) = range.stored_column(column) {
+        ColumnToRead { stored, column_type, rows }.read(allocator)
+    } else if let Some(stored) = range.stored_variant(column) {
+        let to_read = VariantToRead { stored, column_type, rows };
+        let values = to_read.read(allocator)?;
+        proof {
+            assert forall|i: int| 0 <= i < rows.len() implies #[trigger] value_in_table(
+                *range,
+                column as int,
+                rows.position(i),
+            ) == values.values()[i] by {
+                assert(to_read.value(i) == Some(values.values()[i]));
+            }
+        }
+        Ok(values)
+    } else {
+        Err(create_error("the file does not have a column"))
+    }
 }
 
-/// Whether `values` stand for the values of `column` in `rows`.
+/// Whether `values` are what the table has for `column` in `rows`.
 spec fn is_column_of(
     range: DecodeRange,
     column: int,
@@ -202,42 +157,10 @@ spec fn is_column_of(
     values: ArrayRef,
 ) -> bool {
     &&& values.values().len() == rows.len()
-    &&& values.column_type() == held_type(types_of(range)[column])
+    &&& values.column_type() == types_of(range)[column]
     &&& forall|i: int|
-        0 <= i < rows.len() ==> is_value_in_table(
-            range,
-            column,
-            rows.position(i),
-            #[trigger] values.values()[i],
-        )
-}
-
-/// Whether `batch` has the columns `read`, of which the first `count` have their own types.
-spec fn is_partly_reinterpreted(
-    batch: RecordBatch,
-    read: Seq<ArrayRef>,
-    types: Seq<Type>,
-    count: int,
-    row_count: nat,
-) -> bool {
-    &&& batch.rows().len() == row_count
-    &&& batch.column_types() =~= Seq::new(
-        types.len(),
-        |c: int|
-            if c < count {
-                types[c]
-            } else {
-                held_type(types[c])
-            },
-    )
-    &&& forall|i: int, c: int|
-        0 <= i < row_count && 0 <= c < types.len() ==> #[trigger] batch.rows()[i][c] == if c
-            < count {
-            read_held(read[c].values()[i], types[c])
-        } else {
-            read[c].values()[i]
-        }
-    &&& forall|i: int| 0 <= i < row_count ==> (#[trigger] batch.rows()[i]).len() == types.len()
+        0 <= i < rows.len() ==> #[trigger] value_in_table(range, column, rows.position(i))
+            == values.values()[i]
 }
 
 } // verus!

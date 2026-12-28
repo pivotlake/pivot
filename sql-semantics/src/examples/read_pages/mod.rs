@@ -6,6 +6,7 @@ pub mod page_values;
 pub mod ranges;
 pub mod row_groups;
 pub mod table;
+pub mod variants;
 
 use self::ranges::read_rows;
 #[cfg(verus_only)]

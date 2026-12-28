@@ -9,7 +9,7 @@ use crate::pipeline::bytes::{read_u32, read_u64};
 use crate::pipeline::column_type::HasColumnType;
 #[cfg(verus_only)]
 use crate::pipeline::column_type::{is_narrow_decimal, is_null_or_value};
-use crate::pipeline::column_value::ColumnValue;
+use crate::pipeline::column_value::{Bytes, ColumnValue};
 use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
 #[cfg(verus_only)]
@@ -110,6 +110,9 @@ impl<'a> PageValues<'a> {
         &&& self.value(Type::Utf8, i as nat) == Some(
             Value::Text(bytes.subrange(place.start as int, place.end as int)),
         )
+        &&& self.value(Type::Binary, i as nat) == Some(
+            Value::Binary(bytes.subrange(place.start as int, place.end as int)),
+        )
     }
 
     /// Reads values that are one after the other, like those of a dictionary.
@@ -201,6 +204,25 @@ impl<'a> PageValues<'a> {
             Some(slice_subrange(bytes, start, start + len))
         } else {
             None
+        }
+    }
+
+    /// The value at `i` of a column whose values can have any length.
+    fn read_bytes(&self, i: usize) -> (value: Option<&'a [u8]>)
+        requires
+            self.is_valid(),
+        ensures
+            value matches Some(value) ==> {
+                &&& self.value(Type::Utf8, i as nat) == Some(Value::Text(value@))
+                &&& self.value(Type::Binary, i as nat) == Some(Value::Binary(value@))
+            },
+    {
+        match &self.found {
+            FoundValues::Texts(bytes, places) if i < places.len() => {
+                let TextPlace { start, end } = places.get(i);
+                Some(slice_subrange(bytes, start, end))
+            },
+            _ => None,
         }
     }
 
@@ -350,13 +372,13 @@ impl<'a> HeldValue<'a> for bool {
 
 impl<'a> HeldValue<'a> for &'a [u8] {
     fn read_value(values: &PageValues<'a>, column_type: &Type, i: usize) -> Option<&'a [u8]> {
-        match &values.found {
-            FoundValues::Texts(bytes, places) if i < places.len() => {
-                let TextPlace { start, end } = places.get(i);
-                Some(slice_subrange(bytes, start, end))
-            },
-            _ => None,
-        }
+        values.read_bytes(i)
+    }
+}
+
+impl<'a> HeldValue<'a> for Bytes<'a> {
+    fn read_value(values: &PageValues<'a>, column_type: &Type, i: usize) -> Option<Bytes<'a>> {
+        Some(Bytes(values.read_bytes(i)?))
     }
 }
 

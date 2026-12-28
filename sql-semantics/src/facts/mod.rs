@@ -17,5 +17,6 @@ pub mod properties;
 pub mod row_bags;
 pub mod sorted_rows;
 pub mod table_rows;
+pub mod variant_paths;
 pub mod whole_columns;
 pub mod window_properties;

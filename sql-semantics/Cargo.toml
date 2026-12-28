@@ -14,6 +14,7 @@ ahash = { workspace = true }
 dispatch = { workspace = true }
 parquet-engine = { workspace = true }
 parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true }
 planner = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
@@ -33,8 +34,8 @@ arrow-ord = { workspace = true }
 object-storage = { workspace = true }
 # `variant_experimental` so `ArrowWriter` marks a variant column as one in the file.
 parquet = { workspace = true, features = ["variant_experimental"] }
-parquet-variant-compute = { workspace = true }
 parquet-variant-json = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints.rust]

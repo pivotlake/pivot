@@ -33,8 +33,7 @@ pub mod text;
 pub mod time;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod value;
-#[cfg(verus_only)]
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod variant;
 #[cfg(verus_only)]
 #[verus::trusted]

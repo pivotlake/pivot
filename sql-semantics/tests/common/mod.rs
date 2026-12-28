@@ -1,5 +1,10 @@
 //! A table that the tests write to a Parquet file.
 
+#[allow(dead_code, reason = "not every test file uses it")]
+pub mod decoded_tables;
+#[allow(dead_code, reason = "not every test file uses it")]
+pub mod documents;
+
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray};
 use arrow_ord::sort::sort_to_indices;
 use arrow_select::concat::concat_batches;
