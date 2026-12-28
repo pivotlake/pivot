@@ -14,6 +14,11 @@
 //!   groups. Which ones it gets, pivot takes from the plan: a proof cannot tell whether
 //!   the row groups that a plan leaves out have no row for it.
 //!
+//! The rest is not trusted:
+//!
+//! - `facts` has what several proofs share.
+//! - `calculations` has functions that cast and round numbers.
+//!
 //! Verus does not read the code behind the interfaces, which is marked with
 //! `#[cfg(not(verus_only))]` or `verifier::external`.
 //!
@@ -60,6 +65,9 @@ macro_rules! trusted_body {
     };
 }
 
+pub mod calculations;
+#[cfg(verus_only)]
+pub mod facts;
 pub mod pipeline;
 #[cfg(not(verus_only))]
 pub mod proved_plan;
