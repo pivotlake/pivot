@@ -185,7 +185,7 @@ impl<T: Copy> RingVec<T> {
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]
 pub struct RingArray<T: Copy> {
-    values: SlabColumn<T>,
+    pub(crate) values: SlabColumn<T>,
 }
 
 impl<T: Copy> View for RingArray<T> {

@@ -1,16 +1,33 @@
-//! New columns, whose values are written one by one into the memory of the ring.
+//! New columns, whose values are in the memory of the ring. [`ColumnBuilder`] writes them one by
+//! one. A [`RingArray`] of numbers or times, which can be written many at a time, becomes a column
+//! as it is.
+//!
+//! For a column that repeats a few texts, write each text once, and use `dispatch::arrays::take`
+//! on that column. Of a text with more than 12 bytes, it only copies where the text is. If a row
+//! is NULL, the first column needs a NULL to take.
 
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
+use crate::pipeline::column::SliceValue;
+#[cfg(verus_only)]
+use crate::pipeline::column::is_marked;
 use crate::pipeline::column_type::HasColumnType;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::value_or_null;
-use crate::pipeline::column_value::{ColumnValue, Decimal};
-use crate::pipeline::ring_memory::SlabAllocator;
+use crate::pipeline::column_value::{
+    ColumnValue, Days, Decimal, Microseconds, Nanoseconds, TimeOfDay,
+};
+use crate::pipeline::ring_memory::{RingArray, SlabAllocator};
 #[cfg(not(verus_only))]
-use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals};
+use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals, create_array};
 use crate::sql::value::Value;
 use arrow_array::ArrayRef;
+#[cfg(not(verus_only))]
+use arrow_array::types::{
+    ArrowPrimitiveType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, Time64MicrosecondType, TimestampMicrosecondType, TimestampNanosecondType, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
+};
 use dispatch::UnaryError;
 #[cfg(verus_only)]
 use planner::types::Type;
@@ -108,4 +125,86 @@ impl ColumnBuilder<'static, Decimal> {
     }
 }
 
+/// A number or a time that Arrow holds the way a [`RingArray`] does, whatever its value is. An
+/// `i128` is not one, as a column only has integers of up to 38 digits.
+pub trait ArrowNumber<'a>: SliceValue<'a> + HasColumnType {
+    #[cfg(not(verus_only))]
+    type ArrowType: ArrowPrimitiveType;
+}
+
+/// The value of each row, where a row without a mark is NULL. Each of `marks` is for eight rows.
+pub open spec fn marked_values<'a, T: ColumnValue<'a>>(values: Seq<T>, marks: Seq<u8>) -> Seq<
+    Value,
+> {
+    Seq::new(
+        values.len(),
+        |row: int|
+            if is_marked(marks[row / 8], row % 8) {
+                values[row].sql_value()
+            } else {
+                Value::Null
+            },
+    )
+}
+
+impl<T: Copy> RingArray<T> {
+    /// A column of these values, without a NULL. It takes over their memory.
+    #[verifier::external_body]
+    pub fn into_column<'a>(self) -> (column: ArrayRef) where T: ArrowNumber<'a>
+        requires
+            self@.len() <= MAX_NEW_ROWS,
+        ensures
+            column.values() == self@.map_values(|value: T| value.sql_value()),
+            column.column_type() == T::column_type(),
+    {
+        trusted_body!(create_array::<T, T::ArrowType>(self.values, None))
+    }
+
+    /// A column of these values, where each row without a mark is NULL. It takes over the memory of
+    /// both lists.
+    #[verifier::external_body]
+    pub fn into_column_with_nulls<'a>(self, marks: RingArray<u8>) -> (column: ArrayRef) where
+        T: ArrowNumber<'a>,
+
+        requires
+            self@.len() <= MAX_NEW_ROWS,
+            self@.len() <= 8 * marks@.len(),
+        ensures
+            column.values() == marked_values(self@, marks@),
+            column.column_type() == T::column_type(),
+    {
+        trusted_body!(create_array::<T, T::ArrowType>(self.values, Some(marks.values)))
+    }
+}
+
 } // verus!
+macro_rules! name_arrow_types {
+    ($(($number:ident, $arrow_type:ident),)*) => {
+        $(verus! {
+
+        impl<'a> ArrowNumber<'a> for $number {
+            #[cfg(not(verus_only))]
+            type ArrowType = $arrow_type;
+        }
+
+        } // verus!
+        )*
+    };
+}
+
+name_arrow_types! {
+    (i8, Int8Type),
+    (i16, Int16Type),
+    (i32, Int32Type),
+    (i64, Int64Type),
+    (u8, UInt8Type),
+    (u16, UInt16Type),
+    (u32, UInt32Type),
+    (u64, UInt64Type),
+    (f32, Float32Type),
+    (f64, Float64Type),
+    (Days, Date32Type),
+    (Microseconds, TimestampMicrosecondType),
+    (Nanoseconds, TimestampNanosecondType),
+    (TimeOfDay, Time64MicrosecondType),
+}

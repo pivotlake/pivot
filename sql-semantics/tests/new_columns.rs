@@ -1,8 +1,9 @@
 //! Writes columns into the memory of the ring, and selects rows into it.
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::DataType;
 use dispatch::UnaryError;
+use dispatch::arrays::take;
 use dispatch::memory::init_test_free_pool;
 use planner::types::{Type, physical_arrow_type};
 use sql_semantics::pipeline::batch::Batch;
@@ -10,8 +11,8 @@ use sql_semantics::pipeline::column_type::HasColumnType;
 use sql_semantics::pipeline::column_value::{
     Bytes, ColumnValue, Days, Decimal, Interval, Microseconds, Nanoseconds, TimeOfDay, Uuid,
 };
-use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
-use sql_semantics::pipeline::ring_memory::SlabAllocator;
+use sql_semantics::pipeline::new_column::{ArrowNumber, ColumnBuilder, MAX_NEW_ROWS};
+use sql_semantics::pipeline::ring_memory::{RingArray, SlabAllocator};
 use std::sync::Arc;
 
 /// A batch with one column.
@@ -79,6 +80,85 @@ fn keeps_values_of_each_type() {
         nanoseconds: i64::MIN,
     };
     assert_is_kept!(interval, Interval);
+}
+
+fn create_list<T: Copy>(allocator: &mut SlabAllocator, values: &[T]) -> RingArray<T> {
+    let mut list = RingArray::with_capacity(allocator, values.len()).unwrap();
+    list.extend_from_slice(values);
+    list
+}
+
+/// Compares the columns that a list of `values` becomes with those that are written one by one.
+fn assert_becomes_a_column<T: Copy + ArrowNumber<'static>>(values: &[T]) {
+    let mut allocator = SlabAllocator::new(false);
+    // The last byte also has a mark for a row that does not exist.
+    let marks = create_list(&mut allocator, &[0b1010_0110, 0b0000_0101]);
+    let is_marked = |row: usize| [1, 2, 5, 7, 8].contains(&row);
+    assert_eq!(values.len(), 10);
+
+    let column = create_list(&mut allocator, values).into_column();
+    let with_nulls = create_list(&mut allocator, values).into_column_with_nulls(marks);
+
+    let expected = create_batch(values.iter().map(|value| Some(*value))).unwrap();
+    assert_eq!(&column, expected.column(0));
+    let rows = values.iter().enumerate();
+    let expected = create_batch(rows.map(|(row, value)| is_marked(row).then_some(*value))).unwrap();
+    assert_eq!(&with_nulls, expected.column(0));
+}
+
+#[test]
+fn a_list_becomes_a_column_of_its_type() {
+    init_test_free_pool(64);
+    let numbers = [0, 1, -2, 3, -4, 5, -6, 7, -8, i64::MIN];
+
+    assert_becomes_a_column(&numbers.map(|number| number as i8));
+    assert_becomes_a_column(&numbers.map(|number| number as i16));
+    assert_becomes_a_column(&numbers.map(|number| number as i32));
+    assert_becomes_a_column(&numbers);
+    assert_becomes_a_column(&numbers.map(|number| number as u8));
+    assert_becomes_a_column(&numbers.map(|number| number as u16));
+    assert_becomes_a_column(&numbers.map(|number| number as u32));
+    assert_becomes_a_column(&numbers.map(|number| number as u64));
+    assert_becomes_a_column(&numbers.map(|number| number as f32 / 4.0));
+    assert_becomes_a_column(&numbers.map(|number| number as f64 / 4.0));
+    assert_becomes_a_column(&numbers.map(|number| Days(number as i32)));
+    assert_becomes_a_column(&numbers.map(Microseconds));
+    assert_becomes_a_column(&numbers.map(Nanoseconds));
+    assert_becomes_a_column(&numbers.map(TimeOfDay));
+}
+
+#[test]
+fn a_list_of_any_length_becomes_a_column() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let numbers = Vec::from_iter(0..MAX_NEW_ROWS as i64);
+
+    let empty = create_list::<i64>(&mut allocator, &[]).into_column();
+    let longest = create_list(&mut allocator, &numbers).into_column();
+    let marks = create_list(&mut allocator, &vec![0; MAX_NEW_ROWS / 8]);
+    let only_nulls = create_list(&mut allocator, &numbers).into_column_with_nulls(marks);
+
+    assert_eq!(empty.len(), 0);
+    assert_eq!(longest.as_ref(), &Int64Array::from(numbers) as &dyn Array);
+    assert_eq!(only_nulls.null_count(), MAX_NEW_ROWS);
+}
+
+#[test]
+fn a_dictionary_and_positions_become_a_column() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let texts = [Some("a text that is not short"), Some("b"), None, Some("")];
+    let mut dictionary = ColumnBuilder::<&[u8]>::new(&mut allocator, texts.len());
+    for text in texts {
+        let text = text.map(str::as_bytes);
+        dictionary.push(&mut allocator, text).unwrap();
+    }
+    let positions = Vec::from_iter((0..MAX_NEW_ROWS as u32).map(|row| (row * 7 + row / 5) % 4));
+
+    let column = take(&mut allocator, &dictionary.finish(), &positions).unwrap();
+
+    let expected = StringViewArray::from_iter(positions.iter().map(|i| texts[*i as usize]));
+    assert_eq!(column.as_ref(), &expected as &dyn Array);
 }
 
 #[test]

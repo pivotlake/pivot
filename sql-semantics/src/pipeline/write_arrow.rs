@@ -9,13 +9,13 @@ use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::{SlabAllocator, TextBlocks};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    BinaryViewType, ByteViewType, Decimal128Type, DecimalType, StringViewType,
+    ArrowPrimitiveType, BinaryViewType, ByteViewType, Decimal128Type, DecimalType, StringViewType,
 };
-use arrow_array::{Array, ArrayRef, Decimal128Array, FixedSizeBinaryArray};
-use arrow_buffer::IntervalMonthDayNano;
+use arrow_array::{Array, ArrayRef, Decimal128Array, FixedSizeBinaryArray, PrimitiveArray};
+use arrow_buffer::{BooleanBuffer, IntervalMonthDayNano, NullBuffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION};
 use dispatch::UnaryError;
-use dispatch::arrays::{ArrayBuilder, PrimitiveBuilder, ValidityBuilder, ViewBuilder};
+use dispatch::arrays::{ArrayBuilder, PrimitiveBuilder, SlabColumn, ValidityBuilder, ViewBuilder};
 use dispatch::memory::BUFFER_SIZE;
 use std::sync::Arc;
 
@@ -273,6 +273,21 @@ impl WriteColumn<Uuid> for WriteUuids {
         let uuids = FixedSizeBinaryArray::new(16, bytes, numbers.nulls().cloned());
         Arc::new(uuids)
     }
+}
+
+/// A column of type `A` that takes over the memory of `values`, which have to be what it holds.
+/// `marks` has a bit for each value, which is NULL if the bit is not set.
+pub fn create_array<T: Copy, A: ArrowPrimitiveType>(
+    values: SlabColumn<T>,
+    marks: Option<SlabColumn<u8>>,
+) -> ArrayRef {
+    const { assert!(size_of::<T>() == size_of::<A::Native>()) };
+    let len = values.len();
+    let nulls = marks
+        .map(|marks| NullBuffer::new(BooleanBuffer::new(marks.into_buffer(), 0, len)))
+        .filter(|nulls| nulls.null_count() > 0);
+    let values = ScalarBuffer::new(values.into_buffer(), 0, len);
+    Arc::new(PrimitiveArray::<A>::new(values, nulls))
 }
 
 fn fail(error: ArrowError) -> UnaryError {
