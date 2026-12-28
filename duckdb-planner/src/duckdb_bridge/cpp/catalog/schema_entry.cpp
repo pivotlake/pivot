@@ -10,6 +10,7 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
@@ -145,6 +146,23 @@ vector<column_t> pivot_table_function_get_row_id_columns(
 	return {COLUMN_IDENTIFIER_ROW_ID};
 }
 
+// A table function whose calls are bound by Rust.
+TableFunction build_table_function(const string &name, vector<LogicalType> arguments) {
+	auto info = make_shared_ptr<PivotTableFunctionInfo>();
+	info->name = name;
+	TableFunction function(Identifier(name), std::move(arguments), nullptr, pivot_table_function_bind);
+	function.function_info = std::move(info);
+	function.pushdown_complex_filter = pivot_table_function_pushdown_complex_filter;
+	// Let DuckDB lower simple comparisons into table_filters after the
+	// callback has offered them to the bound table. The plan bridge restores
+	// those filters above the Pivot scan because a bound table may use them
+	// only as a metadata optimization.
+	function.filter_pushdown = true;
+	function.projection_pushdown = true;
+	function.cardinality = pivot_table_function_cardinality;
+	return function;
+}
+
 // Body of a pivot scalar function stub. It never runs: pivot re-plans the call
 // into its own expression, and the only pivot scalar (drop_cache) is VOLATILE so
 // the optimizer can't fold it. Emits a constant NULL so DuckDB has a valid,
@@ -169,18 +187,7 @@ void RegisterPivotTableFunctions(ClientContext &context, const CatalogContext &c
 		for (auto type_id : definition.arg_type_ids) {
 			arguments.emplace_back(logical_type_from(type_id));
 		}
-		auto info = make_shared_ptr<PivotTableFunctionInfo>();
-		info->name = name;
-		TableFunction function(Identifier(name), std::move(arguments), nullptr, pivot_table_function_bind);
-		function.function_info = std::move(info);
-		function.pushdown_complex_filter = pivot_table_function_pushdown_complex_filter;
-		// Let DuckDB lower simple comparisons into table_filters after the
-		// callback has offered them to the bound table. The plan bridge restores
-		// those filters above the Pivot scan because a bound table may use them
-		// only as a metadata optimization.
-		function.filter_pushdown = true;
-		function.projection_pushdown = true;
-		function.cardinality = pivot_table_function_cardinality;
+		auto function = build_table_function(name, std::move(arguments));
 		if (definition.supports_late_materialization) {
 			function.late_materialization = true;
 			function.get_virtual_columns = pivot_table_function_get_virtual_columns;
@@ -251,6 +258,26 @@ optional_ptr<CatalogEntry> PivotSchemaCatalogEntry::LookupEntry(CatalogTransacti
 		    make_uniq<ScalarFunctionCatalogEntry>(ParentCatalog(), *this, create_info);
 		auto &db_instance = ParentCatalog().GetAttached().GetDatabase();
 		return PivotStorageInfo::Get(db_instance).AddScalarFunctionEntry(std::move(entry));
+	}
+
+	// A table-function call. The built-in ones are in the system catalog, where
+	// DuckDB finds them if this returns nullptr.
+	if (lookup_info.GetCatalogType() == CatalogType::TABLE_FUNCTION_ENTRY) {
+		auto function = catalog_get_table_function(
+		    pivot_transaction_ctx(ParentCatalog()), table_name);
+		if (!function.found) {
+			return nullptr;
+		}
+
+		vector<LogicalType> arguments;
+		for (const auto &argument : function.arguments) {
+			arguments.emplace_back(logical_type_from_column(argument));
+		}
+		CreateTableFunctionInfo create_info(build_table_function(table_name, std::move(arguments)));
+		auto entry =
+		    make_uniq<TableFunctionCatalogEntry>(ParentCatalog(), *this, create_info);
+		auto &db_instance = ParentCatalog().GetAttached().GetDatabase();
+		return PivotStorageInfo::Get(db_instance).AddTableFunctionEntry(std::move(entry));
 	}
 
 	// Pivot holds only tables and the functions handled above; probes for any
