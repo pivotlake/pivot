@@ -191,7 +191,7 @@ proof fn hiding_info_of_sent_items<I, T>(history: Seq<Taken<I, WithInfo<Reader, 
 
 /// What the pages say about the requests they are for is also right for the pages one
 /// worker received.
-proof fn pages_return(
+pub proof fn pages_return(
     sent: Seq<Seq<DecompressedPage>>,
     read: Seq<Seq<DecompressedPage>>,
     requests: Seq<Seq<Request>>,

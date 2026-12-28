@@ -4,6 +4,8 @@
 pub mod columns;
 pub mod plain_values;
 pub mod ranges;
+pub mod row_groups;
+pub mod table;
 
 use self::ranges::read_range;
 #[cfg(verus_only)]
@@ -17,7 +19,7 @@ use crate::pipeline::collected_items::all_was_collected;
 #[cfg(verus_only)]
 use crate::pipeline::operator::{
     self, OperatorDefinition, SenderSpec, UnarySpec, all_rows, can_say_ready, continue_history,
-    is_proved, nothing_was_sent, sent_between,
+    is_proved, nothing_was_sent, sends_rows, sent_between,
 };
 use crate::pipeline::operator::{Taken, create_error};
 use crate::pipeline::ring_memory::SlabAllocator;
@@ -34,23 +36,33 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Whether the columns of the range have `types`. If it has no rows, that does not matter.
+pub open spec fn has_rows_of_types(range: DecodeRange, types: Seq<Type>) -> bool {
+    range.requested_rows().len() > 0 ==> types_of(range) == types
+}
+
 /// Sends the rows of each range, whose columns have `types`.
 pub open spec fn decodes_ranges_with(types: Seq<Type>) -> OperatorDefinition<
     DecodeRange,
     RecordBatch,
 > {
-    OperatorDefinition {
-        accepts: |earlier: Seq<DecodeRange>, range: DecodeRange| types_of(range) == types,
-        allows: decodes_ranges().allows,
-    }
+    sends_rows(
+        |range: DecodeRange| has_rows_of_types(range, types),
+        |range: DecodeRange| range.requested_rows(),
+        |range: DecodeRange| types,
+    )
 }
 
-/// Whether all that was sent are rows of the range, and the last `rows_left` are missing.
-spec fn is_part_of_range(taken: Taken<DecodeRange, RecordBatch>, rows_left: int) -> bool {
+/// Whether all that was sent are rows of the range in columns of `types`, and the last
+/// `rows_left` are missing.
+spec fn is_part_of_range(
+    taken: Taken<DecodeRange, RecordBatch>,
+    types: Seq<Type>,
+    rows_left: int,
+) -> bool {
     let Taken { item: range, sent } = taken;
     let rows = all_rows(sent);
-    &&& forall|i: int|
-        0 <= i < sent.len() ==> (#[trigger] sent[i]).column_types() == types_of(range)
+    &&& forall|i: int| 0 <= i < sent.len() ==> (#[trigger] sent[i]).column_types() == types
     &&& rows.is_prefix_of(range.requested_rows())
     &&& rows.len() + rows_left == range.requested_rows().len()
 }
@@ -149,6 +161,7 @@ impl ReadPages {
             old(self).history@.len() > 0,
             old(self).decoder.history().len() > 0,
             old(self).has_parts(old(self).history@, old(self).rows_left as int),
+            types_of(old(self).history@.last().item) == old(self).column_types@,
             old(self).decoder.history().last() == continue_history(
                 old(self).history@,
                 batches@,
@@ -178,6 +191,7 @@ impl ReadPages {
             assert(decoded[decoded.len() - 1] == after.last());
             assert forall|i: int| 0 <= i < after.len() - 1 implies is_part_of_range(
                 #[trigger] after[i],
+                self.column_types@,
                 0,
             ) by {
                 assert(after[i] == earlier[i]);
@@ -195,6 +209,7 @@ impl ReadPages {
         forall|i: int|
             0 <= i < history.len() ==> is_part_of_range(
                 #[trigger] history[i],
+                self.column_types@,
                 if i == history.len() - 1 {
                     rows_left
                 } else {
@@ -219,6 +234,7 @@ impl operator::UnarySpecImpl<DecodeRange, RecordBatch> for ReadPages {
             &&& history.len() > 0
             &&& self.decoder.history().len() > 0
             &&& self.decoder.history().last() == history.last()
+            &&& types_of(history.last().item) == self.column_types@
         }
     }
 
@@ -255,6 +271,20 @@ impl Unary<DecodeRange, RecordBatch> for ReadPages {
         let ghost earlier = self.history@;
         let ghost sent_before = sender.sent();
         let ghost taken_in = range;
+        let rows = range.rows_of_request();
+        if rows.start == rows.end {
+            range.decoded();
+            self.history = Ghost(earlier.push(Taken { item: taken_in, sent: Seq::empty() }));
+            proof {
+                nothing_was_sent(earlier, sent_before);
+                assert(all_rows(Seq::empty()) =~= Seq::empty()) by {
+                    let none = Seq::<RecordBatch>::empty();
+                    assert(none.map_values(|batch: RecordBatch| batch.rows()) =~= Seq::empty());
+                }
+                assert(sent_between(sent_before, sender.sent()) =~= Seq::empty());
+            }
+            return Ok(());
+        }
         let read = read_range(&mut self.allocator, &range, &self.column_types)?;
         if let Some(batch) = read {
             range.decoded();
@@ -269,7 +299,6 @@ impl Unary<DecodeRange, RecordBatch> for ReadPages {
             }
             return Ok(());
         }
-        let rows = range.rows_of_request();
         let mut collected = CollectedItems { items: Vec::new() };
         self.decoder.consume(range, &mut collected, io)?;
         self.rows_left = (rows.end - rows.start) as usize;
@@ -356,7 +385,8 @@ pub proof fn read_pages_is_proved()
         assert forall|i: int| 0 <= i < history.len() implies {
             let Taken { item: range, sent } = #[trigger] history[i];
             &&& forall|j: int|
-                0 <= j < sent.len() ==> (#[trigger] sent[j]).column_types() == types_of(range)
+                0 <= j < sent.len() ==> (#[trigger] sent[j]).column_types()
+                    == operator.column_types@
             &&& all_rows(sent) == range.requested_rows() || all_rows(sent).is_prefix_of(
                 range.requested_rows(),
             ) && i == history.len() - 1 && !is_finished
