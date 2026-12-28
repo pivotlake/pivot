@@ -25,9 +25,9 @@ use crate::expression::{
     Cast, Compare, Concat, Conjunction, ConjunctionOp, Contains, CountStar, DatePart, DatePartKind,
     DateTrunc, Divide, Error, Expression, FormatBytes, Function, InList, IntervalArithmetic,
     IsNull, Length, Like, Logarithm, LogarithmBase, MaybeError, NormalizedInterval, Not,
-    NumericAggregate, Prefix, Ref, RegexpExtract, RegexpFullMatch, RegexpJitReplace, RegexpReplace,
-    Round, Rounding, StructExtract, StructPack, Substring, Suffix, TemporalConvert, TimeBucket,
-    VariantGet, count_epoch_months,
+    NumericAggregate, Parameter, Prefix, Ref, RegexpExtract, RegexpFullMatch, RegexpJitReplace,
+    RegexpReplace, Round, Rounding, StructExtract, StructPack, Substring, Suffix, TemporalConvert,
+    TimeBucket, VariantGet, count_epoch_months,
 };
 use crate::types::{
     MICROS_PER_DAY, StructField, Type, build_scalar_value, physical_arrow_type, type_from_logical,
@@ -44,6 +44,10 @@ impl Expression {
             DuckExpression::Compare(c) => Expression::Compare(Compare::from_handle(c)?),
             DuckExpression::Between(b) => Expression::Between(Between::from_handle(b)?),
             DuckExpression::Constant(c) => Expression::Constant(build_scalar_value(c.value()?)?),
+            DuckExpression::Parameter(p) => Expression::Parameter(Parameter {
+                index: p.index()?,
+                parameter_type: type_from_logical(e.return_type()?)?,
+            }),
             DuckExpression::AggregateFunc(a) => {
                 Expression::AggregateFunc(AggregateFunc::from_handle(a)?)
             }
