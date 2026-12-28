@@ -13,6 +13,7 @@ members = [
     "parquet-engine",
     "planner",
     "object-storage",
+    "sql-semantics",
 ]
 # arrow-rs (vendored submodule), perfy and the web page's backend are
 # workspaces of their own; they resolve and lock independently.
@@ -37,6 +38,7 @@ metastore-disk = { path = "metastore-disk" }
 parquet-engine = { path = "parquet-engine" }
 planner = { path = "planner" }
 object-storage = { path = "object-storage" }
+sql-semantics = { path = "sql-semantics" }
 
 # The vendored arrow-rs fork (git submodule). `parquet` is the strict,
 # spec-compliant reader used only as a test oracle by crates with their own

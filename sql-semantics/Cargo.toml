@@ -1,0 +1,43 @@
+[package]
+name = "sql-semantics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Has `cargo verus` check the proofs.
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+ahash = { workspace = true }
+dispatch = { workspace = true }
+parquet-engine = { workspace = true }
+parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true }
+planner = { workspace = true }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-cast = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
+bytes = { workspace = true }
+crossbeam-queue = { workspace = true }
+thiserror = { workspace = true }
+# Verus' standard library. It has to be the version that belongs to the Verus
+# release the proofs are checked with.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[dev-dependencies]
+dispatch = { workspace = true, features = ["test-util"] }
+arrow-ord = { workspace = true }
+object-storage = { workspace = true }
+# `variant_experimental` so `ArrowWriter` marks a variant column as one in the file.
+parquet = { workspace = true, features = ["variant_experimental"] }
+parquet-variant-json = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[lints.rust]
+# Set by Verus while it checks the proofs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

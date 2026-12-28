@@ -1,0 +1,53 @@
+//! What the operators of a query plan mean, and operators proved to do just that,
+//! written for the Verus verifier.
+//!
+//! These have to be right, because every proof builds on them:
+//!
+//! - `sql` defines which rows each operator of a plan returns.
+//!
+//! Check everything, with the Verus release that `vstd` in `Cargo.toml` belongs to:
+//!
+//! ```sh
+//! cargo verus focus -p sql-semantics -- --no-cheating
+//! ```
+//!
+//! A plain Rust build leaves out all definitions and proofs, and the modules and
+//! imports only they use are marked `#[cfg(verus_only)]`.
+
+// Without the proofs, the parameters, variables and fields only they use are left
+// over, and Verus writes `Pair { left }` out as `Pair { left: left }`.
+// It cannot read `if let .. && ..` yet, so those are nested. What a loop has done so far is
+// said by its index, and Verus knows more about a `Vec` than about a slice. It does not know
+// `div_ceil`.
+#![cfg_attr(
+    not(verus_only),
+    allow(
+        unused_variables,
+        dead_code,
+        unused_braces,
+        non_shorthand_field_patterns,
+        clippy::collapsible_if,
+        clippy::manual_div_ceil,
+        clippy::needless_range_loop,
+        clippy::ptr_arg,
+        clippy::too_many_arguments
+    )
+)]
+
+/// The body of a function Verus trusts and does not read.
+#[cfg(not(verus_only))]
+macro_rules! trusted_body {
+    ($body:expr) => {
+        $body
+    };
+}
+#[cfg(verus_only)]
+macro_rules! trusted_body {
+    ($body:expr) => {
+        unimplemented!()
+    };
+}
+
+pub mod sql;
+#[cfg(test)]
+mod test_values;
