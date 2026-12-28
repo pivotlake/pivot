@@ -446,6 +446,12 @@ pub trait BoundTable: Any + Debug + Send + Sync {
         false
     }
 
+    /// Whether the planner may move filters into the scan of this table. If not, they stay
+    /// in a filter above it.
+    fn supports_filter_pushdown(&self) -> bool {
+        true
+    }
+
     /// Build a dispatch scan spec that reads this table.
     ///
     /// `dynamic_filters` are logical single-column predicates whose constants are
@@ -626,6 +632,10 @@ impl DuckDBTable for DuckDBTableAdapter {
 
     fn supports_late_materialization(&self) -> bool {
         self.table.supports_late_materialization()
+    }
+
+    fn supports_filter_pushdown(&self) -> bool {
+        self.table.supports_filter_pushdown()
     }
 
     fn pushdown_filter(

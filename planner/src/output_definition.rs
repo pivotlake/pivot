@@ -8,7 +8,7 @@
 //! An operator or expression without a definition is an error. Of a value of a type like
 //! `VARIANT`, the definition only says where it goes, and which of its paths are read.
 
-use crate::catalog::BoundTable;
+use crate::catalog::{self, BoundTable, CatalogTransaction, Column, TableReference};
 use crate::compile;
 use crate::expression::Expression;
 use crate::operator::{Limit, OrderByDirection, OrderByNode, Projection};
@@ -29,6 +29,12 @@ pub enum Error {
     TooManyRows(usize),
     #[error(transparent)]
     ExpressionType(#[from] compile::Error),
+    #[error("the table {}.{} does not exist anymore", .0.schema, .0.table)]
+    MissingTable(TableReference),
+    #[error("the columns of the table {}.{} changed", .0.schema, .0.table)]
+    OtherColumns(TableReference),
+    #[error(transparent)]
+    Catalog(#[from] catalog::Error),
 }
 
 /// The rows a plan returns.
@@ -39,27 +45,83 @@ pub struct OutputDefinition {
     pub module: String,
     /// The tables of the plan, in the order in which the definition takes them. A table
     /// that the plan scans twice is here twice, as each scan has its own filters.
-    pub tables: Vec<Box<dyn BoundTable>>,
-    /// The constants of the plan. The definition takes them as an argument, so it does
-    /// not depend on them.
+    pub tables: Vec<ScannedTable>,
+    /// The types of the statement's parameters. The definition takes the value of each as a
+    /// constant.
+    pub parameter_types: Vec<Type>,
+    /// The constants of the plan, which the definition takes after the parameters. It takes
+    /// them as an argument, so it does not depend on them.
     pub constants: Vec<Scalar<ArrayRef>>,
     /// The functions of pivot that the definition takes as an argument, because it does not
     /// spell out what they return. Each is a call whose columns are the arguments.
     pub functions: Vec<Expression>,
     /// Whether the rows have to arrive in the order in which the plan returns them.
     pub is_ordered: bool,
+    /// The name and type of each column that the plan returns.
+    pub columns: Vec<Column>,
+}
+
+/// A table that a plan scans.
+#[derive(Debug)]
+pub struct ScannedTable {
+    pub table: Box<dyn BoundTable>,
+    /// Conditions on the columns of the table, which can have parameters. The plan does not
+    /// use a row that fails one of them, so a scan can leave it out.
+    pub conditions: Vec<Expression>,
+}
+
+impl OutputDefinition {
+    /// Binds each table again, as it is in `transaction`, for a run in which the parameters
+    /// have the values `arguments`.
+    pub fn bind_tables(
+        &self,
+        transaction: &dyn CatalogTransaction,
+        arguments: &[Scalar<ArrayRef>],
+    ) -> Result<Vec<Box<dyn BoundTable>>, Error> {
+        let tables = self.tables.iter();
+        tables
+            .map(|scanned| scanned.bind(transaction, arguments))
+            .collect()
+    }
+}
+
+impl ScannedTable {
+    fn bind(
+        &self,
+        transaction: &dyn CatalogTransaction,
+        arguments: &[Scalar<ArrayRef>],
+    ) -> Result<Box<dyn BoundTable>, Error> {
+        let reference = self.table.table_reference();
+        let Some(mut table) = transaction.bind_table(&reference)? else {
+            return Err(Error::MissingTable(reference));
+        };
+        if table.columns() != self.table.columns() {
+            return Err(Error::OtherColumns(reference));
+        }
+        for condition in &self.conditions {
+            let mut condition = condition.clone();
+            condition.visit_leaves_mut(&mut |leaf| {
+                if let Expression::Parameter(parameter) = leaf {
+                    *leaf = Expression::Constant(arguments[parameter.index].clone());
+                }
+            });
+            table.pushdown_filter(condition)?;
+        }
+        Ok(table)
+    }
 }
 
 /// What the walk over a plan finds out about its tables and constants.
 #[derive(Default)]
 pub(crate) struct DefinitionParameters {
-    tables: Vec<Box<dyn BoundTable>>,
+    tables: Vec<ScannedTable>,
     /// What is known about each row of a table.
     row_facts: Vec<String>,
     /// What is known about the types of the columns of a table.
     table_type_facts: Vec<String>,
     constant_facts: Vec<String>,
     constant_type_facts: Vec<String>,
+    parameter_types: Vec<Type>,
     constants: Vec<Scalar<ArrayRef>>,
     function_facts: Vec<String>,
     functions: Vec<Expression>,
@@ -86,6 +148,31 @@ enum Step {
 }
 
 impl DefinitionParameters {
+    /// Starts with a constant for each parameter of the statement. Unlike a constant of the
+    /// plan, it can be NULL.
+    fn with_parameters(parameter_types: &[Type]) -> Self {
+        let mut parameters = Self {
+            parameter_types: parameter_types.to_vec(),
+            ..Self::default()
+        };
+        for (i, parameter_type) in parameter_types.iter().enumerate() {
+            parameters.add_constant_type(i, parameter_type);
+        }
+        parameters
+    }
+
+    fn add_constant_type(&mut self, index: usize, value_type: &Type) {
+        self.constant_facts
+            .extend(define_type("constants", index, value_type));
+        self.constant_type_facts
+            .push(define_column_type(&format!("types[{index}]"), value_type));
+    }
+
+    /// How the definition names the value of a parameter of the statement.
+    pub(crate) fn name_argument(&self, index: usize) -> String {
+        format!("constants[{index}]")
+    }
+
     /// Makes the rows of `table` an argument of the definition. `row_facts` hold for each
     /// `row` of it, and `type_facts` for the `types` of its columns. Returns how the
     /// definition names the rows.
@@ -102,8 +189,17 @@ impl DefinitionParameters {
         };
         self.row_facts.push(write(row_facts));
         self.table_type_facts.push(write(type_facts));
-        self.tables.push(table);
+        self.tables.push(ScannedTable {
+            table,
+            conditions: Vec::new(),
+        });
         format!("tables[{index}]")
+    }
+
+    /// Notes that only the rows which pass `conditions` are used of the table added last.
+    fn add_scan_conditions(&mut self, conditions: Vec<Expression>) {
+        let scanned = self.tables.last_mut().expect("a scan adds its table");
+        scanned.conditions.extend(conditions);
     }
 
     /// Makes `value`, which is not NULL, an argument of the definition. Returns how the
@@ -114,15 +210,16 @@ impl DefinitionParameters {
             Some(value_type),
             "a constant is held as its own type"
         );
-        let index = self.constants.len();
+        let index = self.count_constants();
         let name = format!("constants[{index}]");
-        self.constant_facts
-            .extend(define_type("constants", index, value_type));
+        self.add_constant_type(index, value_type);
         self.constant_facts.push(format!("{name} != Value::Null"));
-        self.constant_type_facts
-            .push(define_column_type(&format!("types[{index}]"), value_type));
         self.constants.push(value.clone());
         name
+    }
+
+    fn count_constants(&self) -> usize {
+        self.parameter_types.len() + self.constants.len()
     }
 
     /// Makes a number of rows an argument of the definition.
@@ -231,7 +328,7 @@ impl DefinitionParameters {
 
 impl Plan {
     pub fn define_output(&self) -> Result<OutputDefinition, Error> {
-        let mut parameters = DefinitionParameters::default();
+        let mut parameters = DefinitionParameters::with_parameters(&self.parameter_types);
         let is_ordered = self.root.has_ordered_output();
         let output = if is_ordered {
             let answers = self.root.define_answers(&mut parameters)?;
@@ -266,10 +363,10 @@ impl Plan {
                 )
             }
         };
-        let mut constant_facts = vec![format!("constants.len() == {}", parameters.constants.len())];
+        let constant_count = parameters.count_constants();
+        let mut constant_facts = vec![format!("constants.len() == {constant_count}")];
         constant_facts.append(&mut parameters.constant_facts);
-        let mut constant_type_facts =
-            vec![format!("types.len() == {}", parameters.constants.len())];
+        let mut constant_type_facts = vec![format!("types.len() == {constant_count}")];
         constant_type_facts.append(&mut parameters.constant_type_facts);
         let mut function_facts = vec![format!("functions.len() == {}", parameters.functions.len())];
         function_facts.append(&mut parameters.function_facts);
@@ -337,9 +434,11 @@ pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {{
         Ok(OutputDefinition {
             module,
             tables: parameters.tables,
+            parameter_types: parameters.parameter_types,
             constants: parameters.constants,
             functions: parameters.functions,
             is_ordered,
+            columns: self.output_columns()?,
         })
     }
 }
@@ -357,6 +456,21 @@ pub open spec fn {name}(
 }}",
         indent(output)
     )
+}
+
+impl Plan {
+    fn output_columns(&self) -> Result<Vec<Column>, Error> {
+        let types = self.root.output_types()?;
+        assert_eq!(
+            types.len(),
+            self.output_names.len(),
+            "each column has a name"
+        );
+        let columns = self.output_names.iter().cloned().zip(types);
+        Ok(columns
+            .map(|(name, col_type)| Column { name, col_type })
+            .collect())
+    }
 }
 
 impl PlanNode {
@@ -453,8 +567,11 @@ impl PlanNode {
                 Ok(parameters.add_choice_of_ordered_rows(answers))
             }
             Operator::Filter(filter) => {
-                let input = self.inputs[0].define_output(parameters)?;
-                filter.define_output(input, parameters)
+                let rows = self.inputs[0].define_output(parameters)?;
+                if let Operator::Input(input) = &self.inputs[0].operator {
+                    parameters.add_scan_conditions(input.find_table_conditions(&filter.conditions));
+                }
+                filter.define_output(rows, parameters)
             }
             Operator::Projection(projection) => {
                 let late_columns = self.inputs[0].find_late_columns(parameters)?;

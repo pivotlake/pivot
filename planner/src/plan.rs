@@ -461,6 +461,9 @@ pub struct Plan {
     /// DuckDB embedded query-dependent state while optimizing this statement,
     /// so a later execution must plan it again.
     pub requires_rebind: bool,
+    /// The types of the statement's parameters, in order. A plan with parameters can be
+    /// defined (see [`Plan::define_output`]), but not compiled.
+    pub parameter_types: Vec<Type>,
 }
 
 impl Plan {

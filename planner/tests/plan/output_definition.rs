@@ -4,7 +4,8 @@ use super::common::*;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{
-    ArrayRef, Date32Array, Decimal64Array, Float64Array, Int64Array, StringArray, StringViewArray,
+    ArrayRef, Date32Array, Decimal64Array, Float64Array, Int32Array, Int64Array, StringArray,
+    StringViewArray,
 };
 use insta::assert_snapshot;
 use parquet_variant_compute::json_to_variant;
@@ -523,6 +524,73 @@ fn defines_columns_that_are_read_late_as_read_by_the_scan(mut testing_planner: T
         "project(tables[0],seq![Expression::Column(0),Expression::Column(1),\
         Expression::Column(0),Expression::Column(1),"
     ));
+}
+
+#[rstest]
+fn takes_the_arguments_of_a_function_as_the_first_constants(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT name FROM example_table WHERE name <> 'bob' AND b > ? AND b < $2 + 1";
+    let plan = testing_planner.plan_function(sql, &["BIGINT", "INTEGER"]);
+
+    let definition = plan.unwrap().define_output().unwrap();
+
+    assert_eq!(definition.parameter_types, [Type::Int64, Type::Int32]);
+    let module: String = definition.module.split_whitespace().collect();
+    assert!(module.contains("types[0]==Type::Int64&&&types[1]==Type::Int32&&&types[2]=="));
+    assert!(module.contains("right:Box::new(Expression::Constant(constants[0]))"));
+    // An argument can be NULL, but a constant of the query is not.
+    assert!(!module.contains("constants[1]!=Value::Null"));
+    assert!(module.contains("constants[2]!=Value::Null"));
+    let conditions = definition.tables[0].conditions.iter();
+    let conditions: Vec<String> = conditions.map(ToString::to_string).collect();
+    assert_eq!(
+        conditions,
+        [
+            "cast(#1:Int32 as Int64) > $1:Int64 -> Boolean",
+            "#1:Int32 < ($2:Int32 + 1:Int32) -> Boolean",
+            "#3:Utf8 <> bob:Utf8View -> Boolean"
+        ]
+    );
+}
+
+#[rstest]
+fn defines_a_function_the_same_while_its_table_grows(mut testing_planner: TestingPlanner) {
+    let mut define = |row_count: i32| {
+        let column: ArrayRef = Arc::new(Int32Array::from_iter_values(0..row_count));
+        testing_planner.add_table("growing", &[("id", Type::Int32, column)]);
+        let sql = "SELECT count(*) FROM growing JOIN example_table ON id = a WHERE b = ?";
+        let plan = testing_planner.plan_function(sql, &["INTEGER"]).unwrap();
+        plan.define_output().unwrap().module
+    };
+
+    let of_a_small_table = define(1);
+    let of_a_large_table = define(100_000);
+
+    assert_eq!(of_a_small_table, of_a_large_table);
+}
+
+#[rstest]
+#[case(
+    "SELECT a FROM example_table WHERE a = ? AND b = ?",
+    "has 2 parameters"
+)]
+#[case("SELECT a FROM example_table", "has 0 parameters")]
+#[case("SELECT a FROM example_table WHERE a = $a", "and not as $a")]
+#[case("SELECT a FROM example_table WHERE a = $2", "parameter 2 has no type")]
+#[case("DELETE FROM example_table WHERE a = ?", "only a SELECT")]
+#[case(
+    "SELECT a FROM example_table WHERE a = ? AND CAST(now() AS DATE) > '2020-01-01'",
+    "cannot call now()"
+)]
+fn refuses_a_function_whose_sql_does_not_fit(
+    mut testing_planner: TestingPlanner,
+    #[case] sql: &str,
+    #[case] reason: &str,
+) {
+    let error = testing_planner
+        .plan_function(sql, &["INTEGER"])
+        .unwrap_err();
+
+    assert!(error.to_string().contains(reason), "{error}");
 }
 
 #[rstest]

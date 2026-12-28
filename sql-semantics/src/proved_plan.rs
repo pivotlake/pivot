@@ -4,13 +4,13 @@
 
 use crate::pipeline::chain::BoxedChain;
 use crate::sql::function::PivotFunction;
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, Scalar};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use parquet_engine::{ParquetTable, load_scanned_row_groups};
 use planner::Plan;
-use planner::catalog::{self, TableReference};
+use planner::catalog::{self, BoundTable, TableReference};
 use planner::compile::stamp_output_names;
 use planner::output_definition::{self, OutputDefinition};
 use planner::types::{Type, physical_arrow_type};
@@ -39,12 +39,12 @@ pub enum Error {
 pub struct ProvedPlan {
     /// The module the proof is about, as pivot wrote it for the plan.
     pub output_definition: &'static str,
-    /// Creates the chain for a batch with one row, which holds the constants, and for the
-    /// tables and functions that the definition takes.
     pub create_chain: CreateChain,
 }
 
-type CreateChain = fn(
+/// Creates a chain for a batch with one row, which holds the constants, and for the tables
+/// and functions that a definition takes.
+pub type CreateChain = fn(
     &DataFlowDispatcher,
     &RecordBatch,
     &[Arc<ParquetTable>],
@@ -59,52 +59,70 @@ impl ProvedPlan {
         plan: &Plan,
         dispatcher: &DataFlowDispatcher,
     ) -> Result<RecordBatchOperatorSpec, Error> {
-        let OutputDefinition {
-            module,
-            tables,
-            constants,
-            functions,
-            is_ordered,
-        } = plan.define_output()?;
-        if module != self.output_definition {
+        let definition = plan.define_output()?;
+        if definition.module != self.output_definition {
             return Err(Error::OtherOutput);
         }
-        let tables = tables
-            .iter()
-            .map(|table| {
-                let row_groups = load_scanned_row_groups(table.as_ref())?
-                    .ok_or_else(|| Error::NotParquet(table.table_reference()))?;
-                let mut deleted_rows = row_groups
-                    .row_groups()
-                    .iter()
-                    .map(|row_group| &row_group.deleted_rows);
-                if deleted_rows.any(Option::is_some) {
-                    return Err(Error::DeletedRows(table.table_reference()));
-                }
-                Ok(row_groups)
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let constants = constants.into_iter().map(|constant| constant.into_inner());
+        let tables = definition.tables.iter();
+        let tables: Vec<_> = tables.map(|scanned| scanned.table.clone_box()).collect();
+        let proved_query = ProvedQuery {
+            definition,
+            create_chain: self.create_chain,
+        };
+        proved_query.create_chain_for(&tables, &[], dispatcher)
+    }
+}
+
+/// A query and a chain that Verus proved to return its rows.
+pub struct ProvedQuery {
+    pub definition: OutputDefinition,
+    pub create_chain: CreateChain,
+}
+
+impl ProvedQuery {
+    /// The chain for `tables`, which are the ones of the definition, and for the values
+    /// `arguments` of the query's parameters. It reads the row groups that `tables` select.
+    pub fn create_chain_for(
+        &self,
+        tables: &[Box<dyn BoundTable>],
+        arguments: &[Scalar<ArrayRef>],
+        dispatcher: &DataFlowDispatcher,
+    ) -> Result<RecordBatchOperatorSpec, Error> {
+        let definition = &self.definition;
+        let tables = tables.iter().map(|table| load_row_groups(table.as_ref()));
+        let tables = tables.collect::<Result<Vec<_>, _>>()?;
+        let constants = arguments.iter().chain(&definition.constants);
+        let constants = constants.map(|constant| constant.clone().into_inner());
         let constants = create_row(constants.collect())?;
+        let functions = definition.functions.iter().map(PivotFunction::compile);
         let functions = functions
-            .iter()
-            .map(PivotFunction::compile)
             .collect::<Result<Vec<_>, _>>()
             .map_err(output_definition::Error::from)?;
         let chain = (self.create_chain)(dispatcher, &constants, &tables, &functions);
-        let types = plan
-            .root
-            .output_types()
-            .map_err(output_definition::Error::from)?;
         let batches = RecordBatchOperatorSpec::from_spec(chain);
-        let batches = if is_ordered {
+        let batches = if definition.is_ordered {
             batches.keep_order()
         } else {
             batches
         };
-        let batches = cast_columns(batches, &types);
-        Ok(stamp_output_names(batches, &plan.output_names))
+        let columns = definition.columns.iter().cloned();
+        let (names, types): (Vec<_>, Vec<_>) =
+            columns.map(|column| (column.name, column.col_type)).unzip();
+        Ok(stamp_output_names(cast_columns(batches, &types), &names))
     }
+}
+
+fn load_row_groups(table: &dyn BoundTable) -> Result<Arc<ParquetTable>, Error> {
+    let row_groups = load_scanned_row_groups(table)?
+        .ok_or_else(|| Error::NotParquet(table.table_reference()))?;
+    let mut deleted_rows = row_groups
+        .row_groups()
+        .iter()
+        .map(|row_group| &row_group.deleted_rows);
+    if deleted_rows.any(Option::is_some) {
+        return Err(Error::DeletedRows(table.table_reference()));
+    }
+    Ok(row_groups)
 }
 
 /// Gives the columns of all batches the types that the plan returns them as. The
@@ -141,7 +159,7 @@ fn cast_columns(batches: RecordBatchOperatorSpec, types: &[Type]) -> RecordBatch
 fn create_row(columns: Vec<ArrayRef>) -> Result<RecordBatch, ArrowError> {
     let fields: Vec<Field> = columns
         .iter()
-        .map(|column| Field::new("constant", column.data_type().clone(), false))
+        .map(|column| Field::new("constant", column.data_type().clone(), true))
         .collect();
     let options = RecordBatchOptions::new().with_row_count(Some(1));
     RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), columns, &options)

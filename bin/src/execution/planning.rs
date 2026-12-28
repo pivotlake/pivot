@@ -256,6 +256,7 @@ mod tests {
             },
             output_names: Vec::new(),
             requires_rebind: false,
+            parameter_types: Vec::new(),
         })
     }
 
@@ -343,6 +344,7 @@ mod tests {
             },
             output_names: Vec::new(),
             requires_rebind: false,
+            parameter_types: Vec::new(),
         });
         let cache = PlanCache::new(2);
         cache.insert("SELECT * FROM analytics.events".to_string(), cached);

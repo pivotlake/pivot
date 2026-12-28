@@ -71,6 +71,7 @@ struct ExpressionList {
 
 std::unique_ptr<DuckPlannerContext> new_context(rust::Box<CatalogContext> catalog);
 ExtractPlanResult extract_plan(DuckPlannerContext &ctx, rust::Str query,
+                               rust::Slice<const rust::String> parameter_type_names,
                                const TransactionContext &transaction);
 
 const LogicalOperator &plan_root(const PlanHandle &plan);
@@ -312,6 +313,7 @@ const LogicalType &expr_return_type(const Expression &expr);
 bool expr_has_alias(const Expression &expr);
 rust::String expr_alias(const Expression &expr);
 
+size_t expr_parameter_index(const Expression &expr);
 const Value &expr_constant(const Expression &expr);
 
 // ---- LogicalType ----

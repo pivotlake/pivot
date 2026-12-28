@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 /// The tables of a test, by name.
 #[derive(Debug)]
-pub struct TestCatalog(HashMap<String, Box<dyn BoundTable>>);
+pub struct TestCatalog(pub HashMap<String, Box<dyn BoundTable>>);
 
 impl CatalogTransaction for TestCatalog {
     fn does_schema_exist(&self, _datastore: &str, schema: &str) -> CatalogResult<bool> {
@@ -40,6 +40,16 @@ pub fn plan(
     tables: &[(&str, &RecordBatch)],
     sql: &str,
 ) -> (Vec<TempDir>, Arc<TestCatalog>, Plan) {
+    let (directories, tables) = write_tables(dispatch, tables);
+    let (catalog, plan) = plan_over(tables, sql);
+    (directories, catalog, plan)
+}
+
+/// Writes a file for each table, which is given by its name and rows.
+pub fn write_tables(
+    dispatch: &Dispatch,
+    tables: &[(&str, &RecordBatch)],
+) -> (Vec<TempDir>, HashMap<String, Box<dyn BoundTable>>) {
     let mut directories = Vec::new();
     let mut bound_tables = HashMap::new();
     for (name, rows) in tables {
@@ -53,8 +63,12 @@ pub fn plan(
         bound_tables.insert(name.to_string(), table.unwrap());
         directories.push(directory);
     }
-    let (catalog, plan) = plan_over(bound_tables, sql);
-    (directories, catalog, plan)
+    (directories, bound_tables)
+}
+
+pub fn create_planner() -> Planner {
+    let datastore = DEFAULT_DATASTORE_NAME.to_string();
+    Planner::from_datastore_names(vec![datastore.clone()], datastore).unwrap()
 }
 
 /// Plans `sql` over `tables`, which are given by their names.
@@ -62,10 +76,8 @@ pub fn plan_over(
     tables: HashMap<String, Box<dyn BoundTable>>,
     sql: &str,
 ) -> (Arc<TestCatalog>, Plan) {
-    let datastore = DEFAULT_DATASTORE_NAME.to_string();
-    let mut planner = Planner::from_datastore_names(vec![datastore.clone()], datastore).unwrap();
     let catalog = Arc::new(TestCatalog(tables));
-    let plan = planner.plan(sql, catalog.clone()).unwrap();
+    let plan = create_planner().plan(sql, catalog.clone()).unwrap();
     (catalog, plan)
 }
 

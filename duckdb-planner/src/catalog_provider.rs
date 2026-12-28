@@ -40,6 +40,12 @@ pub trait DuckDBTable: Any {
         false
     }
 
+    /// Whether DuckDB may move filters into this table's scan. If not, they stay in a filter
+    /// above it.
+    fn supports_filter_pushdown(&self) -> bool {
+        true
+    }
+
     /// Called from DuckDB's `pushdown_complex_filter` hook with a borrowed
     /// handle to the current scan-local filter expression. The implementor reads
     /// the handle (translating it however it likes) to decide eligibility.
@@ -301,6 +307,14 @@ pub(crate) fn table_estimate_row_count(table: &OptionalTableWrapper) -> ffi::Car
 
 /// Whether the currently bound table implements the materialization half of
 /// DuckDB's late-materialization rewrite.
+pub(crate) fn table_supports_filter_pushdown(table: &OptionalTableWrapper) -> bool {
+    table
+        .table
+        .as_ref()
+        .expect("supports_filter_pushdown called on unbound table")
+        .supports_filter_pushdown()
+}
+
 pub(crate) fn table_supports_late_materialization(table: &OptionalTableWrapper) -> bool {
     table
         .table

@@ -145,6 +145,20 @@ impl Input {
         Ok(write_call("project", &[table, columns]))
     }
 
+    /// The `conditions` on the columns that the scan returns, as conditions on the columns of
+    /// its table.
+    pub(crate) fn find_table_conditions(&self, conditions: &[Expression]) -> Vec<Expression> {
+        let mut conditions = conditions.to_vec();
+        for condition in &mut conditions {
+            condition.visit_leaves_mut(&mut |leaf| {
+                if let Expression::Ref(column) = leaf {
+                    *leaf = self.columns[column.column_idx].clone();
+                }
+            });
+        }
+        conditions
+    }
+
     /// Emit a NULL column for each placeholder among `columns`.
     ///
     /// When a query needs no column of the table (`SELECT count(*)`, or an

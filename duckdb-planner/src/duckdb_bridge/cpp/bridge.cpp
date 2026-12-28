@@ -47,11 +47,17 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
@@ -73,6 +79,7 @@
 // nlohmann/json is used only to parse DuckDB's own exception text (which DuckDB
 // emits as JSON); the C++/Rust bridge itself no longer serializes anything.
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -277,12 +284,81 @@ PlanHandle::~PlanHandle() {
 	}
 }
 
+static BridgeLogicalType bridge_logical_type(const duckdb::LogicalType &type);
+
+// Which parameter this is, counted from 0. DuckDB names `?` by its place in the
+// statement, counted from 1, and `$1` by its number.
+static size_t parameter_index(const duckdb::Identifier &identifier) {
+	auto &name = identifier.GetIdentifierName();
+	bool is_number = !name.empty() && name.size() < 10 &&
+	                 std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; });
+	if (!is_number || name == "0") {
+		throw duckdb::BinderException("a parameter is written as ? or as $1, and not as $%s", name);
+	}
+	return std::stoul(name) - 1;
+}
+
+// Casts each parameter in `expr` to its declared type, and marks it in `is_cast`.
+// Without the cast, the binder gives a parameter the type of what it is compared with.
+static void cast_parameters(duckdb::unique_ptr<duckdb::ParsedExpression> &expr,
+                            const duckdb::vector<duckdb::LogicalType> &types, std::vector<bool> &is_cast) {
+	auto visit = [&](duckdb::unique_ptr<duckdb::ParsedExpression> &child) {
+		cast_parameters(child, types, is_cast);
+	};
+	if (expr->GetExpressionClass() == duckdb::ExpressionClass::PARAMETER) {
+		auto index = parameter_index(expr->Cast<duckdb::ParameterExpression>().Identifier());
+		if (index >= types.size()) {
+			throw duckdb::BinderException("parameter %d has no type: %d are declared", index + 1, types.size());
+		}
+		expr = duckdb::make_uniq<duckdb::CastExpression>(types[index], std::move(expr));
+		is_cast[index] = true;
+		return;
+	}
+	if (expr->GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY) {
+		auto &subquery = expr->Cast<duckdb::SubqueryExpression>();
+		duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(*subquery.SubqueryMutable()->node, visit);
+	}
+	duckdb::ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+}
+
+// Gives the parameters of `statement` the types that are declared for them, in
+// the order of the parameters, and returns the types. Every declared parameter
+// has to be used.
+static duckdb::vector<duckdb::LogicalType> declare_parameters(duckdb::ClientContext &context,
+                                                              duckdb::SQLStatement &statement,
+                                                              rust::Slice<const rust::String> type_names) {
+	duckdb::vector<duckdb::LogicalType> types;
+	if (statement.named_param_map.size() != type_names.size()) {
+		throw duckdb::BinderException("the statement has %d parameters, and the types of %d are declared",
+		                              statement.named_param_map.size(), type_names.size());
+	}
+	if (type_names.empty()) {
+		return types;
+	}
+	if (statement.type != duckdb::StatementType::SELECT_STATEMENT) {
+		throw duckdb::BinderException("only a SELECT can have parameters");
+	}
+	for (auto &type_name : type_names) {
+		types.push_back(duckdb::TransformStringToLogicalType(std::string(type_name), context));
+	}
+	std::vector<bool> is_cast(types.size());
+	duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    *statement.Cast<duckdb::SelectStatement>().node,
+	    [&](duckdb::unique_ptr<duckdb::ParsedExpression> &expr) { cast_parameters(expr, types, is_cast); });
+	if (!std::all_of(is_cast.begin(), is_cast.end(), [](bool cast) { return cast; })) {
+		throw duckdb::BinderException("a parameter is in a place where no parameter can be");
+	}
+	return types;
+}
+
 // Binds and optimizes one statement into a logical plan, additionally returning
 // the binder-resolved result column names (in select order) via `result_names`.
 // The binder, optimizer and resolver steps are all public API, so the plan and
 // the names are produced here without executing anything.
 static duckdb::unique_ptr<duckdb::LogicalOperator>
 extract_plan_with_names(duckdb::Connection &con, const std::string &query,
+                        rust::Slice<const rust::String> parameter_type_names,
+                        duckdb::vector<duckdb::LogicalType> &parameter_types,
                         duckdb::vector<std::string> &result_names, bool &requires_rebind) {
 	auto statements = con.ExtractStatements(query);
 	if (statements.size() != 1) {
@@ -291,6 +367,7 @@ extract_plan_with_names(duckdb::Connection &con, const std::string &query,
 	auto &context = *con.context;
 	duckdb::unique_ptr<duckdb::LogicalOperator> plan;
 	context.RunFunctionInTransaction([&]() {
+		parameter_types = declare_parameters(context, *statements[0], parameter_type_names);
 		duckdb::Planner planner(context);
 		planner.CreatePlan(std::move(statements[0]));
 		// The binder resolves the client-facing result column names before
@@ -327,8 +404,10 @@ struct CurrentTransactionScope {
 };
 
 ExtractPlanResult extract_plan(DuckPlannerContext &ctx, rust::Str query,
+                               rust::Slice<const rust::String> parameter_type_names,
                                const TransactionContext &transaction) {
 	duckdb::unique_ptr<duckdb::LogicalOperator> plan;
+	duckdb::vector<duckdb::LogicalType> parameter_types;
 	duckdb::vector<std::string> name_list;
 	bool requires_rebind = false;
 	std::optional<ExtractPlanResult> error;
@@ -338,7 +417,8 @@ ExtractPlanResult extract_plan(DuckPlannerContext &ctx, rust::Str query,
 		std::string query_str(query.data(), query.size());
 		// The result column names DuckDB would hand a client, in select order
 		// (e.g. `["hour", "count_star()"]` for `SELECT f(t) AS hour, COUNT(*)`).
-		plan = extract_plan_with_names(ctx.con, query_str, name_list, requires_rebind);
+		plan = extract_plan_with_names(ctx.con, query_str, parameter_type_names, parameter_types, name_list,
+		                               requires_rebind);
 		// Rewrite DuckDB's column *bindings* (table_index, column_index) into
 		// positional BoundReference indices against each operator's actual child
 		// output. This is the standard resolution DuckDB runs before execution;
@@ -368,6 +448,9 @@ ExtractPlanResult extract_plan(DuckPlannerContext &ctx, rust::Str query,
 	handle->ctx = &ctx;
 	result.plan = std::move(handle);
 	result.requires_rebind = requires_rebind;
+	for (auto &type : parameter_types) {
+		result.parameter_types.push_back(bridge_logical_type(type));
+	}
 	for (auto &name : name_list) {
 		result.output_names.push_back(rust::String::lossy(name));
 	}
@@ -1521,6 +1604,10 @@ bool expr_has_alias(const Expression &expr) {
 
 rust::String expr_alias(const Expression &expr) {
 	return rust::String::lossy(expr.GetAlias().GetIdentifierName());
+}
+
+size_t expr_parameter_index(const Expression &expr) {
+	return parameter_index(as_expr<duckdb::BoundParameterExpression>(expr).Identifier());
 }
 
 const Value &expr_constant(const Expression &expr) {
