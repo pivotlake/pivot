@@ -14,6 +14,7 @@ pub mod key_counts;
 pub mod latency_over_time;
 pub mod locate_rows;
 pub mod log_counts;
+pub mod many_at_once;
 pub mod number_sources;
 #[cfg(verus_only)]
 pub mod partial_results;

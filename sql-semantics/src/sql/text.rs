@@ -21,11 +21,15 @@ pub open spec fn has_text(text: Value, place: TextPlace, searched: Value) -> Val
             match place {
                 TextPlace::Start => is_at(text, 0, searched),
                 TextPlace::End => is_at(text, text.len() - searched.len(), searched),
-                TextPlace::Anywhere => exists|start: int| #[trigger] is_at(text, start, searched),
+                TextPlace::Anywhere => is_part_of(searched, text),
             },
         ),
         _ => arbitrary(),
     }
+}
+
+pub open spec fn is_part_of(searched: Seq<u8>, text: Seq<u8>) -> bool {
+    exists|start: int| #[trigger] is_at(text, start, searched)
 }
 
 pub open spec fn is_at(text: Seq<u8>, start: int, searched: Seq<u8>) -> bool {
