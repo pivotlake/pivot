@@ -1,4 +1,4 @@
-//! Instructions of the processor that work on several values at once.
+//! Instructions of the processor that work on several values at once, or load them ahead of time.
 //!
 //! - `neon` has those of aarch64 and `avx2` those of x86_64, each under the name that it has in
 //!   `core::arch`. Pivot only starts on a processor that has them. `avx512` has those that only
@@ -8,6 +8,7 @@
 //!   floats, which is not how SQL does. `set_bits` proves how many bits are set.
 //! - `marked_rows` turns the result of comparing eight values into the numbers of their rows. It is
 //!   proved, and works with both.
+//! - `prefetch` loads a value into the cache before it is needed.
 
 #[macro_use]
 #[cfg_attr(verus_only, verus::trusted)]
@@ -27,5 +28,7 @@ pub mod marked_rows;
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod neon;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod prefetch;
 #[cfg(verus_only)]
 pub mod set_bits;
