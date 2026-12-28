@@ -10,7 +10,8 @@
 //! - `operator` says what an operator of dispatch has to do to be proved. `collected_items` is
 //!   for an operator that uses another one.
 //! - `new_column` writes the columns of a new batch.
-//! - `ring_memory` has lists that an operator keeps in pivot's own memory.
+//! - `ring_memory` says what dispatch promises about pivot's own memory, where an operator keeps
+//!   its values.
 //! - `chain` says what dispatch promises about running a chain of operators on several
 //!   workers: which worker runs which operator. `channels` says where the items between two
 //!   operators go.

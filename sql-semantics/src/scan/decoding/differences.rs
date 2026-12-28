@@ -1,7 +1,9 @@
 //! Reads the numbers of a page that has the differences between them.
 
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 use crate::scan::decoding::packed_numbers::read_long_packed_number;
 use crate::scan::decoding::varints::{read_signed_varint, read_varint, skip_bytes};
 #[cfg(verus_only)]
@@ -12,6 +14,7 @@ use crate::scan::delta_encoding::{
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{after, packed_number, unpack};
 use dispatch::UnaryError;
+use dispatch::arrays::SlabColumn;
 #[cfg(verus_only)]
 use vstd::arithmetic::div_mod::lemma_add_mod_noop;
 #[cfg(verus_only)]
@@ -23,12 +26,12 @@ verus! {
 
 pub struct NumbersOfPage {
     /// The bits of each number. A column of smaller integers has only the lowest ones.
-    pub numbers: RingVec<u64>,
+    pub numbers: SlabColumn<u64>,
     /// Where the bytes of the numbers end.
     pub end: usize,
 }
 
-/// Reads the numbers in `bytes`. Fails if there are more than `most`.
+/// Reads the numbers in `bytes`. Fails if there are more than `most`, or than a list has room for.
 pub fn read_numbers_from_differences(
     allocator: &mut SlabAllocator,
     bytes: &[u8],
@@ -36,22 +39,22 @@ pub fn read_numbers_from_differences(
 ) -> (result: Result<NumbersOfPage, UnaryError>)
     ensures
         result matches Ok(read) ==> {
-            &&& numbers_from_differences(bytes@) == Some((read.numbers@, read.end as nat))
-            &&& read.numbers@.len() <= most
+            &&& numbers_from_differences(bytes@) == Some((read.numbers.values(), read.end as nat))
+            &&& read.numbers.values().len() <= most
         },
 {
     let (header, header_len) = read_header(bytes)?;
     if header.count > most as u64 || header.count > u32::MAX as u64 {
         return Err(create_error("a page has more numbers than rows"));
     }
-    let mut numbers = RingVec::new();
+    let mut numbers = create_slab_column(allocator, header.count as usize)?;
     if header.count == 0 {
         proof {
-            assert(numbers@ =~= Seq::empty());
+            assert(numbers.values() =~= Seq::empty());
         }
         return Ok(NumbersOfPage { numbers, end: header_len });
     }
-    numbers.push(allocator, header.first_number as u64);
+    numbers.push(header.first_number as u64);
     let ghost blocks = after(bytes@, header_len as nat);
     let ghost all = differences_in_blocks(
         blocks,
@@ -74,18 +77,19 @@ pub fn read_numbers_from_differences(
         assert(first as u64 == bits_of(first as int)) by {
             bits_of_signed(first);
         }
-        assert(numbers@ =~= add_differences(first as int, Seq::empty()));
+        assert(numbers.values() =~= add_differences(first as int, Seq::empty()));
         assert(all matches Some((differences, _)) ==> Seq::<int>::empty() + differences
             =~= differences);
     }
     while left > 0
         invariant
             left <= u32::MAX,
-            reader.is_valid(numbers@),
+            reader.is_valid(numbers.values()),
             reader.part_len == header.part_len,
             reader.part_count == header.part_count,
             reader.first_number@ == header.first_number,
-            numbers@.len() + left == header.count,
+            numbers.values().len() + left == header.count,
+            numbers.capacity() == header.count,
             ({
                 let rest = differences_in_blocks(
                     reader.bytes@,
@@ -102,7 +106,7 @@ pub fn read_numbers_from_differences(
     {
         let ghost before = reader;
         let ghost left_before = left;
-        let (count, len) = reader.read_block(allocator, &mut numbers, left)?;
+        let (count, len) = reader.read_block(&mut numbers, left)?;
         left -= count;
         let Some(next_end) = end.checked_add(len) else {
             return Err(create_error("a page is longer than it can be"));
@@ -239,20 +243,21 @@ impl DifferenceReader<'_> {
     /// how many bytes the block is.
     fn read_block(
         &mut self,
-        allocator: &mut SlabAllocator,
-        numbers: &mut RingVec<u64>,
+        numbers: &mut SlabColumn<u64>,
         most: usize,
     ) -> (result: Result<(usize, usize), UnaryError>)
         requires
-            old(self).is_valid(old(numbers)@),
+            old(self).is_valid(old(numbers).values()),
             0 < most <= u32::MAX,
+            old(numbers).values().len() + most <= old(numbers).capacity(),
         ensures
             result matches Ok((count, len)) ==> {
                 let part_len = old(self).part_len as nat;
                 let part_count = old(self).part_count as nat;
-                &&& final(self).is_valid(final(numbers)@)
+                &&& final(self).is_valid(final(numbers).values())
                 &&& final(self).has_same_page(*old(self))
-                &&& final(numbers)@.len() == old(numbers)@.len() + count
+                &&& final(numbers).values().len() == old(numbers).values().len() + count
+                &&& final(numbers).capacity() == old(numbers).capacity()
                 &&& 0 < count <= most
                 &&& ({
                     let rest = differences_in_blocks(
@@ -273,7 +278,7 @@ impl DifferenceReader<'_> {
                 })
             },
     {
-        let ghost first_numbers = numbers@;
+        let ghost first_numbers = numbers.values();
         let ghost first_differences = self.differences@;
         let (smallest, smallest_len) = read_signed_varint(self.bytes)?;
         let after_smallest = skip_bytes(self.bytes, smallest_len);
@@ -323,13 +328,15 @@ impl DifferenceReader<'_> {
         }
         while part < self.part_count && left > 0
             invariant
-                self.is_valid(numbers@),
+                self.is_valid(numbers.values()),
                 self.has_same_page(*old(self)),
                 widths.len() == self.part_count,
                 part <= self.part_count,
                 left <= count <= most <= u32::MAX,
                 count <= self.part_len * self.part_count,
-                numbers@.len() + left == first_numbers.len() + count,
+                numbers.values().len() + left == first_numbers.len() + count,
+                numbers.capacity() == old(numbers).capacity(),
+                first_numbers.len() + most <= numbers.capacity(),
                 left == 0 || count - left == part * self.part_len,
                 self.differences@ == first_differences + self.differences@.skip(
                     first_differences.len() as int,
@@ -355,13 +362,7 @@ impl DifferenceReader<'_> {
             let ghost len_before = len;
             let ghost bytes_before = self.bytes@;
             let width = widths[part] as u32;
-            let (count_here, len_here) = self.read_part(
-                allocator,
-                numbers,
-                smallest,
-                width,
-                left,
-            )?;
+            let (count_here, len_here) = self.read_part(numbers, smallest, width, left)?;
             left -= count_here;
             let Some(longer) = len.checked_add(len_here) else {
                 return Err(create_error("a page is longer than it can be"));
@@ -415,21 +416,22 @@ impl DifferenceReader<'_> {
     /// returns how many these were and in how many bytes the part is.
     fn read_part(
         &mut self,
-        allocator: &mut SlabAllocator,
-        numbers: &mut RingVec<u64>,
+        numbers: &mut SlabColumn<u64>,
         smallest: i64,
         width: u32,
         most: usize,
     ) -> (result: Result<(usize, usize), UnaryError>)
         requires
-            old(self).is_valid(old(numbers)@),
+            old(self).is_valid(old(numbers).values()),
             0 < most <= u32::MAX,
+            old(numbers).values().len() + most <= old(numbers).capacity(),
         ensures
             result matches Ok((count, len)) ==> {
                 let start = old(self).differences@.len() as int;
-                &&& final(self).is_valid(final(numbers)@)
+                &&& final(self).is_valid(final(numbers).values())
                 &&& final(self).has_same_page(*old(self))
-                &&& final(numbers)@.len() == old(numbers)@.len() + count
+                &&& final(numbers).values().len() == old(numbers).values().len() + count
+                &&& final(numbers).capacity() == old(numbers).capacity()
                 &&& width <= 64
                 &&& count == smaller_of(old(self).part_len as nat, most as nat)
                 &&& len == old(self).part_len * width / 8
@@ -489,8 +491,10 @@ impl DifferenceReader<'_> {
                 ),
                 packed.len() == count,
                 all == before + packed,
-                numbers@.len() == before.len() + i + 1,
-                numbers@ == add_differences(first_number@, before + packed.take(i as int)),
+                numbers.values().len() == before.len() + i + 1,
+                numbers.capacity() == old(numbers).capacity(),
+                before.len() + 1 + count <= numbers.capacity(),
+                numbers.values() == add_differences(first_number@, before + packed.take(i as int)),
                 last == number_after(first_number@, all, (before.len() + i) as nat),
         {
             proof {
@@ -510,11 +514,11 @@ impl DifferenceReader<'_> {
                 let read = before + packed.take(i as int);
                 let next = before + packed.take(i + 1);
                 assert(next =~= read.push(smallest + number));
-                assert(numbers@.push(last) =~= add_differences(first_number@, next)) by {
+                assert(numbers.values().push(last) =~= add_differences(first_number@, next)) by {
                     assert forall|k: int| 0 <= k <= next.len() implies #[trigger] add_differences(
                         first_number@,
                         next,
-                    )[k] == numbers@.push(last)[k] by {
+                    )[k] == numbers.values().push(last)[k] by {
                         sums_are_equal(next, all, k as nat);
                         if k <= read.len() {
                             sums_are_equal(read, all, k as nat);
@@ -522,7 +526,7 @@ impl DifferenceReader<'_> {
                     }
                 }
             }
-            numbers.push(allocator, last);
+            numbers.push(last);
         }
         let len = self.part_len * width as usize / 8;
         let bytes_left = self.bytes.len();

@@ -23,18 +23,20 @@ use sql_semantics::pipeline::operator::{
     OperatorDefinition, SenderSpec, UnarySpec, all_rows, is_proved, items_sent, items_taken,
     sent_between,
 };
-use sql_semantics::pipeline::ring_memory::{RingArray, SlabAllocator};
+use sql_semantics::pipeline::ring_memory::{SlabAllocator, SlabValues, create_slab_column};
 use sql_semantics::simd::marked_rows::{MarkedRows, list_passing};
 use sql_semantics::sql::operator::{evaluate_each, project};
 use sql_semantics::sql::value::Row;
 use sql_semantics::sql::value::Rows;
 use arrow_array::RecordBatch;
+use dispatch::arrays::SlabColumn;
 use dispatch::{
     Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryError, UnaryFactory, UnaryResult,
 };
 use planner::types::Type;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 
@@ -174,13 +176,14 @@ impl KeepServices {
         self.marked matches Some(marked) ==> marked.is_complete()
     }
 
-    /// The rows in the range, which has a start before its end.
+    /// The rows in the range, which has a start before its end. These are the first of the numbers
+    /// that it returns, and it says how many.
     fn find_positions<'a>(
         &mut self,
         times: &'a Column<'a, Microseconds>,
         rows: Ghost<Seq<Row>>,
         row_count: u32,
-    ) -> (result: Result<RingArray<u32>, UnaryError>)
+    ) -> (result: Result<(SlabColumn<u32>, usize), UnaryError>)
         requires
             old(self).has_complete_marks(),
             old(self).range.start.0 < old(self).range.end.0,
@@ -190,21 +193,27 @@ impl KeepServices {
             final(self).range == old(self).range,
             final(self).history == old(self).history,
             result is Ok ==> final(self).has_complete_marks(),
-            result matches Ok(positions) ==> are_passing_positions(
-                positions@,
-                rows@,
-                |row: Row| old(self).range.contains_row(row),
-                rows@.len() as int,
-            ),
+            result matches Ok((positions, count)) ==> {
+                &&& count <= positions.values().len()
+                &&& are_passing_positions(
+                    positions.values().take(count as int),
+                    rows@,
+                    |row: Row| old(self).range.contains_row(row),
+                    rows@.len() as int,
+                )
+            },
     {
         let integers = Microseconds::as_integers(times.as_slice());
         let (low, high) = (self.range.start.0, self.range.end.0 - 1);
-        let mut positions = RingArray::with_capacity(&mut self.allocator, row_count as usize + 8)?;
+        // `find_in_range` always writes eight numbers at once.
+        let len = row_count as usize + 8;
+        let mut positions = create_slab_column(&mut self.allocator, len)?;
         let marked = match self.marked.take() {
             Some(marked) => marked,
             None => MarkedRows::new(&mut self.allocator)?,
         };
-        find_in_range(times, integers, low, high, &marked, &mut positions);
+        let rows_found = positions.spare_mut(len);
+        let count = find_in_range(times, integers, low, high, &marked, rows_found);
         self.marked = Some(marked);
         proof {
             let passes = |row: Row| old(self).range.contains_row(row);
@@ -214,9 +223,13 @@ impl KeepServices {
                 assert(rows@[row][0] == value_or_null(times@[row]));
             }
             listed_rows_pass(rows@, passes, is_listed, rows@.len() as int);
-            assert(positions@ =~= list_passing(is_listed, 0, rows@.len() as int));
+            assert(positions.values().take(count as int) =~= list_passing(
+                is_listed,
+                0,
+                rows@.len() as int,
+            ));
         }
-        Ok(positions)
+        Ok((positions, count))
     }
 
     /// The services of the rows in the range, or nothing if there are none.
@@ -262,8 +275,9 @@ impl KeepServices {
             }
             return Ok(Some(services));
         }
-        let positions = self.find_positions(&times, Ghost(rows), batch.count_rows())?;
-        let kept = services.select_rows(&mut self.allocator, positions.as_slice())?;
+        let (positions, count) = self.find_positions(&times, Ghost(rows), batch.count_rows())?;
+        let positions = slice_subrange(positions.as_slice(), 0, count);
+        let kept = services.select_rows(&mut self.allocator, positions)?;
         proof {
             passing_positions_select_filter(positions@, rows, passes);
             let passing = rows_at(rows, positions@);

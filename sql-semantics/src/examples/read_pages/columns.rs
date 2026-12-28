@@ -15,7 +15,9 @@ use crate::pipeline::new_column::ColumnBuilder;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 use crate::scan::decoding::joined_buffers::{JoinedBytes, join_buffers};
 use crate::scan::decoding::page_parts::{find_page_parts, read_levels, read_positions};
 #[cfg(verus_only)]
@@ -196,9 +198,11 @@ impl ColumnToRead<'_> {
             Some(page) => Some(join_buffers(allocator, &page.buffers)?),
             None => None,
         };
-        let dictionary = match &dictionary_bytes {
-            Some(bytes) => Some(PageValues::new(allocator, bytes.as_slice(), physical_type)?),
-            None => None,
+        let dictionary = match (&dictionary_bytes, self.stored.dictionary_page()) {
+            (Some(bytes), Some(page)) => Some(
+                PageValues::new(allocator, bytes.as_slice(), physical_type, page.entry_count)?,
+            ),
+            _ => None,
         };
         let pages = OpenPages { bytes: &pages, dictionary };
         match self.column_type {
@@ -314,7 +318,7 @@ impl ColumnToRead<'_> {
             PageBytes::Dictionary(_) => (None, read_positions(allocator, parts.values, page_rows)?),
             encoded => (
                 Some(PageValues::of_page(allocator, encoded, parts.values, physical_type, page_rows)?),
-                RingVec::new(),
+                create_slab_column(allocator, 0)?,
             ),
         };
         let page_values = match (&own_values, &pages.dictionary) {
@@ -340,11 +344,11 @@ impl ColumnToRead<'_> {
                 split_page(bytes@, max_level as nat) == Some((parts.levels@, parts.values@)),
                 all_levels == page_levels(parts.levels@, max_level as nat),
                 are_first_numbers(
-                    levels@,
+                    levels.values(),
                     all_levels,
                     page_rows as nat,
                 ),
-                max_level > 0 ==> levels@.len() == page_rows,
+                max_level > 0 ==> levels.values().len() == page_rows,
                 page_values.is_valid(),
                 page_values.physical_type == self.stored.physical_type(),
                 match page.bytes() {
@@ -354,7 +358,7 @@ impl ColumnToRead<'_> {
                             && page_values.bytes@ == joined(dictionary.buffers@)
                         &&& page_values.encoding@ == ValueEncoding::Plain
                         &&& are_first_numbers(
-                            positions@,
+                            positions.values(),
                             page_positions(parts.values@),
                             page_rows as nat,
                         )
@@ -377,7 +381,7 @@ impl ColumnToRead<'_> {
             if count == row_count {
                 return Ok(count);
             }
-            let is_there = max_level == 0 || levels.get(row) == max_level as u32;
+            let is_there = max_level == 0 || levels.as_slice()[row] == max_level as u32;
             if page.first_row() as u64 + row as u64 == self.rows.find_position(count) {
                 let ghost stored_value = self.stored_value(i as int, row as nat);
                 let value = if !is_there {
@@ -386,7 +390,7 @@ impl ColumnToRead<'_> {
                     let position = if own_values.is_some() {
                         next_value
                     } else if next_value < positions.len() {
-                        positions.get(next_value) as usize
+                        positions.as_slice()[next_value] as usize
                     } else {
                         return Err(create_error("a page has less positions than values"));
                     };

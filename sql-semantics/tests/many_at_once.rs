@@ -4,7 +4,7 @@ use arrow_array::{Array, ArrayRef, Int64Array};
 use dispatch::memory::init_test_free_pool;
 use sql_semantics::examples::many_at_once::{contains_text, find_in_range, sum_floats};
 use sql_semantics::pipeline::column::Column;
-use sql_semantics::pipeline::ring_memory::{RingArray, SlabAllocator};
+use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::simd::marked_rows::MarkedRows;
 use std::sync::Arc;
 
@@ -29,8 +29,8 @@ fn finds_the_rows_in_a_range() {
         let values: ArrayRef = Arc::new(Int64Array::from(values).slice(1, count as usize + 2));
         let column = Column::<i64>::new(&values);
         for (low, high) in [(-3, 20), (i64::MIN, -50), (5, 4), (i64::MIN, i64::MAX)] {
-            let mut rows = RingArray::with_capacity(&mut allocator, values.len() + 8).unwrap();
-            find_in_range(&column, column.as_slice(), low, high, &marked, &mut rows);
+            let mut rows = vec![0; values.len() + 8];
+            let count = find_in_range(&column, column.as_slice(), low, high, &marked, &mut rows);
 
             let passes = |row: &u32| {
                 column
@@ -38,7 +38,7 @@ fn finds_the_rows_in_a_range() {
                     .is_some_and(|value| (low..=high).contains(&value))
             };
             let expected = (0..values.len() as u32).filter(passes);
-            assert_eq!(rows.as_slice(), Vec::from_iter(expected));
+            assert_eq!(rows[..count], Vec::from_iter(expected));
         }
     }
 }

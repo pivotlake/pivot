@@ -1,20 +1,25 @@
 //! Puts a page together that is split over several buffers.
 
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::{RingArray, SlabAllocator};
+use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::scan::stored_pages::{buffer_bytes, joined};
 use bytes::Bytes;
 use dispatch::UnaryError;
+use dispatch::arrays::SlabColumn;
 use vstd::prelude::*;
 
 verus! {
+
+broadcast use group_ring_memory;
 
 /// All bytes of a page, one after the other.
 pub enum JoinedBytes<'a> {
     /// They already are.
     InPlace(&'a [u8]),
-    Copied(RingArray<u8>),
+    Copied(SlabColumn<u8>),
 }
 
 impl View for JoinedBytes<'_> {
@@ -23,7 +28,7 @@ impl View for JoinedBytes<'_> {
     open spec fn view(&self) -> Seq<u8> {
         match self {
             JoinedBytes::InPlace(bytes) => bytes@,
-            JoinedBytes::Copied(bytes) => bytes@,
+            JoinedBytes::Copied(bytes) => bytes.values(),
         }
     }
 }
@@ -70,20 +75,20 @@ pub fn join_buffers<'a>(allocator: &mut SlabAllocator, buffers: &'a [Bytes]) -> 
         };
         len = longer;
     }
-    let mut bytes = RingArray::with_capacity(allocator, len)?;
+    let mut bytes = create_slab_column(allocator, len)?;
     proof {
         assert(buffers@.take(buffers.len() as int) =~= buffers@);
     }
     for i in 0..buffers.len()
         invariant
-            bytes@ == joined(buffers@.take(i as int)),
+            bytes.values() == joined(buffers@.take(i as int)),
             bytes.capacity() == joined(buffers@).len(),
     {
         proof {
             joined_with_next(buffers@, i as int);
             joined_is_longer(buffers@, i + 1);
         }
-        bytes.extend_from_slice(&buffers[i]);
+        bytes.spare_mut(buffers[i].len()).copy_from_slice(&buffers[i]);
     }
     Ok(JoinedBytes::Copied(bytes))
 }

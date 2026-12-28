@@ -6,7 +6,9 @@
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::packed_numbers::read_packed_number;
@@ -16,6 +18,7 @@ use crate::scan::page_encoding::{
     numbers_in_runs, packed_number, repeat, repeated_number_len, unpack,
 };
 use dispatch::UnaryError;
+use dispatch::arrays::SlabColumn;
 use vstd::prelude::*;
 
 verus! {
@@ -144,39 +147,42 @@ pub open spec fn are_first_numbers(numbers: Seq<u32>, all: Seq<nat>, most: nat) 
 }
 
 /// Reads the first `most` of all numbers of `width` bits in `bytes`, or all of them if there are
-/// less.
+/// less. Fails if a list does not have room for `most`.
 pub fn read_numbers(
     allocator: &mut SlabAllocator,
     bytes: &[u8],
     width: u32,
     most: usize,
-) -> (result: Result<RingVec<u32>, UnaryError>)
+) -> (result: Result<SlabColumn<u32>, UnaryError>)
     requires
         width <= MAX_WIDTH,
     ensures
         result matches Ok(numbers) ==> are_first_numbers(
-            numbers@,
+            numbers.values(),
             numbers_in_runs(bytes@, width as nat),
             most as nat,
         ),
 {
-    let mut numbers = RingVec::new();
+    let mut numbers = create_slab_column(allocator, most)?;
     let mut reader = RunReader::new(bytes, width);
     let ghost all = reader.numbers();
     while numbers.len() < most
         invariant
             width <= MAX_WIDTH,
             reader.width() == width,
-            numbers@.len() <= most,
-            all.len() == numbers@.len() + reader.numbers().len() || numbers@.len() == most
-                && most <= all.len(),
-            numbers@.len() < most ==> all.skip(numbers@.len() as int) == reader.numbers(),
-            forall|i: int| 0 <= i < numbers@.len() ==> #[trigger] numbers@[i] == all[i],
+            numbers.capacity() == most,
+            numbers.values().len() <= most,
+            all.len() == numbers.values().len() + reader.numbers().len() || numbers.values().len()
+                == most && most <= all.len(),
+            numbers.values().len() < most ==> all.skip(numbers.values().len() as int)
+                == reader.numbers(),
+            forall|i: int|
+                0 <= i < numbers.values().len() ==> #[trigger] numbers.values()[i] == all[i],
         ensures
-            numbers@.len() == most || reader.numbers().len() == 0,
-        decreases most - numbers@.len(), reader.bytes_left(),
+            numbers.values().len() == most || reader.numbers().len() == 0,
+        decreases most - numbers.values().len(), reader.bytes_left(),
     {
-        let ghost before = numbers@;
+        let ghost before = numbers.values();
         let ghost rest = reader.numbers();
         let Some(run) = reader.read_run()? else {
             break ;
@@ -206,9 +212,12 @@ pub fn read_numbers(
                 run.numbers(width).len() <= rest.len(),
                 rest == run.numbers(width) + reader.numbers(),
                 forall|i: int| 0 <= i < rest.len() ==> all[before.len() + i] == #[trigger] rest[i],
-                numbers@.len() == before.len() + i,
+                numbers.capacity() == most,
+                before.len() + count <= most,
+                numbers.values().len() == before.len() + i,
                 forall|i: int| 0 <= i < before.len() ==> #[trigger] before[i] == all[i],
-                forall|i: int| 0 <= i < numbers@.len() ==> #[trigger] numbers@[i] == all[i],
+                forall|i: int|
+                    0 <= i < numbers.values().len() ==> #[trigger] numbers.values()[i] == all[i],
         {
             let number = match run {
                 Run::Repeated { number, .. } => number,
@@ -225,16 +234,16 @@ pub fn read_numbers(
             proof {
                 assert(rest[i as int] == run.numbers(width)[i as int]);
             }
-            numbers.push(allocator, number);
+            numbers.push(number);
         }
         proof {
-            if numbers@.len() < most {
+            if numbers.values().len() < most {
                 let len = run.numbers(width).len();
-                assert forall|i: int| 0 <= i < reader.numbers().len() implies all[numbers@.len()
-                    + i] == reader.numbers()[i] by {
+                assert forall|i: int| 0 <= i < reader.numbers().len() implies all[
+                    numbers.values().len() + i] == reader.numbers()[i] by {
                     assert(rest[len + i] == reader.numbers()[i]);
                 }
-                assert(all.skip(numbers@.len() as int) =~= reader.numbers());
+                assert(all.skip(numbers.values().len() as int) =~= reader.numbers());
             }
         }
     }

@@ -3,7 +3,7 @@
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::DataType;
 use dispatch::UnaryError;
-use dispatch::arrays::take;
+use dispatch::arrays::{SlabColumn, take};
 use dispatch::memory::init_test_free_pool;
 use planner::types::{Type, physical_arrow_type};
 use sql_semantics::pipeline::batch::Batch;
@@ -11,8 +11,10 @@ use sql_semantics::pipeline::column_type::HasColumnType;
 use sql_semantics::pipeline::column_value::{
     Bytes, ColumnValue, Days, Decimal, Interval, Microseconds, Nanoseconds, TimeOfDay, Uuid,
 };
-use sql_semantics::pipeline::new_column::{ArrowNumber, ColumnBuilder, MAX_NEW_ROWS};
-use sql_semantics::pipeline::ring_memory::{RingArray, SlabAllocator};
+use sql_semantics::pipeline::new_column::{
+    ArrowNumber, ColumnBuilder, MAX_NEW_ROWS, create_column,
+};
+use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use std::sync::Arc;
 
 /// A batch with one column.
@@ -82,9 +84,9 @@ fn keeps_values_of_each_type() {
     assert_is_kept!(interval, Interval);
 }
 
-fn create_list<T: Copy>(allocator: &mut SlabAllocator, values: &[T]) -> RingArray<T> {
-    let mut list = RingArray::with_capacity(allocator, values.len()).unwrap();
-    list.extend_from_slice(values);
+fn create_list<T: Copy>(allocator: &mut SlabAllocator, values: &[T]) -> SlabColumn<T> {
+    let mut list = SlabColumn::with_capacity(allocator, values.len());
+    list.spare_mut(values.len()).copy_from_slice(values);
     list
 }
 
@@ -96,8 +98,8 @@ fn assert_becomes_a_column<T: Copy + ArrowNumber<'static>>(values: &[T]) {
     let is_marked = |row: usize| [1, 2, 5, 7, 8].contains(&row);
     assert_eq!(values.len(), 10);
 
-    let column = create_list(&mut allocator, values).into_column();
-    let with_nulls = create_list(&mut allocator, values).into_column_with_nulls(marks);
+    let column = create_column(create_list(&mut allocator, values), None);
+    let with_nulls = create_column(create_list(&mut allocator, values), Some(marks));
 
     let expected = create_batch(values.iter().map(|value| Some(*value))).unwrap();
     assert_eq!(&column, expected.column(0));
@@ -133,10 +135,10 @@ fn a_list_of_any_length_becomes_a_column() {
     let mut allocator = SlabAllocator::new(false);
     let numbers = Vec::from_iter(0..MAX_NEW_ROWS as i64);
 
-    let empty = create_list::<i64>(&mut allocator, &[]).into_column();
-    let longest = create_list(&mut allocator, &numbers).into_column();
+    let empty = create_column(create_list::<i64>(&mut allocator, &[]), None);
+    let longest = create_column(create_list(&mut allocator, &numbers), None);
     let marks = create_list(&mut allocator, &vec![0; MAX_NEW_ROWS / 8]);
-    let only_nulls = create_list(&mut allocator, &numbers).into_column_with_nulls(marks);
+    let only_nulls = create_column(create_list(&mut allocator, &numbers), Some(marks));
 
     assert_eq!(empty.len(), 0);
     assert_eq!(longest.as_ref(), &Int64Array::from(numbers) as &dyn Array);

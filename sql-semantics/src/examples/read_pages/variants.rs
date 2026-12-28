@@ -23,7 +23,9 @@ use crate::pipeline::new_column::ColumnBuilder;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 use crate::scan::decoding::variants::{ReadVariant, find_part, read_variant};
 #[cfg(verus_only)]
 use crate::scan::stored_pages::stored_at;
@@ -41,6 +43,7 @@ use crate::sql::value::Value;
 #[cfg(verus_only)]
 use crate::sql::variant::{VariantValue, cast_part, value_of_part};
 use arrow_array::{ArrayRef, RecordBatch};
+use dispatch::arrays::SlabColumn;
 use dispatch::{UnaryError, VariantExtract};
 use parquet_engine::{StoredColumn, StoredVariant, TypedValue, VariantNode};
 use planner::types::{Type, physical_arrow_type};
@@ -85,6 +88,25 @@ impl TypedColumn<'_> {
     }
 }
 
+/// The columns that have what is at the path of a variant.
+struct ColumnsAtPath<'a> {
+    /// What the first `start` names of the path lead to.
+    node: &'a VariantNode<'a>,
+    start: usize,
+    metadata: Option<Column<'a, Bytes<'a>>>,
+    encoded: Option<Column<'a, Bytes<'a>>>,
+    typed: Option<TypedColumn<'a>>,
+}
+
+/// The values that were in the binary encoding, and which rows have one.
+struct FoundValues {
+    /// NULL for a row whose value was not in the binary encoding.
+    encoded: ArrayRef,
+    /// Where the value of each row is in a column that has the values of `ColumnsAtPath::typed`,
+    /// and `encoded` after those.
+    positions: SlabColumn<u32>,
+}
+
 impl<'a> VariantToRead<'a> {
     /// The value of the row at `i` of those to read, if the definitions say what it is.
     pub open spec fn value(&self, i: int) -> Option<Value> {
@@ -124,20 +146,29 @@ impl<'a> VariantToRead<'a> {
         let metadata = self.read_bytes(allocator, &self.stored.metadata)?;
         let encoded = self.read_bytes(allocator, &node.value)?;
         let typed = self.read_typed_values(allocator, node, start)?;
-        let metadata = open_bytes(&metadata);
-        let encoded = open_bytes(&encoded);
-        let parts = self.find_parts(allocator, node, start, &metadata, &encoded, &typed)?;
-        let values = self.cast_encoded(allocator, &parts, &typed)?;
-        match &typed {
-            Some(typed) => self.join_with_typed(allocator, &parts, typed, values),
+        let columns = ColumnsAtPath {
+            node,
+            start,
+            metadata: open_bytes(&metadata),
+            encoded: open_bytes(&encoded),
+            typed,
+        };
+        let found = self.find_values(allocator, &columns)?;
+        match &columns.typed {
+            Some(typed) => self.join_with_typed(allocator, typed, found),
             None => {
                 proof {
                     assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] self.value(i)
-                        == Some(values.values()[i]) by {
-                        assert(self.is_found(typed, i, parts@[i]));
+                        == Some(found.encoded.values()[i]) by {
+                        assert(self.is_at(
+                            None,
+                            found.encoded.values(),
+                            found.positions.values()[i],
+                            i,
+                        ));
                     }
                 }
-                Ok(values)
+                Ok(found.encoded)
             },
         }
     }
@@ -234,48 +265,11 @@ impl<'a> VariantToRead<'a> {
         }
     }
 
-    /// Finds the part of each row that is at the path, of which the names before `start` lead to
-    /// `node`.
-    fn find_parts<'b>(
-        &self,
-        allocator: &mut SlabAllocator,
-        node: &VariantNode<'_>,
-        start: usize,
-        metadata: &'b Option<Column<'b, Bytes<'b>>>,
-        encoded: &'b Option<Column<'b, Bytes<'b>>>,
-        typed: &Option<TypedColumn<'_>>,
-    ) -> (result: Result<RingVec<FoundPart<'b>>, UnaryError>)
-        requires
-            self.rows.len() <= MAX_NEW_ROWS,
-            leads_to(self.stored.node, self.stored.path@, *node, start as int),
-            self.has_bytes_of(*metadata, self.stored.metadata),
-            self.has_bytes_of(*encoded, node.value),
-            self.has_typed(*typed, *node, start as int),
-        ensures
-            result matches Ok(parts) ==> self.are_found(*typed, parts@),
-    {
-        let row_count = self.rows.count();
-        let mut parts = RingVec::new();
-        for i in 0..row_count
-            invariant
-                row_count == self.rows.len() <= MAX_NEW_ROWS,
-                leads_to(self.stored.node, self.stored.path@, *node, start as int),
-                self.has_bytes_of(*metadata, self.stored.metadata),
-                self.has_bytes_of(*encoded, node.value),
-                self.has_typed(*typed, *node, start as int),
-                parts@.len() == i,
-                forall|i: int|
-                    0 <= i < parts@.len() ==> self.is_found(*typed, i, #[trigger] parts@[i]),
-        {
-            let found = self.find_part_of_row(node, start, metadata, encoded, typed, i)?;
-            parts.push(allocator, found);
-        }
-        Ok(parts)
-    }
-
-    spec fn are_found(&self, typed: Option<TypedColumn<'_>>, parts: Seq<FoundPart<'_>>) -> bool {
-        &&& parts.len() == self.rows.len()
-        &&& forall|i: int| 0 <= i < parts.len() ==> self.is_found(typed, i, #[trigger] parts[i])
+    spec fn has_columns(&self, columns: ColumnsAtPath<'_>) -> bool {
+        &&& leads_to(self.stored.node, self.stored.path@, *columns.node, columns.start as int)
+        &&& self.has_bytes_of(columns.metadata, self.stored.metadata)
+        &&& self.has_bytes_of(columns.encoded, columns.node.value)
+        &&& self.has_typed(columns.typed, *columns.node, columns.start as int)
     }
 
     /// Whether `typed` has the values of `node` without the binary encoding, if they are at the end
@@ -307,24 +301,19 @@ impl<'a> VariantToRead<'a> {
         }
     }
 
-    fn find_part_of_row<'b>(
-        &self,
-        node: &VariantNode<'_>,
-        start: usize,
-        metadata: &'b Option<Column<'b, Bytes<'b>>>,
-        encoded: &'b Option<Column<'b, Bytes<'b>>>,
-        typed: &Option<TypedColumn<'_>>,
-        i: usize,
-    ) -> (result: Result<FoundPart<'b>, UnaryError>)
+    /// Finds the part of a row that is at the path.
+    fn find_part_of_row<'b>(&self, columns: &'b ColumnsAtPath<'b>, i: usize) -> (result: Result<
+        FoundPart<'b>,
+        UnaryError,
+    >)
         requires
             i < self.rows.len() <= MAX_NEW_ROWS,
-            leads_to(self.stored.node, self.stored.path@, *node, start as int),
-            self.has_bytes_of(*metadata, self.stored.metadata),
-            self.has_bytes_of(*encoded, node.value),
-            self.has_typed(*typed, *node, start as int),
+            self.has_columns(*columns),
         ensures
-            result matches Ok(found) ==> self.is_found(*typed, i as int, found),
+            result matches Ok(found) ==> self.is_found(columns.typed, i as int, found),
     {
+        let ColumnsAtPath { node, start, metadata, encoded, typed } = columns;
+        let start = *start;
         let ghost position = self.rows.position(i as int);
         let names: Option<&'b [u8]> = match metadata {
             Some(metadata) => match metadata.read(i as u32) {
@@ -340,7 +329,7 @@ impl<'a> VariantToRead<'a> {
         let ghost path = names_in_path(self.stored.path@);
         proof {
             assert(part_in_node(self.stored.node, all_names, position, path) == part_in_node(
-                *node,
+                **node,
                 all_names,
                 position,
                 path.skip(start as int),
@@ -377,105 +366,166 @@ impl<'a> VariantToRead<'a> {
         }
     }
 
-    /// The values of the rows whose parts are in the binary encoding. The others are NULL.
-    fn cast_encoded(
+    /// Whether the value of the row at `i` is at `position`, see `FoundValues`.
+    spec fn is_at(
+        &self,
+        typed: Option<TypedColumn<'_>>,
+        encoded: Seq<Value>,
+        position: u32,
+        i: int,
+    ) -> bool {
+        if position == i {
+            self.is_found(typed, i, FoundPart::Typed)
+        } else {
+            &&& position == self.rows.len() + i
+            &&& self.value(i) == Some(encoded[i])
+        }
+    }
+
+    spec fn are_found(&self, typed: Option<TypedColumn<'_>>, found: FoundValues) -> bool {
+        &&& found.encoded.column_type() == *self.column_type
+        &&& found.encoded.values().len() == self.rows.len()
+        &&& found.positions.values().len() == self.rows.len()
+        &&& forall|i: int|
+            0 <= i < self.rows.len() ==> self.is_at(
+                typed,
+                found.encoded.values(),
+                #[trigger] found.positions.values()[i],
+                i,
+            )
+    }
+
+    fn find_values<'b>(
         &self,
         allocator: &mut SlabAllocator,
-        parts: &RingVec<FoundPart<'_>>,
-        typed: &Option<TypedColumn<'_>>,
-    ) -> (result: Result<ArrayRef, UnaryError>)
+        columns: &'b ColumnsAtPath<'b>,
+    ) -> (result: Result<FoundValues, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
-            self.are_found(*typed, parts@),
+            self.has_columns(*columns),
         ensures
-            result matches Ok(values) ==> self.are_encoded_values(values, parts@),
+            result matches Ok(found) ==> self.are_found(columns.typed, found),
     {
         let simple = match self.column_type {
-            Type::Utf8 => self.cast_simple_parts::<&[u8]>(allocator, parts)?,
-            Type::Int64 => self.cast_simple_parts::<i64>(allocator, parts)?,
-            Type::Float64 => self.cast_simple_parts::<f64>(allocator, parts)?,
-            Type::Boolean => self.cast_simple_parts::<bool>(allocator, parts)?,
+            Type::Utf8 => self.find_simple_values::<&[u8]>(allocator, columns)?,
+            Type::Int64 => self.find_simple_values::<i64>(allocator, columns)?,
+            Type::Float64 => self.find_simple_values::<f64>(allocator, columns)?,
+            Type::Boolean => self.find_simple_values::<bool>(allocator, columns)?,
             _ => None,
         };
-        if let Some(values) = simple {
-            return Ok(values);
+        if let Some(found) = simple {
+            return Ok(found);
         }
-        let row_count = parts.len();
+        let row_count = self.rows.count();
         let mut all_names = ColumnBuilder::<Bytes>::new(allocator, row_count);
         let mut values = ColumnBuilder::<Bytes>::new(allocator, row_count);
+        let mut positions = create_slab_column(allocator, row_count)?;
+        let ghost mut parts: Seq<FoundPart<'b>> = Seq::empty();
         for i in 0..row_count
             invariant
-                row_count == parts@.len(),
+                row_count == self.rows.len() <= MAX_NEW_ROWS,
+                self.has_columns(*columns),
                 all_names.capacity() == row_count,
                 values.capacity() == row_count,
+                positions.capacity() == row_count,
                 all_names.column_type() is Binary,
                 values.column_type() is Binary,
                 all_names@.len() == i,
                 values@.len() == i,
+                positions.values().len() == i,
+                parts.len() == i,
                 forall|j: int|
-                    0 <= j < i ==> match #[trigger] parts@[j] {
-                        FoundPart::Encoded(names, part) => {
-                            &&& all_names@[j] == Value::Binary(names@)
-                            &&& values@[j] == Value::Binary(part@)
-                        },
-                        _ => all_names@[j] == Value::Null && values@[j] == Value::Null,
+                    0 <= j < i ==> {
+                        &&& self.is_found(columns.typed, j, #[trigger] parts[j])
+                        &&& positions.values()[j] == if parts[j] is Typed {
+                            j
+                        } else {
+                            row_count + j
+                        }
+                        &&& match parts[j] {
+                            FoundPart::Encoded(names, part) => {
+                                &&& all_names@[j] == Value::Binary(names@)
+                                &&& values@[j] == Value::Binary(part@)
+                            },
+                            _ => all_names@[j] == Value::Null && values@[j] == Value::Null,
+                        }
                     },
         {
-            let (names, part) = match parts.get(i) {
+            let found = self.find_part_of_row(columns, i)?;
+            let position = match found {
+                FoundPart::Typed => i,
+                _ => row_count + i,
+            };
+            let (names, part) = match found {
                 FoundPart::Encoded(names, part) => (Some(Bytes(names)), Some(Bytes(part))),
                 _ => (None, None),
             };
             all_names.push(allocator, names)?;
             values.push(allocator, part)?;
+            positions.push(position as u32);
+            proof {
+                parts = parts.push(found);
+            }
         }
         let variants = create_variants(all_names.finish(), values.finish());
-        cast_variants(variants, self.column_type)
-    }
-
-    /// Whether `values` has the value of each part in the binary encoding, and is NULL for the
-    /// others.
-    spec fn are_encoded_values(&self, values: ArrayRef, parts: Seq<FoundPart<'_>>) -> bool {
-        &&& values.column_type() == *self.column_type
-        &&& values.values().len() == parts.len()
-        &&& forall|i: int|
-            0 <= i < parts.len() ==> values.values()[i] == match #[trigger] parts[i] {
-                FoundPart::Encoded(metadata, part) => self.value_of(variant_of(metadata@, part@)),
-                _ => Value::Null,
+        let encoded = cast_variants(variants, self.column_type)?;
+        proof {
+            assert forall|i: int| 0 <= i < self.rows.len() implies self.is_at(
+                columns.typed,
+                encoded.values(),
+                #[trigger] positions.values()[i],
+                i,
+            ) by {
+                assert(self.is_found(columns.typed, i, parts[i]));
             }
+        }
+        Ok(FoundValues { encoded, positions })
     }
 
-    /// The same without the help of pivot. `None` if one of the parts is not simple to cast.
-    fn cast_simple_parts<'b, T: SimplePart<'b> + 'b>(
+    /// The same without the help of pivot. `None` if one of the values is not simple to cast.
+    fn find_simple_values<'b, T: SimplePart<'b> + 'b>(
         &self,
         allocator: &mut SlabAllocator,
-        parts: &RingVec<FoundPart<'b>>,
-    ) -> (result: Result<Option<ArrayRef>, UnaryError>)
+        columns: &'b ColumnsAtPath<'b>,
+    ) -> (result: Result<Option<FoundValues>, UnaryError>)
         requires
-            parts@.len() <= MAX_NEW_ROWS,
+            self.rows.len() <= MAX_NEW_ROWS,
+            self.has_columns(*columns),
             *self.column_type == T::column_type(),
             !(self.column_type is Variant),
         ensures
-            result matches Ok(Some(values)) ==> self.are_encoded_values(values, parts@),
+            result matches Ok(Some(found)) ==> self.are_found(columns.typed, found),
     {
-        let row_count = parts.len();
+        let row_count = self.rows.count();
         let mut values = ColumnBuilder::<'b, T>::new(allocator, row_count);
+        let mut positions = create_slab_column(allocator, row_count)?;
         for i in 0..row_count
             invariant
-                row_count == parts@.len(),
+                row_count == self.rows.len() <= MAX_NEW_ROWS,
+                self.has_columns(*columns),
                 *self.column_type == T::column_type(),
                 !(self.column_type is Variant),
                 values.capacity() == row_count,
                 values.column_type() == T::column_type(),
                 values@.len() == i,
+                positions.capacity() == row_count,
+                positions.values().len() == i,
                 forall|j: int|
-                    0 <= j < i ==> values@[j] == match #[trigger] parts@[j] {
-                        FoundPart::Encoded(metadata, part) => self.value_of(
-                            variant_of(metadata@, part@),
-                        ),
-                        _ => Value::Null,
-                    },
+                    0 <= j < i ==> self.is_at(
+                        columns.typed,
+                        values@,
+                        #[trigger] positions.values()[j],
+                        j,
+                    ),
         {
-            let value = match parts.get(i) {
+            let ghost earlier = values@;
+            let ghost earlier_positions = positions.values();
+            let found = self.find_part_of_row(columns, i)?;
+            let position = match found {
+                FoundPart::Typed => i,
+                _ => row_count + i,
+            };
+            let value = match found {
                 FoundPart::Encoded(names, part) => {
                     let Some(part) = read_variant(part) else {
                         return Err(create_error("a variant cannot be read"));
@@ -488,22 +538,33 @@ impl<'a> VariantToRead<'a> {
                 _ => None,
             };
             values.push(allocator, value)?;
+            positions.push(position as u32);
+            proof {
+                assert forall|j: int| 0 <= j < i + 1 implies self.is_at(
+                    columns.typed,
+                    values@,
+                    #[trigger] positions.values()[j],
+                    j,
+                ) by {
+                    if j < i {
+                        assert(self.is_at(columns.typed, earlier, earlier_positions[j], j));
+                    }
+                }
+            }
         }
-        Ok(Some(values.finish()))
+        Ok(Some(FoundValues { encoded: values.finish(), positions }))
     }
 
-    /// The values of all rows: those of `typed`, and `encoded` for the other rows.
+    /// The values of all rows: those of `typed`, and the ones that were in the binary encoding.
     fn join_with_typed(
         &self,
         allocator: &mut SlabAllocator,
-        parts: &RingVec<FoundPart<'_>>,
         typed: &TypedColumn<'_>,
-        encoded: ArrayRef,
+        found: FoundValues,
     ) -> (result: Result<ArrayRef, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
-            self.are_found(Some(*typed), parts@),
-            self.are_encoded_values(encoded, parts@),
+            self.are_found(Some(*typed), found),
             typed.values.values().len() == self.rows.len(),
             typed.is_valid(),
         ensures
@@ -514,8 +575,8 @@ impl<'a> VariantToRead<'a> {
                     0 <= i < self.rows.len() ==> #[trigger] self.value(i) == Some(values.values()[i])
             },
     {
-        let row_count = parts.len();
         let typed_values = cast_variants(convert_to_variants(&typed.values)?, self.column_type)?;
+        let FoundValues { encoded, positions } = found;
         let batches = vec![
             RecordBatch::create(vec![typed_values]),
             RecordBatch::create(vec![encoded]),
@@ -528,33 +589,19 @@ impl<'a> VariantToRead<'a> {
             rows_of_two_lists(seq![first], seq![second]);
             rows_of_one(first);
             rows_of_one(second);
+            assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] positions.values()[i]
+                < 2 * self.rows.len() by {
+                assert(self.is_at(Some(*typed), encoded.values(), positions.values()[i], i));
+            }
         }
         let both = RecordBatch::concat(batches);
-        let mut positions = Vec::new();
-        for i in 0..row_count
-            invariant
-                row_count == parts@.len() <= MAX_NEW_ROWS,
-                positions.len() == i,
-                forall|j: int|
-                    0 <= j < i ==> #[trigger] positions[j] == if parts@[j] is Typed {
-                        j
-                    } else {
-                        row_count + j
-                    },
-        {
-            let position = match parts.get(i) {
-                FoundPart::Typed => i,
-                _ => row_count + i,
-            };
-            positions.push(position as u32);
-        }
-        let values = both.select_rows(allocator, &positions)?.column(0).clone();
+        let values = both.select_rows(allocator, positions.as_slice())?.column(0).clone();
         proof {
             assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] self.value(i) == Some(
                 values.values()[i],
             ) by {
-                assert(self.is_found(Some(*typed), i, parts@[i]));
-                assert(values.values()[i] == both.rows()[positions[i] as int][0]);
+                assert(self.is_at(Some(*typed), encoded.values(), positions.values()[i], i));
+                assert(values.values()[i] == both.rows()[positions.values()[i] as int][0]);
             }
         }
         Ok(values)

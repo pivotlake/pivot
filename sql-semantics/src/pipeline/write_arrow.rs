@@ -6,13 +6,15 @@ use crate::pipeline::column_value::{
     Bytes, Days, Decimal, Interval, Microseconds, Nanoseconds, TimeOfDay, Uuid,
 };
 use crate::pipeline::new_column::MAX_NEW_ROWS;
-use crate::pipeline::ring_memory::{SlabAllocator, TextBlocks};
+use crate::pipeline::operator::create_error;
+use crate::pipeline::ring_memory::SlabAllocator;
+use arrow_array::builder::make_view;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     ArrowPrimitiveType, BinaryViewType, ByteViewType, Decimal128Type, DecimalType, StringViewType,
 };
 use arrow_array::{Array, ArrayRef, Decimal128Array, FixedSizeBinaryArray, PrimitiveArray};
-use arrow_buffer::{BooleanBuffer, IntervalMonthDayNano, NullBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, IntervalMonthDayNano, NullBuffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION};
 use dispatch::UnaryError;
 use dispatch::arrays::{ArrayBuilder, PrimitiveBuilder, SlabColumn, ValidityBuilder, ViewBuilder};
@@ -180,6 +182,49 @@ impl CreateWriter for WriteDecimals {
     /// Writes integers.
     fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
         WriteDecimals::with_scale(allocator, capacity, 0)
+    }
+}
+
+/// Memory with the bytes of texts, other than the short ones.
+#[derive(Default)]
+struct TextBlocks {
+    blocks: Vec<SlabColumn<u8>>,
+    /// How many bytes the last block still has room for.
+    bytes_left: usize,
+}
+
+impl TextBlocks {
+    /// Texts are copied into blocks of this size, unless a single one needs more.
+    const BLOCK_SIZE: usize = 64 * 1024;
+    /// What Arrow keeps in the view itself.
+    const MAX_INLINE_LEN: usize = 12;
+
+    /// Copies `text` and returns Arrow's view of it.
+    fn store(&mut self, allocator: &mut SlabAllocator, text: &[u8]) -> Result<u128, UnaryError> {
+        if text.len() <= Self::MAX_INLINE_LEN {
+            return Ok(make_view(text, 0, 0));
+        }
+        if text.len() > self.bytes_left {
+            if text.len() > BUFFER_SIZE {
+                return Err(create_error("a value is longer than a buffer of the ring"));
+            }
+            let size = text.len().max(Self::BLOCK_SIZE);
+            self.blocks.push(SlabColumn::with_capacity(allocator, size));
+            self.bytes_left = size;
+        }
+        let block_id = self.blocks.len() - 1;
+        let block = &mut self.blocks[block_id];
+        let offset = block.len();
+        block.spare_mut(text.len()).copy_from_slice(text);
+        self.bytes_left -= text.len();
+        Ok(make_view(text, block_id as u32, offset as u32))
+    }
+
+    fn into_buffers(self) -> Vec<Buffer> {
+        self.blocks
+            .into_iter()
+            .map(SlabColumn::into_buffer)
+            .collect()
     }
 }
 

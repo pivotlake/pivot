@@ -11,7 +11,9 @@ use crate::pipeline::column_type::HasColumnType;
 use crate::pipeline::column_type::{is_narrow_decimal, is_null_or_value};
 use crate::pipeline::column_value::{Bytes, ColumnValue};
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
+use crate::pipeline::ring_memory::SlabAllocator;
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
 use crate::pipeline::stored_integer::reinterpret;
 use crate::scan::decoding::differences::read_numbers_from_differences;
@@ -31,6 +33,7 @@ use crate::scan::page_encoding::{
 #[cfg(verus_only)]
 use crate::sql::value::Value;
 use dispatch::UnaryError;
+use dispatch::arrays::SlabColumn;
 use parquet_engine::{PageBytes, PhysicalType};
 use planner::types::Type;
 use vstd::prelude::*;
@@ -43,11 +46,11 @@ pub enum FoundValues<'a> {
     /// These bytes have the values one after the other, and all have the same length.
     InPlace(&'a [u8]),
     /// Each text is at one of the places in the bytes.
-    Texts(&'a [u8], RingVec<TextPlace>),
+    Texts(&'a [u8], SlabColumn<TextPlace>),
     /// The bits of integers.
-    Integers(RingVec<u64>),
+    Integers(SlabColumn<u64>),
     /// A one is true.
-    Booleans(RingVec<u32>),
+    Booleans(SlabColumn<u32>),
 }
 
 /// The values of a page that are not missing, or those of a dictionary.
@@ -86,20 +89,24 @@ impl<'a> PageValues<'a> {
             FoundValues::Texts(bytes, places) => {
                 &&& self.physical_type is ByteArray
                 &&& forall|i: int|
-                    0 <= i < places@.len() ==> self.is_text_at(#[trigger] places@[i], bytes@, i)
+                    0 <= i < places.values().len() ==> self.is_text_at(
+                        #[trigger] places.values()[i],
+                        bytes@,
+                        i,
+                    )
             },
             FoundValues::Integers(numbers) => {
                 &&& self.encoding@ == ValueEncoding::DeltaBinaryPacked
                 &&& numbers_from_differences(self.bytes@) matches Some((all, _)) && all
-                    == numbers@
+                    == numbers.values()
             },
             FoundValues::Booleans(values) => {
                 &&& self.encoding@ == ValueEncoding::Rle
                 &&& self.physical_type is Boolean
                 &&& boolean_runs(self.bytes@) matches Some(runs) && are_first_numbers(
-                    values@,
+                    values.values(),
                     numbers_in_runs(runs, 1),
-                    values@.len(),
+                    values.values().len(),
                 )
             },
         }
@@ -115,11 +122,13 @@ impl<'a> PageValues<'a> {
         )
     }
 
-    /// Reads values that are one after the other, like those of a dictionary.
+    /// Reads values that are one after the other, like those of a dictionary. Fails if there are
+    /// more texts than `most`.
     pub fn new(
         allocator: &mut SlabAllocator,
         bytes: &'a [u8],
         physical_type: PhysicalType,
+        most: usize,
     ) -> (result: Result<Self, UnaryError>)
         ensures
             result matches Ok(values) ==> {
@@ -130,7 +139,10 @@ impl<'a> PageValues<'a> {
             },
     {
         let found = match physical_type {
-            PhysicalType::ByteArray => FoundValues::Texts(bytes, find_texts(allocator, bytes)?),
+            PhysicalType::ByteArray => FoundValues::Texts(
+                bytes,
+                find_texts(allocator, bytes, most)?,
+            ),
             _ => FoundValues::InPlace(bytes),
         };
         Ok(
@@ -161,7 +173,12 @@ impl<'a> PageValues<'a> {
             },
     {
         let found = match (page, physical_type) {
-            (PageBytes::Plain(_), _) => return PageValues::new(allocator, bytes, physical_type),
+            (PageBytes::Plain(_), _) => return PageValues::new(
+                allocator,
+                bytes,
+                physical_type,
+                most,
+            ),
             (PageBytes::DeltaBinaryPacked(_), _) => {
                 let read = read_numbers_from_differences(allocator, bytes, most)?;
                 FoundValues::Integers(read.numbers)
@@ -219,7 +236,7 @@ impl<'a> PageValues<'a> {
     {
         match &self.found {
             FoundValues::Texts(bytes, places) if i < places.len() => {
-                let TextPlace { start, end } = places.get(i);
+                let TextPlace { start, end } = places.as_slice()[i];
                 Some(slice_subrange(bytes, start, end))
             },
             _ => None,
@@ -272,7 +289,9 @@ impl<'a> PageValues<'a> {
             ),
     {
         match &self.found {
-            FoundValues::Integers(numbers) if i < numbers.len() => Some(numbers.get(i) as u32),
+            FoundValues::Integers(numbers) if i < numbers.len() => Some(
+                numbers.as_slice()[i] as u32,
+            ),
             _ => self.read_32_bits(i),
         }
     }
@@ -289,7 +308,7 @@ impl<'a> PageValues<'a> {
             ),
     {
         match &self.found {
-            FoundValues::Integers(numbers) if i < numbers.len() => Some(numbers.get(i)),
+            FoundValues::Integers(numbers) if i < numbers.len() => Some(numbers.as_slice()[i]),
             _ => self.read_64_bits(i),
         }
     }
@@ -364,7 +383,9 @@ impl<'a> HeldValue<'a> for bool {
         match (values.physical_type, &values.found) {
             (PhysicalType::Boolean, FoundValues::InPlace(bytes)) if i / 8 < bytes.len() && i
                 < u32::MAX as usize => Some(read_packed_number(bytes, 1, i) == 1),
-            (_, FoundValues::Booleans(booleans)) if i < booleans.len() => Some(booleans.get(i) == 1),
+            (_, FoundValues::Booleans(booleans)) if i < booleans.len() => Some(
+                booleans.as_slice()[i] == 1,
+            ),
             _ => None,
         }
     }

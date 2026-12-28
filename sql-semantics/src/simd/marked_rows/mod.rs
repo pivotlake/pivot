@@ -10,8 +10,11 @@ pub mod neon;
 
 #[cfg(verus_only)]
 use crate::pipeline::column::is_marked;
-use crate::pipeline::ring_memory::{RingArray, SlabAllocator};
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 use dispatch::UnaryError;
+use dispatch::arrays::SlabColumn;
 use vstd::prelude::*;
 
 verus! {
@@ -105,13 +108,14 @@ impl MarkedNumbers {
 /// Knows for each of the 256 ways to mark eight rows which ones are marked, so that adding their
 /// numbers to a list does not depend on how many there are.
 pub struct MarkedRows {
-    found: RingArray<MarkedNumbers>,
+    found: SlabColumn<MarkedNumbers>,
 }
 
 impl MarkedRows {
     pub closed spec fn is_complete(&self) -> bool {
-        &&& self.found@.len() == 256
-        &&& forall|marks: int| 0 <= marks < 256 ==> (#[trigger] self.found@[marks]).is_right(marks as u8)
+        &&& self.found.values().len() == 256
+        &&& forall|marks: int|
+            0 <= marks < 256 ==> (#[trigger] self.found.values()[marks]).is_right(marks as u8)
     }
 
     /// Does not fail: this fits into a buffer of the ring.
@@ -119,40 +123,50 @@ impl MarkedRows {
         ensures
             result matches Ok(rows) ==> rows.is_complete(),
     {
-        let mut found = RingArray::with_capacity(allocator, 256)?;
+        let mut found = create_slab_column(allocator, 256)?;
         for marks in 0..256usize
             invariant
-                found@.len() == marks,
+                found.values().len() == marks,
                 found.capacity() == 256,
                 forall|earlier: int|
-                    0 <= earlier < marks ==> (#[trigger] found@[earlier]).is_right(earlier as u8),
+                    0 <= earlier < marks ==> (#[trigger] found.values()[earlier]).is_right(
+                        earlier as u8,
+                    ),
         {
             found.push(MarkedNumbers::find(marks as u8));
         }
         Ok(MarkedRows { found })
     }
 
-    /// Adds the numbers of the marked rows to `rows`, if the first of the eight is `first_row`.
+    /// Writes the numbers of the marked rows after the first `count` of `rows`, if the first of
+    /// the eight is `first_row`. Returns how many there are then. Always writes eight numbers,
+    /// which takes the same time for all marks, so what comes after those that count can be any.
     #[inline(always)]
     pub fn append(
         &self,
-        rows: &mut RingArray<u32>,
+        rows: &mut [u32],
+        count: usize,
         first_row: u32,
         marks: u8,
         passes: Ghost<spec_fn(int) -> bool>,
-    )
+    ) -> (new_count: usize)
         requires
             self.is_complete(),
             first_row + 7 <= u32::MAX,
-            old(rows)@.len() + 8 <= old(rows).capacity(),
+            count + 8 <= old(rows).len(),
             forall|i: int| 0 <= i < 8 ==> #[trigger] is_marked(marks, i) == passes@(first_row + i),
         ensures
-            final(rows)@ == old(rows)@ + list_passing(passes@, first_row as int, first_row + 8),
-            final(rows).capacity() == old(rows).capacity(),
+            final(rows).len() == old(rows).len(),
+            count <= new_count <= count + 8,
+            final(rows)@.take(new_count as int) == old(rows)@.take(count as int) + list_passing(
+                passes@,
+                first_row as int,
+                first_row + 8,
+            ),
     {
         let found = self.found.as_slice()[marks as usize];
         let ghost numbers = found.numbers@;
-        assert(self.found@[marks as int].is_right(marks));
+        assert(self.found.values()[marks as int].is_right(marks));
         let mut numbered = found.numbers;
         for i in 0..8usize
             invariant
@@ -178,7 +192,14 @@ impl MarkedRows {
                 assert(listed == numbers.take(count));
             }
         }
-        rows.extend_from_array(numbered, found.count);
+        rows[count..count + 8].copy_from_slice(&numbered);
+        proof {
+            let new_count = count + found.count;
+            assert(rows@.take(new_count) =~= old(rows)@.take(count as int) + numbered@.take(
+                found.count as int,
+            ));
+        }
+        count + found.count
     }
 }
 

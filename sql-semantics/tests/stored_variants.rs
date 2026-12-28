@@ -95,7 +95,7 @@ impl RangeReader {
             );
             let levels = levels.unwrap();
             for i in 0..levels.len() {
-                let is_there = levels.get(i) >= presence.level as u32;
+                let is_there = levels.as_slice()[i] >= presence.level as u32;
                 has_object.insert(page.first_row() + i as u32, is_there);
             }
         }

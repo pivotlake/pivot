@@ -126,7 +126,7 @@ impl CountTable {
             table.rows() == Multiset::<Row>::empty(),
     {
         let table = CountTable {
-            counts: ServiceCounts::create(),
+            counts: ServiceCounts::new(allocator),
             index: HashIndex::new(allocator),
             rows: Ghost(Multiset::empty()),
         };

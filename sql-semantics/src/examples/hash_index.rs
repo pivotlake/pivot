@@ -1,46 +1,48 @@
 //! Finds the groups that can have a key, by the hash of the key.
 
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
+use crate::pipeline::ring_memory::SlabAllocator;
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 use dispatch::UnaryError;
+use dispatch::memory::MultiSlabBuffer;
 use vstd::prelude::*;
 
 verus! {
 
-/// Stands for no item.
-const NO_ITEM: u32 = u32::MAX;
+broadcast use group_ring_memory;
 
 /// Numbers items `0`, `1` and so on, and finds them by their hash.
 ///
-/// The hash of an item says which bucket it is in. Each bucket knows its last item, and each
-/// item the one before it in its bucket.
+/// The hash of an item says which bucket it is in. Each bucket has a link to its last item, and
+/// each item to the one before it in its bucket. A link is the number of the item plus one, or 0
+/// if there is none.
 pub struct HashIndex {
-    /// The last item of each bucket.
-    last_items: RingVec<u32>,
-    /// For each item, the one before it in the same bucket.
-    earlier_items: RingVec<u32>,
-    /// The hash of each item.
-    hashes: RingVec<u64>,
+    /// The link of each bucket.
+    last_items: MultiSlabBuffer<u32>,
+    /// The hash and the link of each item. Those after the first `count` can be any.
+    items: MultiSlabBuffer<(u64, u32)>,
+    count: usize,
+    /// How many buckets there are, and how many items there is room for.
+    capacity: usize,
 }
 
 spec fn bucket_of(hash: u64, bucket_count: int) -> int {
     (hash & (bucket_count - 1) as u64) as int
 }
 
-/// Whether `item` is the last one before `end` in this bucket.
-spec fn is_last_in_bucket(
-    item: u32,
+/// Whether `link` leads to the last item before `end` in this bucket.
+spec fn is_link_to_last(
+    link: u32,
     hashes: Seq<u64>,
     bucket_count: int,
     bucket: int,
     end: int,
 ) -> bool {
-    &&& item != NO_ITEM ==> item < end && bucket_of(hashes[item as int], bucket_count) == bucket
+    &&& link <= end
+    &&& link > 0 ==> bucket_of(hashes[link - 1], bucket_count) == bucket
     &&& forall|other: int|
-        0 <= other < end && (item == NO_ITEM || item < other) ==> bucket_of(
-            #[trigger] hashes[other],
-            bucket_count,
-        ) != bucket
+        link <= other < end ==> bucket_of(#[trigger] hashes[other], bucket_count) != bucket
 }
 
 /// Whether `found` is the last item before `end` with this hash.
@@ -62,32 +64,28 @@ pub open spec fn is_last_with_hash(
 
 impl HashIndex {
     pub closed spec fn hashes(&self) -> Seq<u64> {
-        self.hashes@
+        Seq::new(self.count as nat, |item: int| self.items.values()[item].0)
     }
 
     pub closed spec fn is_consistent(&self) -> bool {
-        &&& self.hashes@.len() <= NO_ITEM
-        &&& self.has_first_items(self.hashes@.len() as int)
-    }
-
-    /// Whether the first `count` items are in their buckets, and no others are.
-    spec fn has_first_items(&self, count: int) -> bool {
-        &&& self.last_items@.len() > 0
-        &&& self.earlier_items@.len() == self.hashes@.len()
+        &&& self.count <= self.capacity
+        &&& 0 < self.capacity <= u32::MAX
+        &&& self.items.values().len() == self.capacity
+        &&& self.last_items.values().len() == self.capacity
         &&& forall|bucket: int|
-            0 <= bucket < self.last_items@.len() ==> is_last_in_bucket(
-                #[trigger] self.last_items@[bucket],
-                self.hashes@,
-                self.last_items@.len() as int,
+            0 <= bucket < self.capacity ==> is_link_to_last(
+                #[trigger] self.last_items.values()[bucket],
+                self.hashes(),
+                self.capacity as int,
                 bucket,
-                count,
+                self.count as int,
             )
         &&& forall|item: int|
-            0 <= item < count ==> is_last_in_bucket(
-                #[trigger] self.earlier_items@[item],
-                self.hashes@,
-                self.last_items@.len() as int,
-                bucket_of(self.hashes@[item], self.last_items@.len() as int),
+            0 <= item < self.count ==> is_link_to_last(
+                (#[trigger] self.items.values()[item]).1,
+                self.hashes(),
+                self.capacity as int,
+                bucket_of(self.hashes()[item], self.capacity as int),
                 item,
             )
     }
@@ -97,11 +95,25 @@ impl HashIndex {
             index.is_consistent(),
             index.hashes() == Seq::<u64>::empty(),
     {
-        HashIndex {
-            last_items: RingVec::repeat(allocator, NO_ITEM, 16),
-            earlier_items: RingVec::new(),
-            hashes: RingVec::new(),
-        }
+        HashIndex::with_capacity(allocator, 16)
+    }
+
+    fn with_capacity(allocator: &mut SlabAllocator, capacity: usize) -> (index: Self)
+        requires
+            0 < capacity <= u32::MAX,
+        ensures
+            index.is_consistent(),
+            index.hashes() == Seq::<u64>::empty(),
+            index.capacity == capacity,
+    {
+        let index = HashIndex {
+            last_items: allocator.create_multi_slab_buffer(capacity, true),
+            items: allocator.create_multi_slab_buffer(capacity, false),
+            count: 0,
+            capacity,
+        };
+        assert(index.hashes() =~= Seq::empty());
+        index
     }
 
     /// The last item with `hash`.
@@ -112,7 +124,7 @@ impl HashIndex {
             is_last_with_hash(found, self.hashes(), hash, self.hashes().len() as int),
     {
         let bucket = self.find_bucket(hash);
-        self.find_from(self.last_items.get(bucket), hash, Ghost(self.hashes@.len() as int))
+        self.find_from(self.last_items[bucket], hash, Ghost(self.count as int))
     }
 
     /// The last item before `item` with the same hash, which is `hash`.
@@ -124,61 +136,65 @@ impl HashIndex {
         ensures
             is_last_with_hash(found, self.hashes(), hash, item as int),
     {
-        self.find_from(self.earlier_items.get(item), hash, Ghost(item as int))
+        let (_, link) = self.items[item];
+        self.find_from(link, hash, Ghost(item as int))
     }
 
     fn find_bucket(&self, hash: u64) -> (bucket: usize)
         requires
-            self.last_items@.len() > 0,
+            self.capacity > 0,
         ensures
-            bucket == bucket_of(hash, self.last_items@.len() as int),
-            bucket < self.last_items@.len(),
+            bucket == bucket_of(hash, self.capacity as int),
+            bucket < self.capacity,
     {
-        let mask = (self.last_items.len() - 1) as u64;
+        let mask = (self.capacity - 1) as u64;
         assert(hash & mask <= mask) by (bit_vector);
         (hash & mask) as usize
     }
 
-    /// Goes back from `item`, the last one before `end` in the bucket of `hash`, to one with
-    /// this hash.
-    fn find_from(&self, item: u32, hash: u64, end: Ghost<int>) -> (found: Option<usize>)
+    /// Follows `link`, which leads to the last item before `end` in the bucket of `hash`, to an
+    /// item with this hash.
+    fn find_from(&self, link: u32, hash: u64, end: Ghost<int>) -> (found: Option<usize>)
         requires
             self.is_consistent(),
-            end@ <= self.hashes@.len(),
-            is_last_in_bucket(
-                item,
-                self.hashes@,
-                self.last_items@.len() as int,
-                bucket_of(hash, self.last_items@.len() as int),
+            end@ <= self.count,
+            is_link_to_last(
+                link,
+                self.hashes(),
+                self.capacity as int,
+                bucket_of(hash, self.capacity as int),
                 end@,
             ),
         ensures
-            is_last_with_hash(found, self.hashes@, hash, end@),
+            is_last_with_hash(found, self.hashes(), hash, end@),
     {
-        let mut item = item;
+        let mut link = link;
         let ghost mut before = end@;
-        while item != NO_ITEM
+        while link > 0
             invariant
                 self.is_consistent(),
-                before <= end@ <= self.hashes@.len(),
-                is_last_in_bucket(
-                    item,
-                    self.hashes@,
-                    self.last_items@.len() as int,
-                    bucket_of(hash, self.last_items@.len() as int),
+                before <= end@ <= self.count,
+                is_link_to_last(
+                    link,
+                    self.hashes(),
+                    self.capacity as int,
+                    bucket_of(hash, self.capacity as int),
                     before,
                 ),
                 forall|other: int|
-                    before <= other < end@ ==> #[trigger] self.hashes@[other] != hash,
+                    before <= other < end@ ==> #[trigger] self.hashes()[other] != hash,
             decreases before,
         {
-            if self.hashes.get(item as usize) == hash {
-                return Some(item as usize);
+            let item = (link - 1) as usize;
+            let (hash_of_item, earlier) = self.items[item];
+            assert(self.hashes()[item as int] == hash_of_item);
+            if hash_of_item == hash {
+                return Some(item);
             }
             proof {
                 before = item as int;
             }
-            item = self.earlier_items.get(item as usize);
+            link = earlier;
         }
         None
     }
@@ -196,105 +212,88 @@ impl HashIndex {
                 &&& final(self).hashes() == old(self).hashes().push(hash)
             },
     {
-        let count = self.hashes.len();
-        if count >= NO_ITEM as usize {
-            return Err(create_error("more items than an index can number"));
-        }
-        if count >= self.last_items.len() && self.last_items.len() <= usize::MAX / 2 {
-            self.double_buckets(allocator);
-        }
-        let ghost before = *self;
-        self.hashes.push(allocator, hash);
-        self.earlier_items.push(allocator, NO_ITEM);
-        proof {
-            let (all, bucket_count) = (self.hashes@, self.last_items@.len() as int);
-            assert forall|bucket: int| 0 <= bucket < self.last_items@.len() implies is_last_in_bucket(
-                #[trigger] self.last_items@[bucket],
-                all,
-                bucket_count,
-                bucket,
-                count as int,
-            ) by {
-                let item = before.last_items@[bucket];
-                assert(is_last_in_bucket(item, before.hashes@, bucket_count, bucket, count as int));
-                assert forall|other: int| 0 <= other < count implies #[trigger] all[other] == before.hashes@[other] by {}
+        if self.count == self.capacity {
+            if self.capacity > (u32::MAX / 2) as usize {
+                return Err(create_error("more items than an index can number"));
             }
-            assert forall|item: int| 0 <= item < count implies is_last_in_bucket(
-                #[trigger] self.earlier_items@[item],
-                all,
-                bucket_count,
-                bucket_of(all[item], bucket_count),
-                item,
-            ) by {
-                let earlier = before.earlier_items@[item];
-                let bucket = bucket_of(before.hashes@[item], bucket_count);
-                assert(is_last_in_bucket(earlier, before.hashes@, bucket_count, bucket, item));
-                assert forall|other: int| 0 <= other < count implies #[trigger] all[other] == before.hashes@[other] by {}
+            let mut larger = HashIndex::with_capacity(allocator, self.capacity * 2);
+            for item in 0..self.count
+                invariant
+                    self.is_consistent(),
+                    self.count == self.capacity,
+                    larger.is_consistent(),
+                    larger.capacity == self.capacity * 2,
+                    larger.hashes() == self.hashes().take(item as int),
+            {
+                let (hash, _) = self.items[item];
+                larger.put(hash);
+                assert(larger.hashes() =~= self.hashes().take(item + 1));
             }
+            assert(larger.hashes() =~= self.hashes());
+            *self = larger;
         }
-        self.put_in_bucket(count);
+        self.put(hash);
         Ok(())
     }
 
-    /// Puts `item` in its bucket, after all items before it.
-    fn put_in_bucket(&mut self, item: usize)
+    /// Adds an item for which there is room.
+    fn put(&mut self, hash: u64)
         requires
-            item < old(self).hashes@.len() <= NO_ITEM,
-            old(self).has_first_items(item as int),
+            old(self).is_consistent(),
+            old(self).hashes().len() < old(self).capacity,
         ensures
-            final(self).has_first_items(item + 1),
-            final(self).hashes@ == old(self).hashes@,
-            final(self).last_items@.len() == old(self).last_items@.len(),
+            final(self).is_consistent(),
+            final(self).hashes() == old(self).hashes().push(hash),
+            final(self).capacity == old(self).capacity,
     {
-        let ghost before = *self;
-        let bucket = self.find_bucket(self.hashes.get(item));
-        self.earlier_items.set(item, self.last_items.get(bucket));
-        self.last_items.set(bucket, item as u32);
+        let bucket = self.find_bucket(hash);
+        let item = self.count;
+        self.items[item] = (hash, self.last_items[bucket]);
+        self.last_items[bucket] = (item + 1) as u32;
+        self.count = item + 1;
         proof {
-            let (hashes, bucket_count) = (self.hashes@, self.last_items@.len() as int);
-            assert forall|b: int| 0 <= b < self.last_items@.len() implies is_last_in_bucket(
-                #[trigger] self.last_items@[b],
+            let (before, hashes, bucket_count) = (*old(self), self.hashes(), self.capacity as int);
+            assert(hashes =~= before.hashes().push(hash));
+            assert forall|b: int| 0 <= b < self.capacity implies is_link_to_last(
+                #[trigger] self.last_items.values()[b],
                 hashes,
                 bucket_count,
                 b,
                 item + 1,
             ) by {
-                assert(is_last_in_bucket(before.last_items@[b], hashes, bucket_count, b, item as int));
+                assert(is_link_to_last(
+                    before.last_items.values()[b],
+                    before.hashes(),
+                    bucket_count,
+                    b,
+                    item as int,
+                ));
+                assert forall|other: int| 0 <= other < item implies #[trigger] hashes[other]
+                    == before.hashes()[other] by {}
             }
-            assert forall|i: int| 0 <= i < item + 1 implies is_last_in_bucket(
-                #[trigger] self.earlier_items@[i],
+            assert forall|i: int| 0 <= i < item + 1 implies is_link_to_last(
+                (#[trigger] self.items.values()[i]).1,
                 hashes,
                 bucket_count,
                 bucket_of(hashes[i], bucket_count),
                 i,
             ) by {
+                assert forall|other: int| 0 <= other < item implies #[trigger] hashes[other]
+                    == before.hashes()[other] by {}
                 if i < item {
-                    assert(self.earlier_items@[i] == before.earlier_items@[i]);
+                    let link = before.items.values()[i].1;
+                    let bucket = bucket_of(before.hashes()[i], bucket_count);
+                    assert(is_link_to_last(link, before.hashes(), bucket_count, bucket, i));
                 } else {
-                    assert(self.earlier_items@[i] == before.last_items@[bucket as int]);
+                    assert(is_link_to_last(
+                        before.last_items.values()[bucket as int],
+                        before.hashes(),
+                        bucket_count,
+                        bucket as int,
+                        i,
+                    ));
                 }
             }
-        }
-    }
-
-    fn double_buckets(&mut self, allocator: &mut SlabAllocator)
-        requires
-            old(self).is_consistent(),
-            old(self).last_items@.len() <= usize::MAX / 2,
-        ensures
-            final(self).is_consistent(),
-            final(self).hashes@ == old(self).hashes@,
-    {
-        let bucket_count = self.last_items.len() * 2;
-        self.last_items = RingVec::repeat(allocator, NO_ITEM, bucket_count);
-        for item in 0..self.hashes.len()
-            invariant
-                self.hashes@ == old(self).hashes@,
-                self.hashes@.len() <= NO_ITEM,
-                self.last_items@.len() == bucket_count,
-                self.has_first_items(item as int),
-        {
-            self.put_in_bucket(item);
         }
     }
 }

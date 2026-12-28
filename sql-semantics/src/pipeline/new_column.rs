@@ -1,6 +1,6 @@
 //! New columns, whose values are in the memory of the ring. [`ColumnBuilder`] writes them one by
-//! one. A [`RingArray`] of numbers or times, which can be written many at a time, becomes a column
-//! as it is.
+//! one. A `SlabColumn` of numbers or times, which can be written many at a time, becomes a column
+//! with [`create_column`].
 //!
 //! For a column that repeats a few texts, write each text once, and use `dispatch::arrays::take`
 //! on that column. Of a text with more than 12 bytes, it only copies where the text is. If a row
@@ -17,7 +17,9 @@ use crate::pipeline::column_value::value_or_null;
 use crate::pipeline::column_value::{
     ColumnValue, Days, Decimal, Microseconds, Nanoseconds, TimeOfDay,
 };
-use crate::pipeline::ring_memory::{RingArray, SlabAllocator};
+use crate::pipeline::ring_memory::SlabAllocator;
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
 #[cfg(not(verus_only))]
 use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals, create_array};
 use crate::sql::value::Value;
@@ -29,6 +31,7 @@ use arrow_array::types::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use dispatch::UnaryError;
+use dispatch::arrays::SlabColumn;
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -125,8 +128,8 @@ impl ColumnBuilder<'static, Decimal> {
     }
 }
 
-/// A number or a time that Arrow holds the way a [`RingArray`] does, whatever its value is. An
-/// `i128` is not one, as a column only has integers of up to 38 digits.
+/// A number or a time that Arrow holds the way Rust does, whatever its value is. An `i128` is not
+/// one, as a column only has integers of up to 38 digits.
 pub trait ArrowNumber<'a>: SliceValue<'a> + HasColumnType {
     #[cfg(not(verus_only))]
     type ArrowType: ArrowPrimitiveType;
@@ -147,34 +150,23 @@ pub open spec fn marked_values<'a, T: ColumnValue<'a>>(values: Seq<T>, marks: Se
     )
 }
 
-impl<T: Copy> RingArray<T> {
-    /// A column of these values, without a NULL. It takes over their memory.
-    #[verifier::external_body]
-    pub fn into_column<'a>(self) -> (column: ArrayRef) where T: ArrowNumber<'a>
-        requires
-            self@.len() <= MAX_NEW_ROWS,
-        ensures
-            column.values() == self@.map_values(|value: T| value.sql_value()),
-            column.column_type() == T::column_type(),
-    {
-        trusted_body!(create_array::<T, T::ArrowType>(self.values, None))
-    }
-
-    /// A column of these values, where each row without a mark is NULL. It takes over the memory of
-    /// both lists.
-    #[verifier::external_body]
-    pub fn into_column_with_nulls<'a>(self, marks: RingArray<u8>) -> (column: ArrayRef) where
-        T: ArrowNumber<'a>,
-
-        requires
-            self@.len() <= MAX_NEW_ROWS,
-            self@.len() <= 8 * marks@.len(),
-        ensures
-            column.values() == marked_values(self@, marks@),
-            column.column_type() == T::column_type(),
-    {
-        trusted_body!(create_array::<T, T::ArrowType>(self.values, Some(marks.values)))
-    }
+/// A column of these values, where each row without a mark is NULL. Without `marks`, none is. The
+/// column takes over the memory of both lists.
+#[verifier::external_body]
+pub fn create_column<'a, T: Copy + ArrowNumber<'a>>(
+    values: SlabColumn<T>,
+    marks: Option<SlabColumn<u8>>,
+) -> (column: ArrayRef)
+    requires
+        marks matches Some(marks) ==> values.values().len() <= 8 * marks.values().len(),
+    ensures
+        column.values() == match marks {
+            Some(marks) => marked_values(values.values(), marks.values()),
+            None => values.values().map_values(|value: T| value.sql_value()),
+        },
+        column.column_type() == T::column_type(),
+{
+    trusted_body!(create_array::<T, T::ArrowType>(values, marks))
 }
 
 } // verus!
