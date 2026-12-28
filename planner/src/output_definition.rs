@@ -390,6 +390,8 @@ impl Plan {
 
 use planner::types::Type;
 use sql_semantics::pipeline::column_value::*;
+// `vstd::prelude` has a `Decimal` as well.
+use sql_semantics::pipeline::column_value::Decimal;
 #[cfg(verus_only)]
 use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;

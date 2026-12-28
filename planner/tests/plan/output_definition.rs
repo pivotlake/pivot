@@ -177,6 +177,7 @@ fn defines_values_of_every_type(mut testing_planner: TestingPlanner) {
     let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
 
     let output: String = definition.module.split_whitespace().collect();
+    assert!(output.contains("usesql_semantics::pipeline::column_value::Decimal;"));
     assert!(output.contains("is_null_or::<f64>(row,0)"));
     assert!(output.contains("is_null_or::<Decimal>(row,1)&&&has_scale(row,1,2)"));
     assert!(output.contains("is_null_or::<Days>(row,2)"));
