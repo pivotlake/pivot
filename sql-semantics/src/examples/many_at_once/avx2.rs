@@ -5,13 +5,15 @@ use crate::examples::many_at_once::find_text::can_start_at;
 #[cfg(verus_only)]
 use crate::pipeline::column::is_marked;
 use crate::simd::avx2::{
-    __m256d, __m256i, _mm256_add_pd, _mm256_and_epi8, _mm256_andnot_epi64, _mm256_cmpeq_epi8,
+    __m256d, __m256i, _mm256_add_pd, _mm256_and_epi8, _mm256_andnot_epi64, _mm256_cmpeq_epu8,
     _mm256_cmpgt_epi64, _mm256_loadu_epi64, _mm256_loadu_epu8, _mm256_loadu_pd,
     _mm256_movemask_epi8, _mm256_or_epi64, _mm256_set1_epi64x, _mm256_set1_epu8, _mm256_set1_epu64,
     _mm256_set1_pd, _mm256_storeu_pd,
 };
 #[cfg(verus_only)]
-use crate::simd::avx2::{f64x4, i64x4, split_bits, u8x32, u64x4};
+use crate::simd::avx2::{f64x4, i64x4, u8x32, u64x4};
+#[cfg(verus_only)]
+use crate::simd::bits::bits_of_u32;
 use crate::simd::marked_rows::avx2::collect_marks;
 #[cfg(verus_only)]
 use crate::simd::marked_rows::avx2::has_marks;
@@ -124,8 +126,8 @@ pub fn skip_places(text: &[u8], place: usize, first: u8, last: u8, distance: usi
                 distance as int,
             ),
 {
-    let firsts = _mm256_cmpeq_epi8(_mm256_loadu_epu8(text, place), _mm256_set1_epu8(first));
-    let lasts = _mm256_cmpeq_epi8(_mm256_loadu_epu8(text, place + distance), _mm256_set1_epu8(last));
+    let firsts = _mm256_cmpeq_epu8(_mm256_loadu_epu8(text, place), _mm256_set1_epu8(first));
+    let lasts = _mm256_cmpeq_epu8(_mm256_loadu_epu8(text, place + distance), _mm256_set1_epu8(last));
     let both = _mm256_and_epi8(firsts, lasts);
     let marks = _mm256_movemask_epi8(both);
     let skipped = marks.trailing_zeros() as usize;
@@ -140,7 +142,7 @@ pub fn skip_places(text: &[u8], place: usize, first: u8, last: u8, distance: usi
             distance as int,
         ) by {
             let lane = i - place;
-            assert(split_bits(marks)[lane] == ((marks >> lane as u32) & 1 == 1));
+            assert(bits_of_u32(marks)[lane] == ((marks >> lane as u32) & 1 == 1));
             assert(text[place + lane] == text[i] && text[(place + distance) + lane] == text[i + distance]);
             assert((255u8 & 255) == 255 && 255u8 >> 7 == 1) by (bit_vector);
         }

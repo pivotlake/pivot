@@ -50,6 +50,17 @@ pub assume_specification[ f64::from_bits ](bits: u64) -> (float: f64)
         float.to_bits_spec() == bits,
 ;
 
+pub open spec fn bits_of_single(value: f32) -> u32 {
+    value.to_bits_spec()
+}
+
+#[verifier::when_used_as_spec(bits_of_single)]
+pub assume_specification[ f32::to_bits ](value: f32) -> (bits: u32)
+    ensures
+        bits == value.to_bits_spec(),
+;
+
+#[verifier::when_used_as_spec(single_of_bits)]
 pub assume_specification[ f32::from_bits ](bits: u32) -> (float: f32)
     ensures
         float == single_of_bits(bits),

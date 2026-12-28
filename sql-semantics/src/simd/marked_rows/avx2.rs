@@ -2,9 +2,11 @@
 
 #[cfg(verus_only)]
 use crate::pipeline::column::is_marked;
+#[cfg(verus_only)]
+use crate::simd::avx2::u64x4;
 use crate::simd::avx2::{__m256i, _mm256_movemask_epi64};
 #[cfg(verus_only)]
-use crate::simd::avx2::{split_bits, u64x4};
+use crate::simd::bits::bits_of_u32;
 use vstd::prelude::*;
 
 verus! {
@@ -32,10 +34,10 @@ pub fn collect_marks(first: __m256i, second: __m256i) -> (marks: u8)
         assert forall|i: int| 0 <= i < 8 implies #[trigger] is_marked(marks, i) == (u64x4(
             [first, second][i / 4],
         )[i % 4] == u64::MAX) by {
-            let marked = |bits: u32, i: int| split_bits(bits)[i];
+            let marked = |bits: u32, i: int| bits_of_u32(bits)[i];
             assert(i % 4 == 0 || i % 4 == 1 || i % 4 == 2 || i % 4 == 3);
-            assert(marked(low, i) == split_bits(low)[i] && marked(high, i % 4) == split_bits(high)[i % 4]);
-            assert(marked(low, i % 4) == split_bits(low)[i % 4]);
+            assert(marked(low, i) == bits_of_u32(low)[i] && marked(high, i % 4) == bits_of_u32(high)[i % 4]);
+            assert(marked(low, i % 4) == bits_of_u32(low)[i % 4]);
             let row = i as u8;
             four_bits_of_each(low, high, row);
         }
