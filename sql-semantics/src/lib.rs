@@ -8,6 +8,11 @@
 //!   behind it.
 //! - `query` says what it means that a query returns the right rows.
 //! - `scan` has how a chain reads the rows of a table.
+//! - Each `pivot_plan` says which rows a plan returns. Pivot writes such a module
+//!   for a plan, and `proved_plan` runs a chain in place of a plan only if pivot
+//!   writes the module that the chain is proved for. The chain is proved for any row
+//!   groups. Which ones it gets, pivot takes from the plan: a proof cannot tell whether
+//!   the row groups that a plan leaves out have no row for it.
 //!
 //! Verus does not read the code behind the interfaces, which is marked with
 //! `#[cfg(not(verus_only))]` or `verifier::external`.
@@ -56,6 +61,8 @@ macro_rules! trusted_body {
 }
 
 pub mod pipeline;
+#[cfg(not(verus_only))]
+pub mod proved_plan;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod query;
 pub mod scan;
