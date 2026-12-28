@@ -5,8 +5,8 @@
 # `metastore` names the file the server writes to, where CREATE USER lands.
 
 # Buffer-pool budget: a size (suffixes k/m/g/t, base-1024), or a share of the
-# machine's total memory minus a 4 GiB reserve for allocations outside the
-# pool. Defaults to 80%.
+# machine's memory, or of its container's limit, minus a 4 GiB reserve for
+# allocations outside the pool. Defaults to 80%.
 # memory: 32g
 
 # Dispatch worker threads. Defaults to the machine's core count.

@@ -130,11 +130,31 @@ all of them out.
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `memory` | `80%` | Buffer-pool budget: a [size](#sizes-and-intervals) such as `32g`, or a percentage of the machine's physical memory. A percentage holds back a 4 GiB reserve for allocations outside the pool, so `80%` on a 64 GiB machine is a 47 GiB pool. Pivot checks that the budget fits available memory before starting. |
+| `memory` | `80%` | Buffer-pool budget: a [size](#sizes-and-intervals) such as `32g`, or a percentage of the machine's physical memory, or of its container's memory limit if that is lower. A percentage holds back a 4 GiB reserve for allocations outside the pool, so `80%` on a 64 GiB machine is a 47 GiB pool. Pivot checks that the budget fits available memory before starting. |
 | `workers` | Machine core count | Dispatch worker threads. Must be at least one. |
 | `spill_directory` | Not set | Directory where a `GROUP BY` that needs more memory than the buffer pool has writes rows out to disk. Without it nothing is spilled, and such a query fails instead. Spill files are opened with direct I/O, so the directory has to be on a filesystem that supports it: a local disk does, while tmpfs before Linux 6.6 and some overlay and network filesystems do not. Pivot creates the directory if needed, checks at startup that a spill file can be written and read back there, and refuses to start if it cannot. Each running server or shell needs a directory of its own: Pivot locks it while it runs, refuses to start on one that is already in use, and at startup removes the spill files that a process which stopped without cleaning up left in it. |
 | `datastore_refresh_interval` | `30s` | How often each datastore brings itself up to date with its store: the tables it has and each table's committed files. For a shared remote store, this bounds how stale a query's view of another process's commits can be. This process's own commits are visible immediately. |
 | `log` | `info` | What the server logs to stdout. A level for everything, such as `info` or `debug`, or per-target levels such as `info,dispatch=debug`. |
+
+In a container limited to 5 GiB or less, the default leaves nothing for
+the pool and the server refuses to start. Set `memory` to a size instead. For
+the Docker image, mount a file over `/etc/pivot/pivot.yaml` that keeps the
+image's other settings:
+
+```yaml
+memory: 2g
+server:
+  bind: 0.0.0.0:5432
+metastore:
+  kind: file
+  path: /var/lib/pivot/metastore.yaml
+```
+
+```sh
+docker run -m 4g -p 5432:5432 --security-opt seccomp=unconfined \
+  -v "$PWD/pivot.yaml:/etc/pivot/pivot.yaml:ro" \
+  -v pivot-data:/var/lib/pivot pivotlake/pivot
+```
 
 ## Server
 

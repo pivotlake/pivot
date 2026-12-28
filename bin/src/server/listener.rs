@@ -82,12 +82,12 @@ pub enum Error {
     #[error("failed to create the statement executor: {0}")]
     CreateExecutor(crate::execution::Error),
     #[error(transparent)]
-    MachineTooSmall(#[from] crate::memory::MachineTooSmall),
+    TooLittleMemory(#[from] crate::memory::TooLittleMemory),
     #[error(
-        "the buffer pool needs {} GiB but the machine only has {} GiB available right now; \
-         every pool slot is faulted in at startup, so booting would be killed by the OOM \
-         killer part way through. Free memory on the machine, or lower the budget with the \
-         `memory` config key",
+        "the buffer pool needs more than {} GiB but only {} GiB is available right now, on this \
+         machine or within its container's limit; every pool slot is faulted in at startup, so \
+         booting would be killed by the OOM killer part way through. Free memory, raise the \
+         container's limit, or lower the budget with the `memory` config key",
         .requested_bytes / GIB,
         .available_bytes / GIB,
     )]

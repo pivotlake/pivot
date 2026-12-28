@@ -17,16 +17,17 @@ cargo install --path bin
 pivot open ./pivot-data
 ```
 
-The CLI uses every available dispatch worker and assigns 80% of physical
-memory, minus a 4 GiB reserve for allocations outside the pool, to the dispatch
-buffer pool. Override either resource independently:
+The CLI uses every available dispatch worker and assigns 80% of the machine's
+memory, or of its container's limit, minus a 4 GiB reserve for allocations
+outside the pool, to the dispatch buffer pool. Override either resource
+independently:
 
 ```sh
 pivot open ./pivot-data --memory 8g --workers 4
 ```
 
 `--memory` accepts base-1024 `k`, `m`, `g`, and `t` suffixes, or a share of
-physical memory such as `50%`. Pivot checks the budget against memory currently
+that memory such as `50%`. Pivot checks the budget against memory currently
 available before faulting in the pool, and exits with an error instead of
 risking an OOM kill when it does not fit.
 
@@ -117,7 +118,7 @@ never rewrites the file. `metastore` names the file the server does write to,
 where `CREATE USER` lands.
 
 ```yaml
-memory: 32g                 # default 80%: that share of total RAM minus 4 GiB
+memory: 32g                 # default 80%: that share of RAM, or of a container's limit, minus 4 GiB
 workers: 16                 # default: number of cores
 spill_directory: /var/lib/pivot/spill  # where queries short of memory spill; omitted means no spilling
 datastore_refresh_interval: 30s  # default 30s

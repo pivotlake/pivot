@@ -86,9 +86,9 @@ const DEFAULT_DISK_CACHE_MAX_OBJECTS: usize = 65536;
 #[derive(Deserialize)]
 #[serde(from = "RawConfig")]
 pub struct Config {
-    /// Memory budget for the buffer pool: a size such as `32g`, or a share of
-    /// the machine's total memory such as `80%` (the default) minus a reserve
-    /// for allocations outside the pool, see [`MemoryBudget`].
+    /// Memory budget for the buffer pool: a size such as `32g`, or a share such
+    /// as `80%` (the default) of the memory the process can use, minus a
+    /// reserve for allocations outside the pool, see [`MemoryBudget`].
     pub memory: MemoryBudget,
     /// Number of dispatch worker threads. Defaults to the machine's core count.
     pub workers: Option<usize>,

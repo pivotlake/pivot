@@ -14,9 +14,8 @@ use datastore_pivotlake::{
 };
 use dispatch::{BUFFER_SIZE, DataFlowDispatcher, Dispatch, SpillDirectory};
 use object_storage::{AmbientExternalStoreFactory, ObjectStore, open_store};
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
-use crate::memory::MemoryBudget;
+use crate::memory::{MemoryBudget, get_available_memory, get_total_memory};
 use crate::shell::ShellTarget;
 
 const MIB: u64 = 1024 * 1024;
@@ -24,7 +23,7 @@ const MIB: u64 = 1024 * 1024;
 /// Optional resource limits for an embedded shell instance.
 ///
 /// Omitted fields keep the production CLI defaults: all available dispatch
-/// workers and the same share of physical memory `pivot server` takes, see
+/// workers and the same share of memory `pivot server` takes, see
 /// [`MemoryBudget::default`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellLimits {
@@ -47,7 +46,7 @@ enum ResourceLimitError {
     )]
     MemoryTooSmall { requested_bytes: u64 },
     #[error(
-        "the buffer pool needs {} MiB but the machine only has {} MiB available right now; every pool slot is faulted in at startup, so opening would be killed by the OOM killer part way through. Free memory on the machine, or lower the budget with `--memory`",
+        "the buffer pool needs more than {} MiB but only {} MiB is available right now, on this machine or within its container's limit; every pool slot is faulted in at startup, so opening would be killed by the OOM killer part way through. Free memory, raise the container's limit, or lower the budget with `--memory`",
         .requested_bytes / MIB,
         .available_bytes / MIB,
     )]
@@ -172,7 +171,7 @@ impl ShellInstance {
         let memory_bytes = limits
             .memory
             .unwrap_or_default()
-            .resolve(memory().total_memory())?;
+            .resolve(get_total_memory())?;
         if memory_bytes < BUFFER_SIZE as u64 {
             return Err(ResourceLimitError::MemoryTooSmall {
                 requested_bytes: memory_bytes,
@@ -180,8 +179,8 @@ impl ShellInstance {
             .into());
         }
 
-        let available_bytes = memory().available_memory();
-        if memory_bytes > available_bytes {
+        let available_bytes = get_available_memory();
+        if memory_bytes >= available_bytes {
             return Err(ResourceLimitError::InsufficientMemory {
                 requested_bytes: memory_bytes,
                 available_bytes,
@@ -357,8 +356,4 @@ async fn open_datastore(
         )
         .await?),
     }
-}
-
-fn memory() -> System {
-    System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()))
 }

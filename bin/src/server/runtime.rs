@@ -12,6 +12,7 @@ use dispatch::{BUFFER_SIZE, DataFlowDispatcher, Dispatch, SpillDirectory};
 use metastore_disk::{DiskMetastore, MetastoreConfig};
 use tracing::{error, info};
 
+use crate::memory::{get_available_memory, get_total_memory};
 use crate::server::config::MetastoreStore;
 use crate::server::mapped_files::populate_mapped_files;
 use crate::server::{Config, Error, Server, raise_open_file_limit};
@@ -58,24 +59,6 @@ fn wait_for_shutdown_signal() -> impl std::future::Future<Output = ()> {
             error!(%error, "failed to listen for Ctrl-C");
         }
     }
-}
-
-/// Return the machine's total physical memory in bytes.
-fn get_total_memory() -> usize {
-    read_memory().total_memory() as usize
-}
-
-/// Return how many bytes a new allocation on this machine can actually get hold
-/// of: free pages plus what the kernel can reclaim without swapping.
-fn get_available_memory() -> usize {
-    read_memory().available_memory() as usize
-}
-
-/// One reading of the machine's memory, as the OS reports it now.
-fn read_memory() -> sysinfo::System {
-    sysinfo::System::new_with_specifics(
-        sysinfo::RefreshKind::nothing().with_memory(sysinfo::MemoryRefreshKind::everything()),
-    )
 }
 
 fn build_metastore(
@@ -165,14 +148,14 @@ pub fn run(options: ServerOptions) -> Result<(), Error> {
             None
         }
     };
-    let pool_bytes = config.memory.resolve(get_total_memory() as u64)? as usize;
+    let pool_bytes = config.memory.resolve(get_total_memory())? as usize;
     // The pool is a share of *total* memory, but every one of its slots is
-    // faulted in while the workers start, so what it has to fit into is what the
-    // machine has free. Asking for more than that is not a slower server: it is
+    // faulted in while the workers start, so what it has to fit into is what is
+    // available now. Asking for all of that is not a slower server: it is
     // an OOM kill part way through boot, which leaves nobody around to say why.
-    let available_bytes = get_available_memory();
+    let available_bytes = get_available_memory() as usize;
     info!(pool_bytes, available_bytes, "buffer pool memory budget");
-    if pool_bytes > available_bytes {
+    if pool_bytes >= available_bytes {
         return Err(Error::InsufficientMemory {
             requested_bytes: pool_bytes,
             available_bytes,

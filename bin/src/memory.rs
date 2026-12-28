@@ -1,20 +1,22 @@
 //! The buffer-pool budget a `pivot` process takes, shared by `pivot server`
-//! and `pivot open`: an absolute size, or a share of the machine's memory.
+//! and `pivot open`: an absolute size, or a share of the memory the process can
+//! use.
 
 use std::str::FromStr;
 
 use dispatch::BUFFER_SIZE;
 use metastore_disk::ByteSize;
 use serde::Deserialize;
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 /// Bytes in a gibibyte, the unit memory budgets are reported in.
 pub const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Share of the machine's physical memory the buffer pool takes when no budget
-/// is configured.
+/// Share of the memory this process can use that the buffer pool takes when no
+/// budget is configured.
 pub const DEFAULT_MEMORY_PCT: u64 = 80;
 
-/// Memory held back from a share-of-the-machine budget for allocations that do
+/// Memory held back from a share-of-memory budget for allocations that do
 /// not come from the ring: catalogs, file metadata, plan caches and the like.
 ///
 /// HACK: those allocations still go through the global allocator, so a pool
@@ -23,8 +25,27 @@ pub const DEFAULT_MEMORY_PCT: u64 = 80;
 /// ring and the pool budget is the whole memory budget.
 pub const OVERHEAD_RESERVE_BYTES: u64 = 4 * GIB;
 
+/// The machine's total memory, or its container's limit when that is lower.
+pub fn get_total_memory() -> u64 {
+    let system = read_memory();
+    system
+        .cgroup_limits()
+        .map_or(system.total_memory(), |container| container.total_memory)
+}
+
+/// The host's free memory (free pages plus what the kernel can reclaim without
+/// swapping), capped at the container's limit, which the host's number ignores.
+pub fn get_available_memory() -> u64 {
+    read_memory().available_memory().min(get_total_memory())
+}
+
+/// One reading of the machine's memory, as the OS reports it now.
+fn read_memory() -> System {
+    System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()))
+}
+
 /// A buffer-pool budget as the config file or the command line spells it: an
-/// absolute size such as `32g`, or a share of the machine's physical memory
+/// absolute size such as `32g`, or a share of the memory this process can use
 /// such as `80%`, from which [`OVERHEAD_RESERVE_BYTES`] is held back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryBudget {
@@ -66,31 +87,32 @@ impl<'de> Deserialize<'de> for MemoryBudget {
     }
 }
 
-/// The machine cannot fit one pool slot next to the overhead reserve.
+/// The memory cannot fit one pool slot next to the overhead reserve.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "this machine's {} GiB is too little for a buffer-pool budget of {memory_pct}% of memory \
-     minus a {} GiB reserve; set an absolute one with `--memory` or the `memory` config key",
+    "the {} GiB this process can use (the machine's memory, or its container's limit) is too \
+     little for a buffer-pool budget of {memory_pct}% of memory minus a {} GiB reserve; set an \
+     absolute one with `--memory` or the `memory` config key",
     .total_bytes / GIB,
     OVERHEAD_RESERVE_BYTES / GIB,
 )]
-pub struct MachineTooSmall {
+pub struct TooLittleMemory {
     total_bytes: u64,
     memory_pct: u64,
 }
 
 impl MemoryBudget {
-    /// The pool's byte budget on a machine with `total_bytes` of physical
+    /// The pool's byte budget for a process that can use `total_bytes` of
     /// memory: the size as written, or the share of `total_bytes` minus
     /// [`OVERHEAD_RESERVE_BYTES`].
-    pub fn resolve(self, total_bytes: u64) -> Result<u64, MachineTooSmall> {
+    pub fn resolve(self, total_bytes: u64) -> Result<u64, TooLittleMemory> {
         match self {
             Self::Bytes(size) => Ok(size.as_bytes()),
             Self::Percent(memory_pct) => {
                 let share = total_bytes * memory_pct / 100;
                 let pool_bytes = share.saturating_sub(OVERHEAD_RESERVE_BYTES);
                 if pool_bytes < BUFFER_SIZE as u64 {
-                    return Err(MachineTooSmall {
+                    return Err(TooLittleMemory {
                         total_bytes,
                         memory_pct,
                     });
@@ -114,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn a_percentage_is_a_share_of_the_machine_minus_the_reserve() {
+    fn a_percentage_is_a_share_of_memory_minus_the_reserve() {
         let budget: MemoryBudget = "50%".parse().unwrap();
 
         assert_eq!(budget, MemoryBudget::Percent(50));

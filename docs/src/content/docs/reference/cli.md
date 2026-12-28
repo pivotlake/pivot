@@ -260,19 +260,19 @@ configuration file. The value takes one of two forms:
 | Form | Example | Meaning |
 | --- | --- | --- |
 | Size | `512m`, `32g`, `1t` | Exactly this many bytes. The suffixes `k`, `m`, `g`, and `t`, each optionally followed by `b`, are base-1024 and case-insensitive. A number without a suffix is bytes. Fractions such as `1.5g` are rejected. |
-| Percentage | `50%` | This share of the machine's physical memory, minus 4 GiB reserved for memory used outside the pool. From `1%` to `100%`. |
+| Percentage | `50%` | This share of the machine's physical memory, or of its container's memory limit if that is lower, minus 4 GiB reserved for memory used outside the pool. From `1%` to `100%`. |
 
 The default is `80%`.
 
 The pool is divided into 2 MiB slots, so the budget must be at least 2 MiB.
 Every slot is allocated as the process starts, so Pivot refuses to start when
-the budget exceeds the memory currently available, rather than being killed
-by the operating system partway through startup.
+the budget would take all the memory currently available, or more, rather
+than being killed by the operating system partway through startup.
 
 :::note
-On a machine with little memory, the 4 GiB reserve can leave nothing for the
-pool, which is an error. Pass an absolute size instead, such as
-`--memory 1g`.
+On a machine or in a container with little memory, the 4 GiB reserve can
+leave nothing for the pool, which is an error. Pass an absolute size instead,
+such as `--memory 1g`.
 :::
 
 ## Environment variables

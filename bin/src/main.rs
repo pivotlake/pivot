@@ -81,8 +81,9 @@ enum PivotCommand {
         warehouse: Option<String>,
 
         /// Buffer-pool memory budget: a size (suffixes k/m/g/t, base-1024), or
-        /// a share of the machine's physical memory such as 80%, the default,
-        /// minus a 4 GiB reserve for allocations outside the pool.
+        /// a share such as 80%, the default, of the machine's memory or its
+        /// container's limit, minus a 4 GiB reserve for allocations outside
+        /// the pool.
         #[arg(long, value_name = "SIZE")]
         memory: Option<MemoryBudget>,
 
