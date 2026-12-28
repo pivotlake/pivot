@@ -26,6 +26,7 @@ running on the machine. "Before" is pivot's own plan on the same server.
 | Function | Query | Before | With the function | Answers |
 | --- | --- | --- | --- | --- |
 | `weekly_remote_sales` | q02, in place of its `wswscs` sub-query | 7.97 s | 0.24 s | the same 2,513 rows |
+| `evening_store_visits` | q96, the whole query | 0.85 s | 0.66 s | the same row; also for other arguments (0.78 s → 0.69 s) |
 
 Notes:
 
@@ -33,3 +34,7 @@ Notes:
   null values": some sums of the answer are NULL), so its answers are compared cell by cell with
   `check_mismatches.sql` (no rows expected) and `check_matches.sql` (1,848 cells), and through the
   full query.
+- `evening_store_visits` spends about three quarters of its time in pivot's own scan (expanding
+  the NULLs of the three key columns and decoding them for every row), so it is only a little
+  faster than pivot's plan. `answer_plan/unused_level_counts.rs` is proved but not used: a start on
+  counting present rows straight from the stored levels.
