@@ -114,7 +114,7 @@ pub proof fn bytes_have_an_order(first: Seq<u8>, second: Seq<u8>, third: Seq<u8>
 }
 
 /// Of two different byte sequences, one is before the other, and only one.
-proof fn different_bytes_are_in_one_order(bytes: Seq<u8>, other: Seq<u8>)
+pub proof fn different_bytes_are_in_one_order(bytes: Seq<u8>, other: Seq<u8>)
     requires
         bytes != other,
     ensures

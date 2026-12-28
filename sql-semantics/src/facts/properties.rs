@@ -4,6 +4,9 @@ use crate::facts::aggregated_values::{
     extreme_is_found, floats_have_the_value_of_each_row, sum_adds_a_row,
 };
 use crate::facts::joined_rows::join_two_rows;
+use crate::facts::sorted_rows::{
+    bytes_are_not_before_themselves, can_be_compared, different_bytes_are_in_one_order,
+};
 use crate::sql::aggregate::{
     Additions, AggregateFunction, aggregate, aggregate_to_any, are_right_results, can_return,
     evaluate_aggregate, evaluate_aggregates, evaluate_group_key, find_floats, find_group_keys,
@@ -98,6 +101,33 @@ proof fn a_value_outside_one_bound_is_not_between(value: int, bound: int)
         ) == Value::Boolean(false),
 {
     assert(seq![Value::Null, Value::Boolean(false)][1] == Value::Boolean(false));
+}
+
+/// Two values are equal only if they are the same, and one is less if the other one is greater.
+proof fn both_sides_of_a_comparison_agree(value: Value, other: Value)
+    requires
+        value != Value::Null,
+        other != Value::Null,
+        can_be_compared(value, other),
+    ensures
+        compare(value, CompareType::Equal, other) == Value::Boolean(value == other),
+        compare(value, CompareType::Less, other) == compare(other, CompareType::Greater, value),
+        compare(value, CompareType::LessEqual, other) == compare(
+            other,
+            CompareType::GreaterEqual,
+            value,
+        ),
+{
+    match (value, other) {
+        (Value::Text(bytes), Value::Text(other)) | (Value::Binary(bytes), Value::Binary(other)) => {
+            bytes_are_not_before_themselves(bytes);
+            if bytes != other {
+                different_bytes_are_in_one_order(bytes, other);
+            }
+        },
+        (Value::Float(number), Value::Float(other)) => every_float_has_its_own_place(number, other),
+        _ => {},
+    }
 }
 
 /// Two floats are only equal if they are the same float, so that `value = value` is true for
