@@ -4,6 +4,12 @@
 //! These have to be right, because every proof builds on them:
 //!
 //! - `sql` defines which rows each operator of a plan returns.
+//! - `pipeline` has what a chain of operators is built with. Next to each interface is the code
+//!   behind it.
+//! - `query` says what it means that a query returns the right rows.
+//!
+//! Verus does not read the code behind the interfaces, which is marked with
+//! `#[cfg(not(verus_only))]` or `verifier::external`.
 //!
 //! Check everything, with the Verus release that `vstd` in `Cargo.toml` belongs to:
 //!
@@ -48,6 +54,9 @@ macro_rules! trusted_body {
     };
 }
 
+pub mod pipeline;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod query;
 pub mod sql;
 #[cfg(test)]
 mod test_values;

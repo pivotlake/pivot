@@ -83,7 +83,7 @@ pub use regexp::{RegexpFullMatch, RegexpReplace};
 pub use regexp_extract::RegexpExtract;
 pub use regexp_jit::RegexpJitReplace;
 pub use round::{Round, Rounding};
-pub use struct_extract::StructExtract;
+pub use struct_extract::{StructExtract, read_struct_field};
 pub use struct_pack::StructPack;
 pub use substring::Substring;
 pub use suffix::Suffix;
