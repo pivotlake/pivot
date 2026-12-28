@@ -3,7 +3,8 @@
 //! - [`datastore`]: the [`Datastore`] and [`DatastoreTransaction`] traits, one
 //!   named data source and the per-query snapshot it opens.
 //! - [`metastore`]: the [`Metastore`] trait, the server's source of which
-//!   datastores it serves and which users may log in.
+//!   datastores it serves, which users may log in, and which functions they created.
+//! - [`functions`]: the functions that users have created, as queries call them.
 //! - [`system`]: the read-only `system` datastore describing the server's own
 //!   catalog.
 //! - [`connections`]: the registry of the connections a server has open, which
@@ -26,20 +27,23 @@
 
 pub mod connections;
 pub mod datastore;
+pub mod functions;
 pub mod metastore;
 pub mod staged_commit;
 pub mod system;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use connections::ConnectionRegistry;
 use crossbeam_deque::Injector;
 use datastore::DatastoreTransaction;
 use dispatch::{DataFlowDispatcher, OneShotNullaryFactory, RecordBatchOperatorSpec};
-use metastore::Metastore;
+use functions::{UserFunction, UserFunctions};
+use metastore::{Metastore, SavedFunction};
 use object_storage::ExternalStoreFactory;
+use planner::TableFunction;
 use planner::catalog::{
     BoundTable, CatalogTransaction, CreateSchemaRequest, CreateTableRequest, CreateUserRequest,
     DropTableRequest, Error as CatalogError, Result as CatalogResult, SchemaCreation,
@@ -68,6 +72,15 @@ pub enum Error {
     MissingDefaultDatastore(String),
     #[error("no datastore named `{0}`")]
     UnknownDatastore(String),
+    #[error("function `{0}` already exists")]
+    FunctionExists(String),
+    #[error("function `{0}` does not exist")]
+    UnknownFunction(String),
+    #[error("cannot save function `{name}`: {error}")]
+    FunctionNotSaved {
+        name: String,
+        error: metastore::Error,
+    },
 }
 
 /// Process-level dependencies for reading files outside the configured
@@ -109,6 +122,9 @@ pub struct PivotCatalog {
     /// `system.connections` reports. A frontend that accepts connections
     /// registers them here; one that accepts none leaves it empty.
     connections: Arc<ConnectionRegistry>,
+    /// The functions that users have created. They change together with the ones
+    /// that the metastore has saved, while this is locked.
+    functions: Arc<RwLock<UserFunctions>>,
 }
 
 impl PivotCatalog {
@@ -123,12 +139,18 @@ impl PivotCatalog {
         if !datastores.contains_key(&default_name) {
             return Err(Error::MissingDefaultDatastore(default_name));
         }
+        let mut functions = UserFunctions::default();
+        for name in metastore.functions().keys() {
+            let reason = "it is still being checked and compiled after the start of the server";
+            functions.insert(name, UserFunction::Unavailable(reason.to_string()));
+        }
         Ok(Self {
             datastores: Arc::new(datastores),
             default_name,
             metastore,
             external_parquet_read_context: None,
             connections: Arc::new(ConnectionRegistry::default()),
+            functions: Arc::new(RwLock::new(functions)),
         })
     }
 
@@ -164,6 +186,59 @@ impl PivotCatalog {
     /// Where a frontend registers the connections it accepts.
     pub fn connections(&self) -> &Arc<ConnectionRegistry> {
         &self.connections
+    }
+
+    /// Whether a user has created a function `name`.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.functions.read().unwrap().has(name)
+    }
+
+    /// Saves a function, and lets queries call it. `replaces` says whether it can
+    /// take the place of one with the same name.
+    pub fn create_function(
+        &self,
+        function: Arc<dyn TableFunction>,
+        saved: SavedFunction,
+        replaces: bool,
+    ) -> Result<()> {
+        let name = function.name().to_string();
+        let mut functions = self.functions.write().unwrap();
+        if functions.has(&name) && !replaces {
+            return Err(Error::FunctionExists(name));
+        }
+        if let Err(error) = self.metastore.save_function(&name, saved) {
+            return Err(Error::FunctionNotSaved { name, error });
+        }
+        functions.insert(&name, UserFunction::Ready(function));
+        Ok(())
+    }
+
+    /// Removes the function `name`. Queries that call it already are not affected.
+    pub fn drop_function(&self, name: &str) -> Result<()> {
+        let mut functions = self.functions.write().unwrap();
+        if !functions.has(name) {
+            return Err(Error::UnknownFunction(name.to_string()));
+        }
+        if let Err(error) = self.metastore.remove_function(name) {
+            let name = name.to_string();
+            return Err(Error::FunctionNotSaved { name, error });
+        }
+        functions.remove(name);
+        Ok(())
+    }
+
+    /// The functions that were saved, by their names.
+    pub fn saved_functions(&self) -> BTreeMap<String, SavedFunction> {
+        self.metastore.functions()
+    }
+
+    /// Says what has become of a function that was saved before the server started. It has no
+    /// effect if a user has replaced or dropped the function in the meantime.
+    pub fn restore_function(&self, name: &str, saved: &SavedFunction, function: UserFunction) {
+        let mut functions = self.functions.write().unwrap();
+        if self.metastore.functions().get(name) == Some(saved) {
+            functions.insert(name, function);
+        }
     }
 
     pub fn datastore_names(&self) -> Vec<String> {
@@ -222,6 +297,7 @@ impl PivotCatalog {
             external_parquet_read_context: self.external_parquet_read_context.clone(),
             connections: self.connections.clone(),
             staged_users: Arc::new(Injector::new()),
+            functions: self.functions.read().unwrap().clone(),
         })
     }
 }
@@ -253,6 +329,8 @@ pub struct PivotTransaction {
     /// [`PivotUserCreation`]), applied to the metastore at commit and dropped
     /// on rollback. Shared (`Arc`) with the staging dataflow's workers.
     staged_users: Arc<Injector<CreateUserRequest>>,
+    /// The functions that users had created when the transaction began.
+    functions: UserFunctions,
 }
 
 impl PivotTransaction {
@@ -349,6 +427,10 @@ impl CatalogTransaction for PivotTransaction {
             return Ok(None);
         };
         sub_transaction.bind_table(&reference.datastore, &reference.schema_qualified_name())
+    }
+
+    fn find_table_function(&self, name: &str) -> CatalogResult<Option<Arc<dyn TableFunction>>> {
+        self.functions.find(name)
     }
 
     fn bind_read_parquet(&self, location: &str) -> CatalogResult<Box<dyn BoundTable>> {
@@ -523,6 +605,7 @@ mod tests {
     use crate::datastore::DatastoreTableMetadata;
     use crate::metastore::{DEFAULT_USER_NAME, UserAuth};
     use planner::catalog::SchemaQualifiedTableName;
+    use planner::{ScalarValue, TableFunctionSignature};
 
     /// A datastore holding no tables: enough for the composite to register it
     /// and hand it back by name.
@@ -575,8 +658,10 @@ mod tests {
 
     /// A metastore serving no datastores and only the built-in trusted user:
     /// the catalogs here get their datastores handed in directly.
-    #[derive(Debug)]
-    struct TrustMetastore;
+    #[derive(Debug, Default)]
+    struct TrustMetastore {
+        functions: Mutex<BTreeMap<String, SavedFunction>>,
+    }
 
     #[async_trait::async_trait]
     impl Metastore for TrustMetastore {
@@ -594,6 +679,103 @@ mod tests {
         fn user_auth(&self, username: &str) -> Option<UserAuth> {
             (username == DEFAULT_USER_NAME).then_some(UserAuth::Trust)
         }
+
+        fn functions(&self) -> BTreeMap<String, SavedFunction> {
+            self.functions.lock().unwrap().clone()
+        }
+
+        fn save_function(&self, name: &str, function: SavedFunction) -> metastore::Result<()> {
+            let mut functions = self.functions.lock().unwrap();
+            functions.insert(name.to_string(), function);
+            Ok(())
+        }
+
+        fn remove_function(&self, name: &str) -> metastore::Result<()> {
+            self.functions.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    fn open_catalog(metastore: Arc<TrustMetastore>) -> PivotCatalog {
+        let datastore: Arc<dyn Datastore> = Arc::new(EmptyDatastore);
+        let datastores = HashMap::from([(DEFAULT_DATASTORE_NAME.to_string(), datastore)]);
+        PivotCatalog::new(datastores, DEFAULT_DATASTORE_NAME.to_string(), metastore).unwrap()
+    }
+
+    /// A function that only has a name.
+    struct NamedFunction(&'static str);
+
+    impl TableFunction for NamedFunction {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn signatures(&self) -> Vec<TableFunctionSignature> {
+            Vec::new()
+        }
+
+        fn bind(
+            &self,
+            _arguments: &[ScalarValue],
+            _transaction: &dyn CatalogTransaction,
+        ) -> CatalogResult<Box<dyn BoundTable>> {
+            unreachable!("no test calls it")
+        }
+    }
+
+    fn save(statement: &str) -> SavedFunction {
+        SavedFunction {
+            statement: statement.to_string(),
+            files: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn transactions_have_the_functions_that_there_were_when_they_began() {
+        let catalog = open_catalog(Arc::default());
+        let find = Arc::new(NamedFunction("find"));
+
+        let before = catalog.begin_transaction();
+        catalog
+            .create_function(find.clone(), save("1"), false)
+            .unwrap();
+        let after = catalog.begin_transaction();
+        let again = catalog.create_function(find.clone(), save("2"), false);
+        catalog.create_function(find, save("3"), true).unwrap();
+        let saved = catalog.saved_functions();
+        catalog.drop_function("FIND").unwrap();
+
+        assert!(before.find_table_function("find").unwrap().is_none());
+        assert!(after.find_table_function("Find").unwrap().is_some());
+        assert!(matches!(again, Err(Error::FunctionExists(_))));
+        assert_eq!(saved["find"], save("3"));
+        assert!(matches!(
+            catalog.drop_function("find"),
+            Err(Error::UnknownFunction(_))
+        ));
+    }
+
+    #[test]
+    fn a_saved_function_can_be_called_when_it_is_restored() {
+        let metastore = Arc::new(TrustMetastore::default());
+        metastore.save_function("find", save("1")).unwrap();
+        metastore.save_function("replaced", save("1")).unwrap();
+        let catalog = open_catalog(metastore);
+        let find = |name| catalog.begin_transaction().find_table_function(name);
+        let failed = || UserFunction::Unavailable("it failed".to_string());
+
+        let not_ready = find("find").err().unwrap().to_string();
+        let replacement = Arc::new(NamedFunction("replaced"));
+        catalog
+            .create_function(replacement, save("2"), true)
+            .unwrap();
+        let ready = UserFunction::Ready(Arc::new(NamedFunction("find")));
+        catalog.restore_function("find", &save("1"), ready);
+        catalog.restore_function("replaced", &save("1"), failed());
+
+        assert!(not_ready.contains("still being checked"), "{not_ready}");
+        assert!(find("find").unwrap().is_some());
+        assert!(find("replaced").unwrap().is_some());
     }
 
     #[test]
@@ -601,7 +783,7 @@ mod tests {
         let error = PivotCatalog::new(
             HashMap::new(),
             DEFAULT_DATASTORE_NAME.to_string(),
-            Arc::new(TrustMetastore),
+            Arc::new(TrustMetastore::default()),
         )
         .unwrap_err();
 
@@ -617,7 +799,7 @@ mod tests {
         let catalog = PivotCatalog::new(
             HashMap::from([(DEFAULT_DATASTORE_NAME.to_string(), datastore)]),
             DEFAULT_DATASTORE_NAME.to_string(),
-            Arc::new(TrustMetastore),
+            Arc::new(TrustMetastore::default()),
         )
         .unwrap();
 

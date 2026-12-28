@@ -143,21 +143,24 @@
 //! takes over its authentication method entirely: give it a `password` or a
 //! `scram-sha-256` verifier to require a password of it.
 //!
+//! The metastore file also holds the functions that users created, under
+//! `functions`: the statement that created each, and the files of its source.
+//!
 //! An S3 secret's keys are inline, so a file holding one should be readable only
 //! by the PivotDB process (a GCS secret's key stays in the file
 //! `credentials_file` points at). A `password` is exactly as sensitive as it
 //! sounds, and a verifier, while not a password (the password cannot be
 //! recovered from it), is still worth the same care.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use catalog::Datastore;
 use catalog::metastore::{
-    DEFAULT_USER_NAME, Metastore, SCRAM_ITERATIONS, SCRAM_SALT_LEN, ScramVerifier, UserAuth,
-    format_scram_verifier, parse_scram_verifier,
+    DEFAULT_USER_NAME, Metastore, SCRAM_ITERATIONS, SCRAM_SALT_LEN, SavedFunction, ScramVerifier,
+    UserAuth, format_scram_verifier, parse_scram_verifier,
 };
 use datastore_iceberg::{IcebergCatalogAuth, IcebergCatalogConfig, IcebergDatastore};
 use datastore_pivotlake::{
@@ -275,6 +278,25 @@ impl DiskMetastore {
         Arc::new(SecretExternalStoreFactory {
             secrets: self.secrets.clone(),
         })
+    }
+
+    /// Changes the functions in the metastore file, durably. If it cannot be written, they
+    /// stay as they were.
+    fn change_functions(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, SavedFunction>),
+    ) -> Result<()> {
+        let Some(path) = &self.metastore_file else {
+            return Err(Error::NoMetastoreFile);
+        };
+        let mut metastore_config = self.metastore_config.write().unwrap();
+        let before = metastore_config.functions.clone();
+        change(&mut metastore_config.functions);
+        if let Err(error) = write_config(path, &metastore_config) {
+            metastore_config.functions = before;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Add a user to the metastore config, durably: refuse a name either
@@ -447,6 +469,24 @@ impl Metastore for DiskMetastore {
         DiskMetastore::create_user(self, username, password)
             .map_err(|error| Box::new(error) as catalog::metastore::Error)
     }
+
+    fn functions(&self) -> BTreeMap<String, SavedFunction> {
+        self.metastore_config.read().unwrap().functions.clone()
+    }
+
+    fn save_function(&self, name: &str, function: SavedFunction) -> catalog::metastore::Result<()> {
+        self.change_functions(|functions| {
+            functions.insert(name.to_ascii_lowercase(), function);
+        })?;
+        Ok(())
+    }
+
+    fn remove_function(&self, name: &str) -> catalog::metastore::Result<()> {
+        self.change_functions(|functions| {
+            functions.remove(&name.to_ascii_lowercase());
+        })?;
+        Ok(())
+    }
 }
 
 /// The [`UserAuth`] a password grants: a SCRAM verifier over a fresh random
@@ -548,7 +588,7 @@ pub enum Error {
     #[error("user `{name}` is defined in the config file, which the server never rewrites")]
     UserInConfig { name: String },
     #[error(
-        "creating a user requires a metastore file; add a `metastore` section naming one to the config file"
+        "creating a user or a function requires a metastore file; add a `metastore` section naming one to the config file"
     )]
     NoMetastoreFile,
     #[error(
@@ -568,7 +608,8 @@ pub enum Error {
 }
 
 /// The datastores and users of a metastore, as written: the config file's
-/// top-level entries, and the standalone metastore file, share this shape.
+/// top-level entries, and the standalone metastore file, share this shape. The
+/// functions are only in the metastore file.
 ///
 /// Unknown keys are rejected: a misspelled `users` section would otherwise be
 /// dropped in silence and unexpectedly select the built-in trusted `pivot` user.
@@ -584,6 +625,10 @@ pub struct MetastoreConfig {
     users: HashMap<String, UserConfig>,
     #[serde(default, serialize_with = "sorted_by_name")]
     secrets: HashMap<String, SecretConfig>,
+    /// What `CREATE FUNCTION` has saved. Only the metastore file has it: the
+    /// config file is the operator's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    functions: BTreeMap<String, SavedFunction>,
 }
 
 impl MetastoreConfig {
@@ -597,6 +642,7 @@ impl MetastoreConfig {
             datastores,
             users,
             secrets,
+            functions: BTreeMap::new(),
         }
     }
 }

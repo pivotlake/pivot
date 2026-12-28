@@ -1191,6 +1191,7 @@ dependencies = [
  "object-storage",
  "parquet-engine",
  "planner",
+ "serde",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
