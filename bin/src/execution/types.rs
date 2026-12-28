@@ -8,7 +8,7 @@ use dispatch::{CpuAndIoCounters, LiveStatsSubscription};
 use thiserror::Error;
 use tokio::task::JoinError;
 
-use super::CopyIngest;
+use super::{CopyIngest, FunctionUpload};
 
 /// The session variable every frontend reads to toggle per-statement
 /// execution stats: `SET pivot_stats = true` turns them on for the session,
@@ -67,7 +67,9 @@ pub enum Command {
     CreateTable,
     CreateSchema,
     CreateUser,
+    CreateFunction,
     DropTable,
+    DropFunction,
     Compact,
     Vacuum,
     /// `BEGIN`, `COMMIT` or `ROLLBACK`, answered without doing anything:
@@ -88,7 +90,9 @@ impl Command {
             Self::CreateTable => "CREATE TABLE".to_string(),
             Self::CreateSchema => "CREATE SCHEMA".to_string(),
             Self::CreateUser => "CREATE USER".to_string(),
+            Self::CreateFunction => "CREATE FUNCTION".to_string(),
             Self::DropTable => "DROP TABLE".to_string(),
+            Self::DropFunction => "DROP FUNCTION".to_string(),
             Self::Compact => "COMPACT".to_string(),
             Self::Vacuum => "VACUUM".to_string(),
             Self::Begin => "BEGIN".to_string(),
@@ -125,6 +129,10 @@ pub enum StatementOutput<T> {
     /// commits) or drops the ingest (which aborts and rolls back). A frontend
     /// with no copy-in channel just drops it.
     CopyFromStdin(Box<CopyIngest>),
+    /// A `CREATE FUNCTION ... FROM STDIN`, whose source arrives like the rows of a `COPY`.
+    /// The frontend feeds [`FunctionUpload::push`] and then calls
+    /// [`FunctionUpload::finish`], which creates the function.
+    CreateFunction(Box<FunctionUpload>),
 }
 
 /// Phase timings and aggregate dataflow work for one statement.
@@ -191,6 +199,23 @@ pub enum Error {
     InvalidInsertResult(String),
     #[error("{0}")]
     Copy(String),
+    #[error(
+        "this server cannot create functions: its config file does not say with \
+         `function_tools` where the tools are that check and compile them"
+    )]
+    NoFunctionTools,
+    #[error(transparent)]
+    FunctionCatalog(#[from] catalog::Error),
+    #[error("the saved statement of a function is not a CREATE FUNCTION: {0}")]
+    NotACreateFunction(String),
+    #[error(transparent)]
+    FunctionSource(#[from] verified_functions::SourceError),
+    #[error(transparent)]
+    FunctionCreation(#[from] verified_functions::CreationError),
+    #[error(transparent)]
+    FunctionSyntax(#[from] verified_functions::SyntaxError),
+    #[error(transparent)]
+    FunctionDefinition(#[from] verified_functions::DefinitionError),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

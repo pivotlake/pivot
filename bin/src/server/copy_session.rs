@@ -1,5 +1,7 @@
 //! The pgwire side of `COPY FROM STDIN`: per-session lifecycle around the
-//! executor's running ingest (see [`crate::execution::CopyIngest`]).
+//! executor's running ingest (see [`crate::execution::CopyIngest`]). The source of
+//! a `CREATE FUNCTION` arrives the same way (see
+//! [`crate::execution::FunctionUpload`]).
 //!
 //! The running copy lives in the pgwire session's typed extensions, so its
 //! lifetime is the connection's: dropping an unfinished session (client
@@ -10,7 +12,7 @@
 
 use std::sync::Arc;
 
-use crate::execution::CopyIngest;
+use crate::execution::{Command, CopyIngest, FunctionUpload};
 use catalog::connections::RunningStatement;
 use pgwire::api::ClientInfo;
 use pgwire::error::{ErrorInfo, PgWireError};
@@ -38,11 +40,23 @@ impl Error {
     }
 }
 
-/// One connection's running copy: the executor's ingest plus the first decode
+/// Who takes the bytes that a client sends.
+pub(crate) enum CopyTarget {
+    Table(Box<CopyIngest>),
+    Function(Box<FunctionUpload>),
+}
+
+/// What a finished copy has done.
+pub(crate) enum CopyOutcome {
+    Rows(usize),
+    Command(Command),
+}
+
+/// One connection's running copy: who takes its bytes, plus the first decode
 /// failure. After a failure, later frames are discarded and the error is
 /// reported at `CopyDone`.
 struct ActiveCopy {
-    ingest: CopyIngest,
+    target: CopyTarget,
     error: Option<String>,
     /// Keeps the connection reported as copying, and counts the bytes it
     /// receives, until the copy ends however it ends.
@@ -61,15 +75,14 @@ fn get_slot<C: ClientInfo>(client: &C) -> Result<Arc<CopySessionSlot>, Error> {
         .ok_or(Error::NoActiveCopy)
 }
 
-/// Install a running copy on this pgwire session, returning its column count
-/// for the copy-in response. Refusing a second copy drops the new ingest,
-/// which aborts it. `statement` is the COPY statement the connection is
-/// reported as running.
+/// Install a running copy on this pgwire session. Refusing a second copy drops
+/// the new target, which aborts it. `statement` is the statement the connection
+/// is reported as running.
 pub(crate) async fn begin_copy<C: ClientInfo>(
     client: &C,
-    ingest: CopyIngest,
+    target: CopyTarget,
     statement: RunningStatement,
-) -> Result<usize, Error> {
+) -> Result<(), Error> {
     let slot = client
         .session_extensions()
         .get_or_insert_with(CopySessionSlot::default);
@@ -77,14 +90,13 @@ pub(crate) async fn begin_copy<C: ClientInfo>(
     if active.is_some() {
         return Err(Error::AlreadyActive);
     }
-    let column_count = ingest.column_count();
     statement.receive_copy();
     *active = Some(ActiveCopy {
-        ingest,
+        target,
         error: None,
         statement,
     });
-    Ok(column_count)
+    Ok(())
 }
 
 /// Feed one pgwire `CopyData` payload to this session's active copy. The
@@ -97,22 +109,32 @@ pub(crate) async fn push_copy<C: ClientInfo>(client: &C, data: bytes::Bytes) -> 
     if active.error.is_some() {
         return Ok(());
     }
-    if let Err(error) = active.ingest.push(data).await {
+    let result = match &mut active.target {
+        CopyTarget::Table(ingest) => ingest.push(data).await,
+        CopyTarget::Function(upload) => upload.push(data),
+    };
+    if let Err(error) = result {
         active.error = Some(error.to_string());
     }
     Ok(())
 }
 
-/// Remove and finish this session's active copy: commit and return the row
-/// count, unless a decode error was recorded, in which case the ingest drops
-/// (aborting the dataflow and rolling back) and the error is reported.
-pub(crate) async fn finish_copy<C: ClientInfo>(client: &C) -> Result<usize, Error> {
+/// Remove and finish this session's active copy, which commits it, unless a
+/// decode error was recorded, in which case the target drops (aborting the
+/// dataflow and rolling back) and the error is reported.
+pub(crate) async fn finish_copy<C: ClientInfo>(client: &C) -> Result<CopyOutcome, Error> {
     let slot = get_slot(client)?;
     let active = slot.active.lock().await.take().ok_or(Error::NoActiveCopy)?;
     if let Some(message) = active.error {
         return Err(Error::InvalidData(message));
     }
-    Ok(active.ingest.finish().await?)
+    Ok(match active.target {
+        CopyTarget::Table(ingest) => CopyOutcome::Rows(ingest.finish().await?),
+        CopyTarget::Function(upload) => {
+            upload.finish().await?;
+            CopyOutcome::Command(Command::CreateFunction)
+        }
+    })
 }
 
 /// Remove this session's active copy; dropping it cancels the dataflow and
