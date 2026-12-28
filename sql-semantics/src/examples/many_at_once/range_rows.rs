@@ -4,6 +4,7 @@ use crate::examples::many_at_once::processor::mark_in_range;
 use crate::pipeline::column::Column;
 #[cfg(verus_only)]
 use crate::pipeline::column::is_marked;
+use crate::pipeline::column_value::ColumnValue;
 use crate::pipeline::ring_memory::RingArray;
 use crate::simd::marked_rows::MarkedRows;
 #[cfg(verus_only)]
@@ -12,15 +13,21 @@ use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn is_in_range(column: Seq<Option<i64>>, low: i64, high: i64) -> spec_fn(int) -> bool {
-    |row: int| column[row] matches Some(value) && low <= value <= high
+pub open spec fn is_in_range<T>(
+    column: Seq<Option<T>>,
+    integers: Seq<i64>,
+    low: i64,
+    high: i64,
+) -> spec_fn(int) -> bool {
+    |row: int| column[row] is Some && low <= integers[row] <= high
 }
 
-/// Adds the numbers of the rows whose value is from `low` up to `high` to `rows`, in ascending
-/// order. NULL is in no range.
-pub fn find_in_range<'a>(
-    column: &'a Column<'a, i64>,
-    row_count: usize,
+/// Adds the numbers of the rows whose integer is from `low` up to `high` to `rows`, in ascending
+/// order. `integers` are those of `column`, which can also be a column of times. NULL is in no
+/// range.
+pub fn find_in_range<'a, T: ColumnValue<'a>>(
+    column: &'a Column<'a, T>,
+    integers: &[i64],
     low: i64,
     high: i64,
     marked: &MarkedRows,
@@ -28,27 +35,25 @@ pub fn find_in_range<'a>(
 )
     requires
         marked.is_complete(),
-        row_count == column@.len() <= u32::MAX,
-        old(rows)@.len() + row_count + 8 <= old(rows).capacity(),
+        integers.len() == column@.len() <= u32::MAX,
+        old(rows)@.len() + integers.len() + 8 <= old(rows).capacity(),
     ensures
         final(rows)@ == old(rows)@ + list_passing(
-            is_in_range(column@, low, high),
+            is_in_range(column@, integers@, low, high),
             0,
-            row_count as int,
+            integers.len() as int,
         ),
         final(rows).capacity() == old(rows).capacity(),
 {
-    let values = column.as_slice();
-    let ghost passes = is_in_range(column@, low, high);
+    let row_count = integers.len();
+    let ghost passes = is_in_range(column@, integers@, low, high);
     let mut row: usize = 0;
     assert(rows@ + list_passing(passes, 0, 0) =~= rows@);
     while row_count - row >= 8
         invariant
             marked.is_complete(),
-            row <= row_count == column@.len() == values.len() <= u32::MAX,
-            passes == is_in_range(column@, low, high),
-            forall|i: int|
-                0 <= i < row_count && column@[i] is Some ==> #[trigger] values[i] == column@[i]->Some_0,
+            row <= row_count == column@.len() == integers.len() <= u32::MAX,
+            passes == is_in_range(column@, integers@, low, high),
             old(rows)@.len() + row_count + 8 <= old(rows).capacity() == rows.capacity(),
             rows@ == old(rows)@ + list_passing(passes, 0, row as int),
         decreases row_count - row,
@@ -57,12 +62,12 @@ pub fn find_in_range<'a>(
             passing_are_not_more(passes, 0, row as int);
             passing_of_two_parts(passes, 0, row as int, row + 8);
         }
-        let (in_range, present) = (mark_in_range(values, row, low, high), column.mark_values(row));
+        let (in_range, present) = (mark_in_range(integers, row, low, high), column.mark_values(row));
         let marks = in_range & present;
         proof {
             both_mark(in_range, present);
             assert forall|i: int| 0 <= i < 8 implies #[trigger] is_marked(marks, i) == passes(row + i) by {
-                assert(is_marked(in_range, i) == (low <= values[row + i] <= high));
+                assert(is_marked(in_range, i) == (low <= integers[row + i] <= high));
             }
         }
         marked.append(rows, row as u32, marks, Ghost(passes));
@@ -71,10 +76,8 @@ pub fn find_in_range<'a>(
     }
     while row < row_count
         invariant
-            row <= row_count == column@.len() == values.len() <= u32::MAX,
-            passes == is_in_range(column@, low, high),
-            forall|i: int|
-                0 <= i < row_count && column@[i] is Some ==> #[trigger] values[i] == column@[i]->Some_0,
+            row <= row_count == column@.len() == integers.len() <= u32::MAX,
+            passes == is_in_range(column@, integers@, low, high),
             old(rows)@.len() + row_count + 8 <= old(rows).capacity() == rows.capacity(),
             rows@ == old(rows)@ + list_passing(passes, 0, row as int),
         decreases row_count - row,
@@ -82,10 +85,9 @@ pub fn find_in_range<'a>(
         proof {
             passing_are_not_more(passes, 0, row as int);
         }
-        if let Some(value) = column.read(row as u32) {
-            if low <= value && value <= high {
-                rows.push(row as u32);
-            }
+        let integer = integers[row];
+        if low <= integer && integer <= high && column.read(row as u32).is_some() {
+            rows.push(row as u32);
         }
         assert(rows@ =~= old(rows)@ + list_passing(passes, 0, row + 1));
         row += 1;

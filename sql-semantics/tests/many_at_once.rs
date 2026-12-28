@@ -30,7 +30,7 @@ fn finds_the_rows_in_a_range() {
         let column = Column::<i64>::new(&values);
         for (low, high) in [(-3, 20), (i64::MIN, -50), (5, 4), (i64::MIN, i64::MAX)] {
             let mut rows = RingArray::with_capacity(&mut allocator, values.len() + 8).unwrap();
-            find_in_range(&column, values.len(), low, high, &marked, &mut rows);
+            find_in_range(&column, column.as_slice(), low, high, &marked, &mut rows);
 
             let passes = |row: &u32| {
                 column
