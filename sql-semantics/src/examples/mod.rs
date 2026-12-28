@@ -9,6 +9,8 @@
 //!   in order.
 //! - [`document_rows`] reads values at a path of a variant.
 //! - [`request_teams`] joins two tables.
+//! - [`read_pages`] decodes the pages of a table in place of pivot's decoder, also those of
+//!   variants.
 
 pub mod answer_plan;
 pub mod carry_info;
@@ -31,6 +33,7 @@ pub mod pending_reads;
 #[verus::trusted]
 pub mod pivot_plan;
 pub mod query_definition;
+pub mod read_pages;
 pub mod request_teams;
 pub mod return_rows;
 pub mod scan_table;

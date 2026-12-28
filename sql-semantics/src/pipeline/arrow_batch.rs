@@ -9,7 +9,8 @@ use crate::pipeline::ring_memory::SlabAllocator;
 use crate::sql::function::FunctionEvaluator;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal64Type, Decimal128Type};
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, make_array};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StructArray, make_array};
+use arrow_buffer::NullBuffer;
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat_batches;
@@ -17,6 +18,7 @@ use dispatch::arrays::take;
 use dispatch::arrays::variant::unify_variant_layouts;
 use dispatch::{UnaryError, VariantExtract};
 use parquet_variant::VariantPathElement;
+use parquet_variant_compute::cast_to_variant;
 use planner::expression::extract_variant_path;
 use planner::types::{Type, physical_arrow_type};
 use std::slice;
@@ -144,6 +146,26 @@ pub(crate) fn read_extract(
         extract.as_type.as_ref(),
     )
     .map_err(|error| UnaryError::Operator(error.into()))
+}
+
+/// What the two parts of variants are, which are NULL where one of the parts is.
+pub(crate) fn create_variants(metadata: ArrayRef, values: ArrayRef) -> ArrayRef {
+    let nulls = NullBuffer::union(metadata.nulls(), values.nulls());
+    create_variant_array(vec![metadata, values], nulls)
+}
+
+pub(crate) fn convert_to_variants(values: &ArrayRef) -> Result<ArrayRef, UnaryError> {
+    let variants = cast_to_variant(values).map_err(|error| UnaryError::Operator(error.into()))?;
+    let (_, parts, nulls) = variants.into_inner().into_parts();
+    Ok(create_variant_array(parts, nulls))
+}
+
+/// `parts` are the metadata and the values. The fields are those of any other column of variants.
+fn create_variant_array(parts: Vec<ArrayRef>, nulls: Option<NullBuffer>) -> ArrayRef {
+    let DataType::Struct(fields) = physical_arrow_type(&Type::Variant) else {
+        unreachable!("pivot holds a variant as a struct")
+    };
+    Arc::new(StructArray::new(fields, parts, nulls))
 }
 
 pub(crate) fn create(columns: Vec<ArrayRef>) -> RecordBatch {
