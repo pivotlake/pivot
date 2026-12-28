@@ -9,16 +9,38 @@ use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::operator::all_rows;
 #[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
+#[cfg(verus_only)]
 use crate::sql::order::Answers;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
 #[cfg(verus_only)]
+use parquet_engine::ParquetTable;
+#[cfg(verus_only)]
+use std::sync::Arc;
+#[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
+
+/// The rows of all row groups.
+pub open spec fn table_rows(table: Seq<Seq<Row>>) -> Rows
+    decreases table.len(),
+{
+    if table.len() == 0 {
+        Multiset::empty()
+    } else {
+        table_rows(table.drop_last()).add(table.last().to_multiset())
+    }
+}
+
+/// The rows of each table.
+pub open spec fn rows_of_tables(tables: Seq<Arc<ParquetTable>>) -> Seq<Rows> {
+    tables.map_values(|table: Arc<ParquetTable>| table_rows(table.rows_by_row_group()))
+}
 
 /// The rows all workers sent.
 pub open spec fn rows_of_workers(sent: Seq<Seq<RecordBatch>>) -> Rows
