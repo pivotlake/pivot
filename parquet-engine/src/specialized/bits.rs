@@ -54,6 +54,23 @@ pub fn prefetch_at<T>(values: &[T], index: usize) {
     }
 }
 
+/// Asks the processor to bring `values[index]` into its first-level cache
+/// to be written. Does nothing for an index past the slice.
+#[inline(always)]
+pub fn prefetch_to_write_at<T>(values: &[T], index: usize) {
+    if index < values.len() {
+        // SAFETY: `index` is inside `values`, and a prefetch reads nothing.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::asm!(
+                "prfm pstl1keep, [{address}]",
+                address = in(reg) values.as_ptr().add(index),
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+    }
+}
+
 /// A value an unpacker writes.
 pub trait Unpacked: Copy + Default {
     fn from_word(word: u64) -> Self;
@@ -130,6 +147,9 @@ pub fn read_bits(bytes: &[u8], bit: usize, width: u32) -> u64 {
 
 /// Unpackers that shuffle the bytes each value lies in into one vector lane
 /// per value, then shift and mask all lanes at once.
+#[cfg(target_arch = "aarch64")]
+pub use vector::SixteenUnpacker;
+
 #[cfg(target_arch = "aarch64")]
 mod vector {
     use std::arch::aarch64::*;
@@ -325,6 +345,52 @@ mod vector {
         done
     }
 
+    /// Unpacks sixteen values of one width of 1 to 8 bits, the first
+    /// starting on a byte, into two vectors of eight.
+    pub struct SixteenUnpacker {
+        low_bytes: uint8x16_t,
+        high_bytes: uint8x16_t,
+        low_shifts: int16x8_t,
+        high_shifts: int16x8_t,
+        mask: uint16x8_t,
+    }
+
+    impl SixteenUnpacker {
+        pub fn new(width: usize) -> Self {
+            let lanes = &BYTE_LANES[width];
+            // SAFETY: the loads lie inside the lanes' two arrays.
+            unsafe {
+                Self {
+                    low_bytes: vld1q_u8(lanes.byte_of_lane.as_ptr()),
+                    high_bytes: vld1q_u8(lanes.byte_of_lane.as_ptr().add(16)),
+                    low_shifts: vld1q_s16(lanes.shift_of_lane.as_ptr()),
+                    high_shifts: vld1q_s16(lanes.shift_of_lane.as_ptr().add(8)),
+                    mask: vdupq_n_u16((1u16 << width) - 1),
+                }
+            }
+        }
+
+        /// The first eight and the last eight of the sixteen values packed
+        /// from `source`.
+        ///
+        /// # Safety
+        ///
+        /// `source` is valid for sixteen bytes.
+        #[inline(always)]
+        pub unsafe fn unpack(&self, source: *const u8) -> (uint16x8_t, uint16x8_t) {
+            // SAFETY: the caller vouches for the sixteen bytes loaded.
+            unsafe {
+                let packed = vld1q_u8(source);
+                let low = vreinterpretq_u16_u8(vqtbl1q_u8(packed, self.low_bytes));
+                let high = vreinterpretq_u16_u8(vqtbl1q_u8(packed, self.high_bytes));
+                (
+                    vandq_u16(vshlq_u16(low, self.low_shifts), self.mask),
+                    vandq_u16(vshlq_u16(high, self.high_shifts), self.mask),
+                )
+            }
+        }
+    }
+
     /// For as many whole sixteens of values of 1 to 8 bits, packed from
     /// byte `first_byte`, as `sums` has places and `bytes` lets load: writes
     /// the running total after each sixteen, every value raised by `raise`.
@@ -470,6 +536,70 @@ mod vector {
             }
         }
         whole_blocks
+    }
+
+    /// Of the running totals of the 32 values of 1 to 8 bits packed from
+    /// byte `first_byte`, every value raised by `raise`, starting from
+    /// `carry`: how many are below `bound`, and how many are not above it.
+    /// Totals wrap at 16 bits. `bytes` holds `2 * width + 16` bytes from
+    /// `first_byte` on.
+    #[inline(always)]
+    pub fn count_running_sums(
+        bytes: &[u8],
+        first_byte: usize,
+        width: usize,
+        raise: u16,
+        carry: u16,
+        bound: u16,
+    ) -> (usize, usize) {
+        assert!(first_byte + 2 * width + 16 <= bytes.len());
+        let lanes = &BYTE_LANES[width];
+        // SAFETY: each of the two loads of 16 bytes lies inside `bytes`, as
+        // checked above.
+        unsafe {
+            let zero = vdupq_n_u16(0);
+            let mask = vdupq_n_u16((1u16 << width) - 1);
+            let raise = vdupq_n_u16(raise);
+            let bound = vdupq_n_u16(bound);
+            let low_bytes = vld1q_u8(lanes.byte_of_lane.as_ptr());
+            let high_bytes = vld1q_u8(lanes.byte_of_lane.as_ptr().add(16));
+            let low_shifts = vld1q_s16(lanes.shift_of_lane.as_ptr());
+            let high_shifts = vld1q_s16(lanes.shift_of_lane.as_ptr().add(8));
+            let mut carry = vdupq_n_u16(carry);
+            // A lane goes down by one for each total counted.
+            let mut below = zero;
+            let mut not_above = zero;
+            for sixteen in 0..2 {
+                let packed = vld1q_u8(bytes.as_ptr().add(first_byte + sixteen * 2 * width));
+                let low = vshlq_u16(
+                    vreinterpretq_u16_u8(vqtbl1q_u8(packed, low_bytes)),
+                    low_shifts,
+                );
+                let high = vshlq_u16(
+                    vreinterpretq_u16_u8(vqtbl1q_u8(packed, high_bytes)),
+                    high_shifts,
+                );
+                let mut low = vaddq_u16(vandq_u16(low, mask), raise);
+                let mut high = vaddq_u16(vandq_u16(high, mask), raise);
+                low = vaddq_u16(low, vextq_u16::<7>(zero, low));
+                high = vaddq_u16(high, vextq_u16::<7>(zero, high));
+                low = vaddq_u16(low, vextq_u16::<6>(zero, low));
+                high = vaddq_u16(high, vextq_u16::<6>(zero, high));
+                low = vaddq_u16(low, vextq_u16::<4>(zero, low));
+                high = vaddq_u16(high, vextq_u16::<4>(zero, high));
+                let low = vaddq_u16(low, carry);
+                let high = vaddq_u16(high, vdupq_laneq_u16::<7>(low));
+                carry = vdupq_laneq_u16::<7>(high);
+                below = vaddq_u16(below, vcltq_u16(low, bound));
+                below = vaddq_u16(below, vcltq_u16(high, bound));
+                not_above = vaddq_u16(not_above, vcleq_u16(low, bound));
+                not_above = vaddq_u16(not_above, vcleq_u16(high, bound));
+            }
+            (
+                usize::from(vaddvq_u16(below).wrapping_neg()),
+                usize::from(vaddvq_u16(not_above).wrapping_neg()),
+            )
+        }
     }
 
     /// Writes the running totals of the sixteen values of 1 to 8 bits
@@ -633,6 +763,46 @@ pub fn mark_heavy_pairs(values: &[u32], limit: u32, marks: &mut [u32]) {
             *mark |= u32::from(sum >= limit) << pair;
         }
     }
+}
+
+/// Of the running totals of the 32 values of `width` bits (8 at most) packed
+/// from bit `first_bit`, each raised by `raise`, starting from `carry`: how
+/// many are below `bound`, and how many are not above it. Totals wrap at 16
+/// bits.
+#[inline(always)]
+pub fn count_running_sums(
+    bytes: &[u8],
+    first_bit: usize,
+    width: u32,
+    raise: u16,
+    carry: u16,
+    bound: u16,
+) -> (usize, usize) {
+    #[cfg(target_arch = "aarch64")]
+    if (1..=8).contains(&width)
+        && first_bit & 7 == 0
+        && (first_bit >> 3) + 2 * width as usize + 16 <= bytes.len()
+    {
+        return vector::count_running_sums(
+            bytes,
+            first_bit >> 3,
+            width as usize,
+            raise,
+            carry,
+            bound,
+        );
+    }
+    let mut values = [0u8; 32];
+    unpack(bytes, first_bit, width, &mut values);
+    let mut total = carry;
+    let mut below = 0;
+    let mut not_above = 0;
+    for value in values {
+        total = total.wrapping_add(u16::from(value)).wrapping_add(raise);
+        below += usize::from(total < bound);
+        not_above += usize::from(total <= bound);
+    }
+    (below, not_above)
 }
 
 /// Writes to `sums` the running totals of the `count` values (16 at most) of

@@ -11,9 +11,11 @@
 use bytes::Bytes;
 
 use super::Error;
+#[cfg(target_arch = "aarch64")]
+use super::bits::SixteenUnpacker;
 use super::bits::{
-    MAX_WORD_WIDTH, mark_nonzero, read_bits, read_uvarint, read_zigzag_varint, sum_running_sixteen,
-    sum_sixteens,
+    MAX_WORD_WIDTH, count_running_sums, mark_nonzero, read_bits, read_uvarint, read_zigzag_varint,
+    sum_running_sixteen, sum_sixteens,
 };
 use super::scan::ColumnChunkPages;
 use crate::thrift::general::Encoding;
@@ -386,6 +388,63 @@ impl AscendingKeys {
         }
     }
 
+    /// Where in the current miniblock, which is narrow, the values
+    /// `distance` above its base lie: how many values are below them, and
+    /// how many they are. `None` when they may go on past the two sixteens
+    /// looked at, or past the miniblock. `distance` is below `u16::MAX` and
+    /// not above the miniblock's last value.
+    #[inline(always)]
+    fn find_in_two_sixteens(&self, distance: u16) -> Option<(usize, usize)> {
+        // The values ascend, so those below are the sixteens that end below,
+        // then the start of the next sixteen.
+        let sixteens = Self::count_values_below(&self.samples, distance);
+        let first = sixteens * 16;
+        let carry = match sixteens.checked_sub(1) {
+            Some(before) => self.samples[before],
+            None => 0,
+        };
+        let width = self.width as usize;
+        if first + 32 <= self.len {
+            let (below, not_above) = count_running_sums(
+                &self.bytes,
+                self.packed_bit + first * width,
+                self.width,
+                self.raise,
+                carry,
+                distance,
+            );
+            return (not_above < 32).then_some((first + below, not_above - below));
+        }
+        let mut low = [u16::MAX; 16];
+        let mut high = [u16::MAX; 16];
+        sum_running_sixteen(
+            &self.bytes,
+            self.packed_bit + first * width,
+            self.width,
+            self.raise,
+            carry,
+            (self.len - first).min(16),
+            &mut low,
+        );
+        if first + 16 < self.len {
+            sum_running_sixteen(
+                &self.bytes,
+                self.packed_bit + (first + 16) * width,
+                self.width,
+                self.raise,
+                self.samples[sixteens],
+                (self.len - first - 16).min(16),
+                &mut high,
+            );
+        }
+        // Places past the last value hold the largest distance there is,
+        // which is counted neither below nor equal.
+        let below = Self::count_values_below(&low, distance);
+        let not_above = Self::count_values_below(&low, distance + 1)
+            + Self::count_values_below(&high, distance + 1);
+        (first + not_above < self.len).then_some((first + below, not_above - below))
+    }
+
     /// Moves to the first row whose key is at least `key`, given as its
     /// distance from the origin, and returns that row and how many rows hold
     /// exactly `key`. Keys must be asked for in ascending order. Past the
@@ -396,6 +455,16 @@ impl AscendingKeys {
             if self.is_done || !self.advance()? {
                 return Ok((self.first_row, 0));
             }
+        }
+        // Most keys' rows end inside the miniblock they start in, and are
+        // found without the cursor keeping anything of them.
+        if self.is_narrow
+            && key >= self.base
+            && let Ok(distance) = u16::try_from(key - self.base)
+            && distance < u16::MAX
+            && let Some((index, equal)) = self.find_in_two_sixteens(distance)
+        {
+            return Ok((self.first_row + index, equal));
         }
         let mut distance = key.saturating_sub(self.base);
         let mut index = self.count_below(distance);
@@ -431,6 +500,323 @@ impl AscendingKeys {
             }
         }
         Ok(self.base + self.read_distance(row - self.first_row))
+    }
+}
+
+/// The keys looked for in one walk over an ascending column chunk, and
+/// what is found for them. Keys and the chunk's values are handled as
+/// distances from the base of the miniblock the walk is in.
+struct KeySearch<'a> {
+    /// In strictly ascending order.
+    keys: &'a [u32],
+    /// Per key: the first row whose value is at least the key, and how many
+    /// rows hold exactly the key.
+    found: &'a mut [(u32, u32)],
+    /// The place in `keys` of the key looked for now.
+    next: usize,
+    /// Whether the first row of the key looked for is found, and the row
+    /// before the one the walk is at holds the key: more rows may.
+    is_open: bool,
+    base: u32,
+    /// How far above the base the key looked for is; the largest value
+    /// there is once no key is left.
+    wanted: u32,
+}
+
+impl KeySearch<'_> {
+    /// Moves on to the key after the one looked for.
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.is_open = false;
+        self.next += 1;
+        self.wanted = match self.keys.get(self.next) {
+            Some(key) => key.wrapping_sub(self.base),
+            None => u32::MAX,
+        };
+    }
+
+    /// Takes `base` as what distances are counted from, before the value at
+    /// `row` is walked. No value from there on is below `base`.
+    fn rebase(&mut self, base: u32, row: usize) {
+        self.base = base;
+        if self.is_open && self.keys[self.next] != base {
+            self.is_open = false;
+            self.next += 1;
+        }
+        if !self.is_open {
+            while let Some(key) = self.keys.get(self.next)
+                && *key < base
+            {
+                self.found[self.next] = (row as u32, 0);
+                self.next += 1;
+            }
+        }
+        self.wanted = match self.keys.get(self.next) {
+            Some(key) => key - base,
+            None => u32::MAX,
+        };
+    }
+
+    /// Walks the value at `row`, which is `distance` above the base.
+    #[inline(always)]
+    fn take_value(&mut self, distance: u32, row: usize) {
+        while self.wanted <= distance {
+            if self.wanted == distance {
+                if !self.is_open {
+                    self.found[self.next] = (row as u32, 0);
+                    self.is_open = true;
+                }
+                self.found[self.next].1 += 1;
+                return;
+            }
+            if !self.is_open {
+                self.found[self.next] = (row as u32, 0);
+            }
+            self.advance();
+        }
+    }
+
+    /// Walks the sixteen values from `row` on, the last of which is `end`
+    /// above the base and not below the key looked for: `low` and `high`
+    /// hold how far each is above the value before it, and the value before
+    /// the first is `before` above the base. No value is more than 16 bits
+    /// above the base.
+    ///
+    /// # Safety
+    ///
+    /// The processor has the vector instructions of its architecture's
+    /// baseline, as every aarch64 processor does.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn take_sixteen(
+        &mut self,
+        low: std::arch::aarch64::uint16x8_t,
+        high: std::arch::aarch64::uint16x8_t,
+        before: u16,
+        row: usize,
+        end: u32,
+    ) {
+        use std::arch::aarch64::*;
+        // SAFETY: the intrinsics work on values in registers only.
+        unsafe {
+            // Each value's distance from the base: the running sum of the
+            // differences.
+            let zero = vdupq_n_u16(0);
+            let mut low = vaddq_u16(low, vextq_u16::<7>(zero, low));
+            let mut high = vaddq_u16(high, vextq_u16::<7>(zero, high));
+            low = vaddq_u16(low, vextq_u16::<6>(zero, low));
+            high = vaddq_u16(high, vextq_u16::<6>(zero, high));
+            low = vaddq_u16(low, vextq_u16::<4>(zero, low));
+            high = vaddq_u16(high, vextq_u16::<4>(zero, high));
+            low = vaddq_u16(low, vdupq_n_u16(before));
+            high = vaddq_u16(high, vdupq_laneq_u16::<7>(low));
+            loop {
+                let wanted = vdupq_n_u16(self.wanted as u16);
+                // A lane goes down by one for each value counted.
+                let below = vaddq_u16(vcltq_u16(low, wanted), vcltq_u16(high, wanted));
+                let not_above = vaddq_u16(vcleq_u16(low, wanted), vcleq_u16(high, wanted));
+                let below = usize::from(vaddvq_u16(below).wrapping_neg());
+                let not_above = usize::from(vaddvq_u16(not_above).wrapping_neg());
+                if !self.is_open {
+                    self.found[self.next] = ((row + below) as u32, 0);
+                }
+                self.found[self.next].1 += (not_above - below) as u32;
+                // A key the sixteen's last value holds may go on after it.
+                if not_above == 16 {
+                    self.is_open = true;
+                    return;
+                }
+                self.advance();
+                if self.wanted > end {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Walks the miniblock of `len` values from `first_row` on, whose
+    /// differences, `width` bits each and raised by `min_delta`, are packed
+    /// from byte `packed_byte` of `bytes`. Returns how far its last value is
+    /// above the base. Fails for values that descend or span more than 32
+    /// bits.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn walk_miniblock(
+        &mut self,
+        bytes: &[u8],
+        packed_byte: usize,
+        width: u32,
+        min_delta: i64,
+        len: usize,
+        values_per_miniblock: usize,
+        first_row: usize,
+    ) -> Result<u32, Error> {
+        let mut total = 0u32;
+        let mut done = 0;
+        // Differences that fit a byte and add up to 16 bits at most are
+        // added up sixteen at a time; a sixteen is looked into only when
+        // the key looked for is not above its last value.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let largest_delta = min_delta.saturating_add((1i64 << width.min(62)) - 1);
+            let is_narrow = (1..=8).contains(&width)
+                && min_delta >= 0
+                && largest_delta <= 255
+                && largest_delta * values_per_miniblock as i64 <= i64::from(u16::MAX);
+            if is_narrow {
+                use std::arch::aarch64::*;
+                let unpacker = SixteenUnpacker::new(width as usize);
+                let mut byte = packed_byte;
+                // SAFETY: the sixteen bytes an unpacking loads are checked
+                // to lie inside `bytes`.
+                unsafe {
+                    let raise = vdupq_n_u16(min_delta as u16);
+                    while done + 16 <= len && byte + 16 <= bytes.len() {
+                        let (low, high) = unpacker.unpack(bytes.as_ptr().add(byte));
+                        let (low, high) = (vaddq_u16(low, raise), vaddq_u16(high, raise));
+                        let end = total + u32::from(vaddvq_u16(vaddq_u16(low, high)));
+                        if end >= self.wanted {
+                            self.take_sixteen(low, high, total as u16, first_row + done, end);
+                        }
+                        total = end;
+                        done += 16;
+                        byte += 2 * width as usize;
+                    }
+                }
+            }
+        }
+        for place in done..len {
+            let packed = if width == 0 {
+                0
+            } else if width <= MAX_WORD_WIDTH {
+                read_bits(bytes, packed_byte * 8 + place * width as usize, width)
+            } else {
+                return Err(AscendingKeys::fail_wide());
+            };
+            let delta = min_delta.wrapping_add(packed as i64);
+            if delta < 0 {
+                return Err(AscendingKeys::fail_descending());
+            }
+            total = u32::try_from(delta)
+                .ok()
+                .and_then(|delta| total.checked_add(delta))
+                .ok_or_else(AscendingKeys::fail_wide)?;
+            self.take_value(total, first_row + place);
+        }
+        Ok(total)
+    }
+}
+
+impl AscendingKeys {
+    /// For each of `keys`, given as distances from the origin in strictly
+    /// ascending order, writes to its place of `found` the first row of
+    /// `chunk` whose key is at least it and how many rows hold exactly it.
+    /// Past the last key, the row is the chunk's row count. `found` has a
+    /// place per key, and `origin` is as for [`new`](Self::new).
+    ///
+    /// The chunk is walked once, however many keys are looked for. Fails
+    /// for a chunk with a page in another encoding, or whose keys do not
+    /// ascend.
+    pub fn find_rows(
+        chunk: &ColumnChunkPages,
+        origin: i64,
+        keys: &[u32],
+        found: &mut [(u32, u32)],
+    ) -> Result<(), Error> {
+        let pages = Self::new(chunk, origin)?.pages.collect();
+        Self::find_rows_in_pages(pages, origin, keys, found)
+    }
+
+    /// [`find_rows`](Self::find_rows) for the pages a cursor would walk,
+    /// which with `origin` are as for [`from_pages`](Self::from_pages).
+    pub fn find_rows_in_pages(
+        pages: Vec<(Bytes, usize)>,
+        origin: i64,
+        keys: &[u32],
+        found: &mut [(u32, u32)],
+    ) -> Result<(), Error> {
+        assert_eq!(keys.len(), found.len());
+        let origin = origin as u32;
+        let mut search = KeySearch {
+            keys,
+            found,
+            next: 0,
+            is_open: false,
+            base: 0,
+            wanted: u32::MAX,
+        };
+        let mut row = 0;
+        let mut last = 0u32;
+        for (bytes, _) in pages {
+            let mut position = 0;
+            let values_per_block = read_uvarint(&bytes, &mut position) as usize;
+            let miniblocks_per_block = read_uvarint(&bytes, &mut position) as usize;
+            let value_count = read_uvarint(&bytes, &mut position) as usize;
+            let first = read_zigzag_varint(&bytes, &mut position);
+            if !(1..=MAX_MINIBLOCKS).contains(&miniblocks_per_block)
+                || values_per_block < miniblocks_per_block
+            {
+                return Err(Error::Unsupported(
+                    "a delta-packed page with an unexpected block layout".into(),
+                ));
+            }
+            if value_count == 0 {
+                continue;
+            }
+            let values_per_miniblock = values_per_block / miniblocks_per_block;
+            // A page starts with its first key, which has no difference.
+            let first = (first as u32).wrapping_sub(origin);
+            if first >= 1 << 31 {
+                return Err(Self::fail_wide());
+            }
+            if row > 0 && first < last {
+                return Err(Self::fail_descending());
+            }
+            search.rebase(first, row);
+            search.take_value(0, row);
+            row += 1;
+            last = first;
+            let mut left_in_page = value_count - 1;
+            while left_in_page > 0 {
+                let min_delta = read_zigzag_varint(&bytes, &mut position);
+                let mut widths = [0u8; MAX_MINIBLOCKS];
+                widths[..miniblocks_per_block]
+                    .copy_from_slice(&bytes[position..position + miniblocks_per_block]);
+                position += miniblocks_per_block;
+                for width in &widths[..miniblocks_per_block] {
+                    if left_in_page == 0 {
+                        break;
+                    }
+                    let len = left_in_page.min(values_per_miniblock);
+                    search.rebase(last, row);
+                    let sum = search.walk_miniblock(
+                        &bytes,
+                        position,
+                        u32::from(*width),
+                        min_delta,
+                        len,
+                        values_per_miniblock,
+                        row,
+                    )?;
+                    last = last
+                        .checked_add(sum)
+                        .filter(|last| *last < 1 << 31)
+                        .ok_or_else(Self::fail_wide)?;
+                    position += (values_per_miniblock * usize::from(*width)).div_ceil(8);
+                    left_in_page -= len;
+                    row += len;
+                }
+            }
+        }
+        // Keys past the chunk's last are of the row after its last.
+        if search.is_open {
+            search.next += 1;
+        }
+        let next = search.next;
+        for found in &mut search.found[next..] {
+            *found = (row as u32, 0);
+        }
+        Ok(())
     }
 }
 
@@ -793,6 +1179,67 @@ mod tests {
         let read = [0, 4, 33, 39].map(|row| keys.read_at(row).unwrap());
 
         assert_eq!(read, [0, 16, 1089, 1521]);
+    }
+
+    /// The rows found for `keys` in a chunk of `values` packed `width`
+    /// bits wide, in one walk over it.
+    fn find_in_one_walk<const COUNT: usize>(
+        values: &[i64],
+        width: u32,
+        keys: [u32; COUNT],
+    ) -> [(u32, u32); COUNT] {
+        let chunk = ColumnChunkPages::from_page_bodies(vec![(
+            Encoding::DELTA_BINARY_PACKED,
+            values.len(),
+            encode(values, width),
+        )]);
+        let mut found = [(0, 0); COUNT];
+        AscendingKeys::find_rows(&chunk, values[0], &keys, &mut found).unwrap();
+        found
+    }
+
+    #[test]
+    fn one_walk_finds_a_key_with_every_row_that_holds_it() {
+        // Key 107 fills rows 3 to 72, which lie in three miniblocks.
+        let values = [vec![100, 100, 103], vec![107; 70], vec![110, 135]].concat();
+
+        let found = find_in_one_walk(&values, 5, [0, 3, 7, 8, 35, 36]);
+
+        assert_eq!(found, [(0, 2), (2, 1), (3, 70), (73, 0), (74, 1), (75, 0)]);
+    }
+
+    #[test]
+    fn one_walk_finds_keys_anywhere_in_a_miniblock() {
+        // Row `3 * key` is the first of the three that hold `key`.
+        let values: Vec<i64> = (0..40 * 3).map(|row| 500 + row / 3).collect();
+
+        let found = find_in_one_walk(&values, 1, [0, 4, 5, 10, 11, 20, 21, 31, 39, 40]);
+
+        let expected = [0, 4, 5, 10, 11, 20, 21, 31, 39].map(|key| (3 * key, 3));
+        assert_eq!(found[..9], expected);
+        assert_eq!(found[9], (120, 0));
+    }
+
+    #[test]
+    fn one_walk_finds_keys_far_apart() {
+        let values = [5, 70_000, 70_001, 9_000_000, 9_000_000, 9_500_000];
+
+        let found = find_in_one_walk(&values, 24, [69_995, 8_999_995, 9_499_996]);
+
+        assert_eq!(found, [(1, 1), (3, 2), (6, 0)]);
+    }
+
+    #[test]
+    fn one_walk_refuses_keys_that_descend() {
+        let chunk = ColumnChunkPages::from_page_bodies(vec![(
+            Encoding::DELTA_BINARY_PACKED,
+            4,
+            encode(&[10, 12, 11, 15], 4),
+        )]);
+
+        let walked = AscendingKeys::find_rows(&chunk, 10, &[1], &mut [(0, 0)]);
+
+        assert!(walked.is_err());
     }
 
     fn place(values: &[i64], width: u32) -> KeyDirectory {

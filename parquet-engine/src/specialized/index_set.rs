@@ -1,5 +1,7 @@
 //! A set of dictionary indices that many indices are tested against at once.
 
+use super::bits::read_bits;
+
 /// The bytes of one block of the set's bits: as many as four table lookups
 /// of 64 bytes reach with the low eight bits of an index's byte.
 const BLOCK_BYTES: usize = 256;
@@ -149,6 +151,199 @@ impl IndexSet {
     }
 }
 
+/// A mark for each row of a row group: bit `row % 8` of byte `row / 8`.
+#[derive(Default)]
+pub struct RowMarks {
+    /// A byte per eight rows begun, then a word's worth that stay zero, so
+    /// that marks are written and read several bytes at a time.
+    bytes: Vec<u8>,
+    row_count: usize,
+}
+
+impl RowMarks {
+    /// Takes every mark away and makes room for those of `row_count` rows.
+    pub fn reset(&mut self, row_count: usize) {
+        self.bytes.clear();
+        self.bytes.resize(row_count.div_ceil(64) * 8 + 8, 0);
+        self.row_count = row_count;
+    }
+
+    /// Replaces what `rows` holds with the marked rows, in order.
+    pub fn list_rows(&self, rows: &mut Vec<u32>) {
+        rows.clear();
+        rows.reserve(self.row_count);
+        let mut found = 0;
+        // SAFETY: a row is written for a set bit, and only bits of rows
+        // below `row_count` are ever set, which `rows` has room for.
+        unsafe {
+            let out = rows.as_mut_ptr();
+            for (word_index, word) in self.bytes.chunks_exact(8).enumerate() {
+                let mut word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+                while word != 0 {
+                    *out.add(found) = word_index as u32 * 64 + word.trailing_zeros();
+                    found += 1;
+                    word &= word - 1;
+                }
+            }
+            rows.set_len(found);
+        }
+    }
+}
+
+/// The flag of a dictionary index that is in the set.
+const MEMBER: u16 = 1;
+
+/// The flag of an index past the dictionary the set was built for. Eight
+/// flags, each shifted a bit further than the one before, keep the two
+/// kinds apart.
+const UNKNOWN: u16 = 1 << 8;
+
+/// The widest indices that are tested eight at a time: eight of them are
+/// loaded as one word of 128 bits.
+const MAX_FLAGGED_WIDTH: u32 = 16;
+
+/// Which indices of a dictionary are in a set, a flag an index, for testing
+/// bit-packed indices as they are unpacked.
+pub struct IndexFlags {
+    /// A power of two of them, so that every index of as many bits has one.
+    flags: Vec<u16>,
+}
+
+impl IndexFlags {
+    /// The set of the indices whose place in `is_member` holds `true`, of a
+    /// dictionary of as many values as `is_member` has places.
+    pub fn new(is_member: &[bool]) -> Self {
+        let mut flags = vec![UNKNOWN; is_member.len().next_power_of_two()];
+        for (flag, member) in flags.iter_mut().zip(is_member) {
+            *flag = u16::from(*member) * MEMBER;
+        }
+        Self { flags }
+    }
+
+    /// Marks the `count` rows from `first_row` on if `index` is in the set.
+    /// Returns whether `index` is of the dictionary.
+    pub fn mark_repeated_members(
+        &self,
+        index: u32,
+        count: usize,
+        first_row: usize,
+        marks: &mut RowMarks,
+    ) -> bool {
+        let flag = self.flags.get(index as usize).copied().unwrap_or(UNKNOWN);
+        if flag & MEMBER != 0 {
+            assert!(first_row + count <= marks.row_count);
+            for row in first_row..first_row + count {
+                marks.bytes[row / 8] |= 1 << (row % 8);
+            }
+        }
+        flag & UNKNOWN == 0
+    }
+
+    /// Tests `count` indices of `WIDTH` bits each, packed from the start of
+    /// `packed`, and marks the rows of those in the set: the first index is
+    /// of row `first_row`. Returns every flag met in one, the flag of an
+    /// index past the dictionary somewhere in its high byte.
+    #[inline(always)]
+    fn mark_members_of_width<const WIDTH: usize>(
+        &self,
+        packed: &[u8],
+        count: usize,
+        first_row: usize,
+        marks: &mut RowMarks,
+    ) -> u16 {
+        let mask = (1usize << WIDTH) - 1;
+        assert!(self.flags.len() > mask && first_row + count <= marks.row_count);
+        let mut met = 0u16;
+        let mut place = 0;
+        // Eight rows that start a byte of the marks fill it: the byte is
+        // written without being read, so no eight waits on the one before.
+        let fills_bytes = first_row % 8 == 0;
+        while place + 8 <= count && place / 8 * WIDTH + 16 <= packed.len() {
+            let first_byte = place / 8 * WIDTH;
+            let word = u128::from_le_bytes(
+                packed[first_byte..first_byte + 16]
+                    .try_into()
+                    .expect("sixteen bytes"),
+            );
+            let mut eight = 0u16;
+            for lane in 0..8 {
+                let index = (word >> (lane * WIDTH)) as usize & mask;
+                // SAFETY: an index is at most `mask`, which the flags were
+                // checked to reach past.
+                eight |= unsafe { *self.flags.get_unchecked(index) } << lane;
+            }
+            met |= eight;
+            let row = first_row + place;
+            // SAFETY: the eight rows are below the marks' row count, and
+            // the marks hold a word's worth of bytes past the last row's.
+            unsafe {
+                let byte = marks.bytes.as_mut_ptr().add(row / 8);
+                if fills_bytes {
+                    *byte = eight as u8;
+                } else {
+                    let two_bytes = byte as *mut u16;
+                    let marked =
+                        u16::from_le(two_bytes.read_unaligned()) | (eight & 0xFF) << (row % 8);
+                    two_bytes.write_unaligned(marked.to_le());
+                }
+            }
+            place += 8;
+        }
+        while place < count {
+            let index = read_bits(packed, place * WIDTH, WIDTH as u32) as usize;
+            let flag = self.flags[index];
+            let row = first_row + place;
+            marks.bytes[row / 8] |= ((flag & MEMBER) as u8) << (row % 8);
+            met |= flag;
+            place += 1;
+        }
+        met
+    }
+
+    /// Marks the rows of those of `count` indices that are in the set: the
+    /// indices packed `width` bits each from bit `first_bit` of `packed`,
+    /// the first being of row `first_row`. Returns whether every index is
+    /// of the dictionary.
+    pub fn mark_packed_members(
+        &self,
+        packed: &[u8],
+        first_bit: usize,
+        width: u32,
+        count: usize,
+        first_row: usize,
+        marks: &mut RowMarks,
+    ) -> bool {
+        if width == 0 {
+            return self.mark_repeated_members(0, count, first_row, marks);
+        }
+        if first_bit & 7 == 0 && width <= MAX_FLAGGED_WIDTH && self.flags.len() >> width != 0 {
+            let packed = &packed[first_bit / 8..];
+            macro_rules! dispatch_width {
+                ($($width:literal)*) => {
+                    match width {
+                        $($width => self.mark_members_of_width::<$width>(
+                            packed, count, first_row, marks,
+                        ),)*
+                        _ => unreachable!("the width was checked"),
+                    }
+                };
+            }
+            let met = dispatch_width!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
+            return met >> 8 == 0;
+        }
+        assert!(first_row + count <= marks.row_count);
+        let mut met = 0u16;
+        for place in 0..count {
+            let index = read_bits(packed, first_bit + place * width as usize, width) as usize;
+            let flag = self.flags.get(index).copied().unwrap_or(UNKNOWN);
+            let row = first_row + place;
+            marks.bytes[row / 8] |= ((flag & MEMBER) as u8) << (row % 8);
+            met |= flag;
+        }
+        met & UNKNOWN == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +389,38 @@ mod tests {
             .filter(|place| [0, 2, 3, 5].contains(&(place % 7)))
             .collect();
         assert_eq!(marked, expected);
+    }
+
+    #[test]
+    fn the_rows_of_packed_indices_in_the_set_are_marked() {
+        // Twenty indices of three bits each: 0, 1, .. 7, 0, 1, ..
+        let packed: Vec<u8> = (0..20u64)
+            .fold((0u128, Vec::new()), |(bits, _), place| {
+                let bits = bits | u128::from(place % 8) << (3 * place);
+                (bits, bits.to_le_bytes().to_vec())
+            })
+            .1;
+        let flags = IndexFlags::new(&[false, true, false, false, false, true, false, false]);
+        let mut marks = RowMarks::default();
+        marks.reset(30);
+
+        let are_known = flags.mark_packed_members(&packed, 0, 3, 20, 5, &mut marks);
+
+        let mut rows = Vec::new();
+        marks.list_rows(&mut rows);
+        assert!(are_known);
+        assert_eq!(rows, [6, 10, 14, 18, 22]);
+    }
+
+    #[test]
+    fn an_index_past_the_dictionary_is_told() {
+        let flags = IndexFlags::new(&[true, false, true]);
+        let mut marks = RowMarks::default();
+        marks.reset(8);
+
+        let are_known = flags.mark_packed_members(&[0b11_10_01_00, 0, 0], 0, 2, 4, 0, &mut marks);
+
+        assert!(!are_known);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! indices in, a batch at a time.
 
 use super::bits::{Unpacked, prefetch_range, read_uvarint, unpack};
+use super::index_set::{IndexFlags, RowMarks};
 use bytes::Bytes;
 
 enum Run {
@@ -156,6 +157,53 @@ impl HybridDecoder {
                 }
             }
         }
+    }
+
+    /// Marks the rows of those of the next `count` indices that are in
+    /// `flags`, the first of them being of row `first_row`. Returns whether
+    /// every index is of the flags' dictionary. The page must hold the
+    /// indices.
+    pub fn mark_members(
+        &mut self,
+        flags: &IndexFlags,
+        count: usize,
+        first_row: usize,
+        marks: &mut RowMarks,
+    ) -> bool {
+        let mut are_all_known = true;
+        let mut tested = 0;
+        while tested < count {
+            let row = first_row + tested;
+            let (run_len, is_known) = match &mut self.run {
+                Run::Repeated { left: 0, .. } | Run::Packed { left: 0, .. } => {
+                    self.start_next_run();
+                    continue;
+                }
+                Run::Repeated { left, value } => {
+                    let run_len = (count - tested).min(*left);
+                    let is_known = flags.mark_repeated_members(*value as u32, run_len, row, marks);
+                    *left -= run_len;
+                    (run_len, is_known)
+                }
+                Run::Packed { left, bit } => {
+                    let run_len = (count - tested).min(*left);
+                    let is_known = flags.mark_packed_members(
+                        &self.bytes,
+                        *bit,
+                        self.width,
+                        run_len,
+                        row,
+                        marks,
+                    );
+                    *left -= run_len;
+                    *bit += run_len * self.width as usize;
+                    (run_len, is_known)
+                }
+            };
+            are_all_known &= is_known;
+            tested += run_len;
+        }
+        are_all_known
     }
 
     /// Prefetches the bytes the next `count` indices are packed in.

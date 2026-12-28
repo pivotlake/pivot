@@ -9,13 +9,14 @@
 //! - The orders are read for their date; of those in range, the customer's
 //!   code is looked up, and the orders of the region's customers are kept
 //!   with it: their keys, in key order.
-//! - The line items are stored by order key, so the line items of a kept
-//!   order are found by seeking its key in the row group's keys. Their
-//!   suppliers' codes are looked up, and the few line items whose code is
-//!   the order's give their price and discount.
+//! - The line items are stored by order key, so the line items of the kept
+//!   orders are found in one walk over a row group's keys. Their suppliers'
+//!   codes are looked up, and the few line items whose code is the order's
+//!   give their price and discount.
 //!
-//! Most customers and suppliers are of no nation of the region, so a lookup
-//! first asks a table of one bit a key whether there is a code at all.
+//! A code is four bits. Most customers are of no nation of the region, so
+//! an order's lookup first asks a table of one bit a key whether its
+//! customer has a code at all.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -24,21 +25,16 @@ use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 
 use super::ascending::AscendingKeys;
-use super::bits::prefetch_at;
+use super::bits::{prefetch_at, prefetch_to_write_at};
 use super::columns::{ByteArrayChunk, DeltaReader, IndexPicker, IndexReader};
-use super::delta::DeltaDirectory;
 use super::huge::HugeWords;
-use super::index_set::IndexSet;
+use super::index_set::{IndexFlags, RowMarks};
 use super::result::ResultValues;
 use super::scan::{RowGroupConsumer, RowGroupPages, scan_row_groups};
 use super::{Error, Literals, QueryContext};
+use crate::ParquetTable;
 
 pub const STATEMENT: &str = include_str!("statements/local_suppliers.sql");
-
-/// A multiple of the longest run of bit-packed indices a page holds under
-/// one header (63 groups of 8), so a column of full runs is unpacked in whole
-/// runs.
-const BATCH_ROWS: usize = 4 * 504;
 
 /// How many lookups ahead of the one being made a table's byte is asked
 /// for.
@@ -93,19 +89,28 @@ impl RowGroupConsumer for NationConsumer {
     }
 }
 
-/// A code of one byte under every key up to the largest: zero until set.
-/// Most keys have none, and which do is kept a bit a key as well: an eighth
-/// of the memory to ask "has it one", so more of the answers are at hand.
+/// How many words ahead of the one being written a table's memory is asked
+/// for.
+const WORDS_AHEAD: usize = 256;
+
+/// A code of four bits under every key up to the largest: zero until set.
+/// Which keys have one is kept a bit a key as well: a quarter of the memory
+/// to ask "has it one" of a table too large to stay at hand whole.
 struct CodeByKey {
+    /// Sixteen keys a word: the code of key `key` is the four bits from bit
+    /// `4 * (key % 16)` of word `key / 16`.
     codes: HugeWords,
     /// Bit `key % 64` of word `key / 64` is set for a key with a code.
     coded: HugeWords,
 }
 
 impl CodeByKey {
+    /// The largest code a key can have.
+    const MAX_CODE: u8 = 15;
+
     fn new(largest_key: u32) -> Result<Self, Error> {
         Ok(Self {
-            codes: HugeWords::new(largest_key as usize / 8 + 1)?,
+            codes: HugeWords::new(largest_key as usize / 16 + 1)?,
             coded: HugeWords::new(largest_key as usize / 64 + 1)?,
         })
     }
@@ -113,16 +118,83 @@ impl CodeByKey {
     /// Puts `code`, which is not zero, under `key`. Fails for a key that
     /// has a code already.
     fn set(&self, key: u32, code: u8) -> Result<(), Error> {
-        let code_before = self
+        let shift = 4 * (key % 16);
+        let word_before = self
             .codes
-            .as_bytes()
-            .get(key as usize)
+            .as_slice()
+            .get(key as usize / 16)
             .ok_or_else(|| Error::Unsupported("a key above its table's largest".into()))?
-            .swap(code, Ordering::Relaxed);
-        if code_before != 0 {
+            .fetch_or(u64::from(code) << shift, Ordering::Relaxed);
+        if word_before >> shift & u64::from(Self::MAX_CODE) != 0 {
             return Err(Error::Unsupported("two rows share a key".into()));
         }
         self.coded.as_slice()[key as usize / 64].fetch_or(1 << (key % 64), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Puts the codes of `codes`, where zero is none, under `first_key` and
+    /// the keys after it, one each, a word of the table at a time. Fails
+    /// for a key that has a code already.
+    fn set_consecutive(&self, first_key: u32, codes: &[u8]) -> Result<(), Error> {
+        /// The codes of eight keys, a byte each, as four bits each.
+        fn pack_eight(codes: u64) -> u64 {
+            let pairs = (codes | codes >> 4) & 0x00FF_00FF_00FF_00FF;
+            let fours = (pairs | pairs >> 8) & 0x0000_FFFF_0000_FFFF;
+            (fours | fours >> 16) & 0xFFFF_FFFF
+        }
+        /// A bit for each of eight codes, a byte each, that is not zero.
+        fn mark_eight(codes: u64) -> u64 {
+            let top_bits = (codes + 0x7F7F_7F7F_7F7F_7F7F) & 0x8080_8080_8080_8080;
+            (top_bits >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
+        }
+        let code_words = self.codes.as_slice();
+        if first_key as usize + codes.len() > code_words.len() * 16 {
+            return Err(Error::Unsupported("a key above its table's largest".into()));
+        }
+        let coded_words = self.coded.as_slice();
+        let to_word_start = (64 - first_key as usize % 64) % 64;
+        let (before, whole) = codes.split_at(to_word_start.min(codes.len()));
+        let mut key = first_key;
+        for code in before {
+            if *code != 0 {
+                self.set(key, *code)?;
+            }
+            key += 1;
+        }
+        // A word of bits and its four words of codes hold these keys alone.
+        let mut sixty_fours = whole.chunks_exact(64);
+        let mut codes_before = 0;
+        for sixty_four in &mut sixty_fours {
+            // A word is changed in one step, which waits for its memory:
+            // the words to come are asked for while these are written.
+            prefetch_to_write_at(code_words, key as usize / 16 + WORDS_AHEAD);
+            prefetch_to_write_at(coded_words, key as usize / 64 + WORDS_AHEAD);
+            let mut coded = 0;
+            for (place, sixteen) in sixty_four.chunks_exact(16).enumerate() {
+                let low = u64::from_le_bytes(sixteen[..8].try_into().expect("eight codes"));
+                let high = u64::from_le_bytes(sixteen[8..].try_into().expect("eight codes"));
+                coded |= (mark_eight(low) | mark_eight(high) << 8) << (16 * place);
+                let packed = pack_eight(low) | pack_eight(high) << 32;
+                let word_before =
+                    code_words[key as usize / 16 + place].fetch_or(packed, Ordering::Relaxed);
+                // Every bit of a code that these keys have now and had
+                // before.
+                let has_code =
+                    (packed | packed >> 1 | packed >> 2 | packed >> 3) & 0x1111_1111_1111_1111;
+                codes_before |= word_before & has_code.wrapping_mul(u64::from(Self::MAX_CODE));
+            }
+            coded_words[key as usize / 64].fetch_or(coded, Ordering::Relaxed);
+            key += 64;
+        }
+        if codes_before != 0 {
+            return Err(Error::Unsupported("two rows share a key".into()));
+        }
+        for code in sixty_fours.remainder() {
+            if *code != 0 {
+                self.set(key, *code)?;
+            }
+            key += 1;
+        }
         Ok(())
     }
 
@@ -138,8 +210,8 @@ impl CodeByKey {
     /// The code under `key`; zero for a key past the largest.
     #[inline(always)]
     fn read(&self, key: u32) -> u8 {
-        match self.codes.as_bytes().get(key as usize) {
-            Some(code) => code.load(Ordering::Relaxed),
+        match self.codes.as_slice().get(key as usize / 16) {
+            Some(word) => (word.load(Ordering::Relaxed) >> (4 * (key % 16))) as u8 & Self::MAX_CODE,
             None => 0,
         }
     }
@@ -151,7 +223,69 @@ impl CodeByKey {
 
     #[inline(always)]
     fn prefetch(&self, key: u32) {
-        prefetch_at(self.codes.as_bytes(), key as usize);
+        prefetch_at(self.codes.as_slice(), key as usize / 16);
+    }
+}
+
+/// A table whose rows have a key and a nation, and the codes its keys are
+/// given.
+struct KeyTable {
+    table: Arc<ParquetTable>,
+    key: usize,
+    nation: usize,
+    codes: Arc<CodeByKey>,
+}
+
+impl KeyTable {
+    /// Lists `table`'s row groups and maps a table of codes that reaches
+    /// its largest key.
+    fn list(
+        context: &QueryContext<'_>,
+        table: &str,
+        key: &str,
+        nation: &str,
+    ) -> Result<Self, Error> {
+        let table = context.load_table(table)?;
+        let key = context.find_column(&table, key)?;
+        let nation = context.find_column(&table, nation)?;
+        let mut largest_key = 0;
+        for row_group in table.row_groups() {
+            let (lowest, highest) = RowGroupPages::read_bounds_of(row_group, key)?;
+            if lowest < 0 || highest > i64::from(u32::MAX) {
+                return Err(Error::Unsupported("a key does not fit 32 bits".into()));
+            }
+            largest_key = largest_key.max(highest);
+        }
+        Ok(Self {
+            codes: Arc::new(CodeByKey::new(largest_key as u32)?),
+            table,
+            key,
+            nation,
+        })
+    }
+
+    /// Gives the key of every row of one of the nations in `nation_codes`
+    /// that nation's code.
+    fn read_codes(
+        self,
+        context: &QueryContext<'_>,
+        nation_codes: &Arc<Vec<(i64, u8)>>,
+    ) -> Result<Arc<CodeByKey>, Error> {
+        scan_row_groups(
+            context.dispatcher,
+            &self.table,
+            &[self.key, self.nation],
+            || NationCodeConsumer {
+                key: self.key,
+                nation: self.nation,
+                nation_codes: Arc::clone(nation_codes),
+                codes: Arc::clone(&self.codes),
+                keys: Vec::new(),
+                nation_indices: Vec::new(),
+                row_codes: Vec::new(),
+            },
+        )?;
+        Ok(self.codes)
     }
 }
 
@@ -167,6 +301,8 @@ struct NationCodeConsumer {
     codes: Arc<CodeByKey>,
     keys: Vec<u32>,
     nation_indices: Vec<u8>,
+    /// The code of each row's nation: zero for a nation not of the region.
+    row_codes: Vec<u8>,
 }
 
 impl RowGroupConsumer for NationCodeConsumer {
@@ -188,12 +324,38 @@ impl RowGroupConsumer for NationCodeConsumer {
             .collect();
         self.nation_indices.resize(rows, 0);
         IndexReader::new(nation_chunk, 8)?.read(&mut self.nation_indices);
-        for (key, nation_index) in self.keys.iter().zip(&self.nation_indices) {
-            let code = *code_of_index
-                .get(usize::from(*nation_index))
-                .ok_or_else(|| Error::Unsupported("an index points past its dictionary".into()))?;
-            if code != 0 {
-                self.codes.set(*key, code)?;
+        // A place for every index eight bits hold: past the dictionary, a
+        // code no nation has.
+        const NO_SUCH_INDEX: u8 = u8::MAX;
+        let mut code_of_any_index = [NO_SUCH_INDEX; 256];
+        code_of_any_index[..code_of_index.len()].copy_from_slice(&code_of_index);
+        self.row_codes.resize(rows, 0);
+        let mut every_code = 0;
+        for (code, nation_index) in self.row_codes.iter_mut().zip(&self.nation_indices) {
+            *code = code_of_any_index[usize::from(*nation_index)];
+            every_code |= *code;
+        }
+        if every_code == NO_SUCH_INDEX {
+            return Err(Error::Unsupported(
+                "an index points past its dictionary".into(),
+            ));
+        }
+        // The codes of keys that go up by one are written by whole words.
+        let first_key = self.keys[0];
+        let are_keys_consecutive = self
+            .keys
+            .iter()
+            .enumerate()
+            .fold(0, |differences, (place, key)| {
+                differences | (key ^ first_key.wrapping_add(place as u32))
+            })
+            == 0;
+        if are_keys_consecutive {
+            return self.codes.set_consecutive(first_key, &self.row_codes);
+        }
+        for (key, code) in self.keys.iter().zip(&self.row_codes) {
+            if *code != 0 {
+                self.codes.set(*key, *code)?;
             }
         }
         Ok(())
@@ -227,13 +389,13 @@ struct OrderConsumer {
     keys: Vec<u32>,
     codes: Vec<u8>,
     runs: Vec<OrderRun>,
+    /// The customer's key of each row in range.
     customer_keys: Vec<u32>,
-    /// Bit `row % 16` of mask `row / 16` is set for an order placed in the
-    /// range of days.
-    in_range_masks: Vec<u16>,
+    marks_in_range: RowMarks,
     rows_in_range: Vec<u32>,
-    /// Of the rows in range, those of a customer with a code.
-    coded_rows: Vec<u32>,
+    /// Of the rows in range, those of a customer with a code: the row and
+    /// the customer's key.
+    coded_rows: Vec<(u32, u32)>,
 }
 
 impl RowGroupConsumer for OrderConsumer {
@@ -248,42 +410,18 @@ impl RowGroupConsumer for OrderConsumer {
             .iter()
             .map(|date| (self.first_date..self.end_date).contains(date))
             .collect();
-        let dates_in_range = IndexSet::new(&is_date_in_range);
-        self.in_range_masks.clear();
-        self.in_range_masks.resize(rows.div_ceil(64) * 4, 0);
-        let mut date_reader = IndexReader::new(date_chunk, 16)?;
-        let mut date_indices = [0u16; BATCH_ROWS];
-        let mut batch_start = 0;
-        while batch_start < rows {
-            let count = (rows - batch_start).min(BATCH_ROWS);
-            let date_indices = &mut date_indices[..count];
-            date_reader.read(date_indices);
-            let largest_index = date_indices.iter().fold(0u16, |a, &b| a.max(b));
-            if usize::from(largest_index) >= dates.len() {
-                return Err(Error::Unsupported(
-                    "an index points past its dictionary".into(),
-                ));
-            }
-            dates_in_range.mark_members(date_indices, &mut self.in_range_masks[batch_start / 16..]);
-            batch_start += count;
-        }
-        self.rows_in_range.resize(rows, 0);
-        let mut in_range_count = 0;
-        for (word, masks) in self.in_range_masks.chunks_exact(4).enumerate() {
-            let mut in_range = u64::from(masks[0])
-                | u64::from(masks[1]) << 16
-                | u64::from(masks[2]) << 32
-                | u64::from(masks[3]) << 48;
-            while in_range != 0 {
-                self.rows_in_range[in_range_count] = (word * 64) as u32 + in_range.trailing_zeros();
-                in_range_count += 1;
-                in_range &= in_range - 1;
-            }
-        }
+        let dates_in_range = IndexFlags::new(&is_date_in_range);
+        IndexReader::new(date_chunk, 16)?.mark_members(
+            &dates_in_range,
+            rows,
+            &mut self.marks_in_range,
+        )?;
+        self.marks_in_range.list_rows(&mut self.rows_in_range);
+        let in_range_count = self.rows_in_range.len();
         if in_range_count == 0 {
             return Ok(());
         }
-        let rows_in_range = &self.rows_in_range[..in_range_count];
+        let rows_in_range = &self.rows_in_range[..];
 
         let (lowest_customer, highest_customer) =
             row_group.read_integer_bounds(self.customer_key)?;
@@ -301,26 +439,24 @@ impl RowGroupConsumer for OrderConsumer {
         // Most customers are of no nation of the region: which rows' are is
         // asked first, a bit each, and only their codes are read.
         self.coded_rows.clear();
+        self.coded_rows.resize(in_range_count, (0, 0));
+        let mut coded = 0;
         for (place, row) in rows_in_range.iter().enumerate() {
             if let Some(row_ahead) = rows_in_range.get(place + LOOKUPS_AHEAD) {
                 self.customer_codes
                     .prefetch_whether_coded(self.customer_keys[*row_ahead as usize]);
             }
-            if self
-                .customer_codes
-                .has_code(self.customer_keys[*row as usize])
-            {
-                self.coded_rows.push(*row);
-            }
+            let customer_key = self.customer_keys[*row as usize];
+            self.coded_rows[coded] = (*row, customer_key);
+            coded += usize::from(self.customer_codes.has_code(customer_key));
         }
-        for (place, row) in self.coded_rows.iter().enumerate() {
-            if let Some(row_ahead) = self.coded_rows.get(place + LOOKUPS_AHEAD) {
-                self.customer_codes
-                    .prefetch(self.customer_keys[*row_ahead as usize]);
+        self.coded_rows.truncate(coded);
+        for (place, (row, customer_key)) in self.coded_rows.iter().enumerate() {
+            if let Some((_, key_ahead)) = self.coded_rows.get(place + LOOKUPS_AHEAD) {
+                self.customer_codes.prefetch(*key_ahead);
             }
             self.keys.push(keys.read_at(*row as usize)?);
-            self.codes
-                .push(self.customer_codes.read(self.customer_keys[*row as usize]));
+            self.codes.push(self.customer_codes.read(*customer_key));
         }
         // An order is kept once, so the keys kept must each be above the
         // one before.
@@ -362,14 +498,23 @@ struct LineItemConsumer {
     /// of a discount, and how many line items it is from.
     revenues: Vec<i128>,
     line_counts: Vec<u64>,
-    /// The first row, the count and the code of the line items of each
-    /// kept order.
-    order_lines: Vec<(u32, u32, u8)>,
+    /// The kept orders with a key in a row group's range: which run they
+    /// are of, and from which to which of the run's.
     order_spans: Vec<(usize, usize, usize)>,
-    /// The row and the order's code of each line item of a kept order, and
-    /// its supplier's key.
-    lines: Vec<(u32, u8)>,
+    /// The kept orders of a row group's range: their keys, their codes, and
+    /// the first row and the count of each one's line items.
+    wanted_keys: Vec<u32>,
+    wanted_codes: Vec<u8>,
+    found_lines: Vec<(u32, u32)>,
+    /// The rows of the line items of the kept orders, and their suppliers'
+    /// keys.
+    line_rows: Vec<usize>,
+    line_codes: Vec<u8>,
     supplier_keys: Vec<u32>,
+    /// Those whose supplier's code is the order's.
+    matched_rows: Vec<usize>,
+    matched_codes: Vec<u8>,
+    prices: Vec<u32>,
 }
 
 impl RowGroupConsumer for LineItemConsumer {
@@ -384,7 +529,6 @@ impl RowGroupConsumer for LineItemConsumer {
                 "a row group's order keys span more than 31 bits".into(),
             ));
         }
-        let mut keys = AscendingKeys::new(row_group.column(self.order_key)?, lowest_key)?;
         let orders = Arc::clone(&self.orders);
         // The kept orders with a key in the row group's range: of which
         // run, and which of the run's.
@@ -410,23 +554,49 @@ impl RowGroupConsumer for LineItemConsumer {
         }
         let supplier_chunk = row_group.column(self.supplier_key)?;
         let price_chunk = row_group.column(self.price)?;
-        self.order_lines.clear();
+        // The kept orders' keys, as the row group's keys are handled, and
+        // their codes.
+        self.wanted_keys.clear();
+        self.wanted_codes.clear();
         for (run_index, from, to) in &self.order_spans {
             let run = &orders.runs[*run_index];
+            let shift = (run.lowest_key - lowest_key) as u32;
             let run_keys = &orders.keys[run.worker][run.first + from..run.first + to];
-            let run_codes = &orders.codes[run.worker][run.first + from..run.first + to];
-            for (key, code) in run_keys.iter().zip(run_codes) {
-                let key = run.lowest_key + i64::from(*key);
-                let (first_row, line_count) = keys.seek((key - lowest_key) as u32)?;
-                if line_count > 0 {
-                    self.order_lines
-                        .push((first_row as u32, line_count as u32, *code));
-                }
-            }
+            self.wanted_keys
+                .extend(run_keys.iter().map(|key| key.wrapping_add(shift)));
+            self.wanted_codes
+                .extend_from_slice(&orders.codes[run.worker][run.first + from..run.first + to]);
         }
-        if self.order_lines.is_empty() {
+        self.found_lines.resize(self.wanted_keys.len(), (0, 0));
+        AscendingKeys::find_rows(
+            row_group.column(self.order_key)?,
+            lowest_key,
+            &self.wanted_keys,
+            &mut self.found_lines,
+        )?;
+        // A row and the order's code for each line item of a kept order,
+        // written eight at a time: few orders have more.
+        self.line_rows.resize(rows + 8, 0);
+        self.line_codes.resize(rows + 8, 0);
+        let mut line_count_so_far = 0;
+        for ((first_row, line_count), code) in self.found_lines.iter().zip(&self.wanted_codes) {
+            let (first_row, line_count) = (*first_row as usize, *line_count as usize);
+            let line_rows = &mut self.line_rows[line_count_so_far..];
+            let line_codes = &mut self.line_codes[line_count_so_far..];
+            for place in 0..8 {
+                line_rows[place] = first_row + place;
+                line_codes[place] = *code;
+            }
+            for place in 8..line_count {
+                line_rows[place] = first_row + place;
+                line_codes[place] = *code;
+            }
+            line_count_so_far += line_count;
+        }
+        if line_count_so_far == 0 {
             return Ok(());
         }
+        let line_rows = &self.line_rows[..line_count_so_far];
 
         let (lowest_supplier, highest_supplier) =
             row_group.read_integer_bounds(self.supplier_key)?;
@@ -435,43 +605,30 @@ impl RowGroupConsumer for LineItemConsumer {
                 "a supplier key does not fit 32 bits".into(),
             ));
         }
-        // The suppliers' keys of the whole row group: decoding them all is
-        // less work than finding the kept orders' among their differences.
-        self.supplier_keys.resize(rows, 0);
-        DeltaReader::new(supplier_chunk)?.read_u32(&mut self.supplier_keys);
-        self.lines.clear();
-        for (first_row, line_count, code) in &self.order_lines {
-            self.lines
-                .extend((*first_row..first_row + line_count).map(|row| (row, *code)));
-        }
-        // Most suppliers are of no nation of the region: which lines' are
-        // is asked first, a bit each, and only their codes are read.
-        let mut coded = 0;
-        for place in 0..self.lines.len() {
-            if let Some((row_ahead, _)) = self.lines.get(place + LOOKUPS_AHEAD) {
-                self.supplier_codes
-                    .prefetch_whether_coded(self.supplier_keys[*row_ahead as usize]);
+        // The suppliers' keys of the kept orders' line items only.
+        self.supplier_keys.clear();
+        DeltaReader::new(supplier_chunk)?.read_u32_rows(line_rows, &mut self.supplier_keys);
+        // A line item counts when its supplier's code is its order's,
+        // which is never zero.
+        self.matched_rows.resize(line_rows.len(), 0);
+        self.matched_codes.resize(line_rows.len(), 0);
+        let mut matched = 0;
+        for (line, ((row, code), supplier_key)) in line_rows
+            .iter()
+            .zip(&self.line_codes)
+            .zip(&self.supplier_keys)
+            .enumerate()
+        {
+            if let Some(key_ahead) = self.supplier_keys.get(line + LOOKUPS_AHEAD) {
+                self.supplier_codes.prefetch(*key_ahead);
             }
-            let (row, code) = self.lines[place];
-            self.lines[coded] = (row, code);
-            coded += usize::from(
-                self.supplier_codes
-                    .has_code(self.supplier_keys[row as usize]),
-            );
+            self.matched_rows[matched] = *row;
+            self.matched_codes[matched] = *code;
+            matched += usize::from(self.supplier_codes.read(*supplier_key) == *code);
         }
-        self.lines.truncate(coded);
-        let mut kept = 0;
-        for place in 0..self.lines.len() {
-            if let Some((row_ahead, _)) = self.lines.get(place + LOOKUPS_AHEAD) {
-                self.supplier_codes
-                    .prefetch(self.supplier_keys[*row_ahead as usize]);
-            }
-            let (row, code) = self.lines[place];
-            self.lines[kept] = (row, code);
-            kept += usize::from(self.supplier_codes.read(self.supplier_keys[row as usize]) == code);
-        }
-        self.lines.truncate(kept);
-        if self.lines.is_empty() {
+        self.matched_rows.truncate(matched);
+        self.matched_codes.truncate(matched);
+        if self.matched_rows.is_empty() {
             return Ok(());
         }
 
@@ -481,7 +638,8 @@ impl RowGroupConsumer for LineItemConsumer {
                 "a price is negative or does not fit 32 bits".into(),
             ));
         }
-        let prices = DeltaDirectory::new(price_chunk)?;
+        self.prices.clear();
+        DeltaReader::new(price_chunk)?.read_u32_rows(&self.matched_rows, &mut self.prices);
         let discount_chunk = row_group.column(self.discount)?;
         let kept_shares: Vec<i64> = discount_chunk
             .read_i64_dictionary()?
@@ -489,16 +647,19 @@ impl RowGroupConsumer for LineItemConsumer {
             .map(|discount| self.whole_share - discount)
             .collect();
         let mut discounts = IndexPicker::new(discount_chunk)?;
-        for (row, _) in &self.lines {
-            discounts.prefetch(*row as usize);
+        for row in &self.matched_rows {
+            discounts.prefetch(*row);
         }
-        for (row, code) in &self.lines {
+        for ((row, code), price) in self
+            .matched_rows
+            .iter()
+            .zip(&self.matched_codes)
+            .zip(&self.prices)
+        {
             let kept_share = kept_shares
-                .get(discounts.pick(*row as usize) as usize)
+                .get(discounts.pick(*row) as usize)
                 .ok_or_else(|| Error::Unsupported("an index points past its dictionary".into()))?;
-            let mut price = [0u32];
-            prices.read_u32(*row as usize, &mut price);
-            let revenue = i128::from(price[0]) * i128::from(*kept_share);
+            let revenue = i128::from(*price) * i128::from(*kept_share);
             self.revenues[usize::from(*code)] += revenue;
             self.line_counts[usize::from(*code)] += 1;
         }
@@ -514,103 +675,91 @@ pub fn run(context: &QueryContext<'_>, literals: &Literals) -> Result<RecordBatc
     let first_date = literals.read_date(2)?;
     let end_date = literals.read_date(3)?;
 
-    let regions = context.load_table("region")?;
-    let region_key = context.find_column(&regions, "r_regionkey")?;
-    let region_name_column = context.find_column(&regions, "r_name")?;
-    let region_keys: Vec<i64> = scan_row_groups(
-        context.dispatcher,
-        &regions,
-        &[region_key, region_name_column],
-        || RegionConsumer {
-            key: region_key,
-            name: region_name_column,
-            wanted_name: Arc::clone(&region_name),
-            keys: Vec::new(),
-        },
-    )?
-    .into_iter()
-    .flat_map(|consumer| consumer.keys)
-    .collect();
-    let region_keys = Arc::new(region_keys);
+    let (region_nations, nation_codes, line_items, kept_orders, supplier_codes) =
+        std::thread::scope(|scope| {
+            // The tables of many row groups are listed, and the tables of codes
+            // mapped, while the nations are read.
+            let regions = context.load_table("region")?;
+            let nations = context.load_table("nation")?;
+            let region_key = context.find_column(&regions, "r_regionkey")?;
+            let region_name_column = context.find_column(&regions, "r_name")?;
+            let region_keys: Vec<i64> = scan_row_groups(
+                context.dispatcher,
+                &regions,
+                &[region_key, region_name_column],
+                || RegionConsumer {
+                    key: region_key,
+                    name: region_name_column,
+                    wanted_name: Arc::clone(&region_name),
+                    keys: Vec::new(),
+                },
+            )?
+            .into_iter()
+            .flat_map(|consumer| consumer.keys)
+            .collect();
+            let region_keys = Arc::new(region_keys);
 
-    let nations = context.load_table("nation")?;
-    let nation_key = context.find_column(&nations, "n_nationkey")?;
-    let nation_region = context.find_column(&nations, "n_regionkey")?;
-    let nation_name = context.find_column(&nations, "n_name")?;
-    let mut region_nations: Vec<(i64, String)> = scan_row_groups(
-        context.dispatcher,
-        &nations,
-        &[nation_key, nation_region, nation_name],
-        || NationConsumer {
-            key: nation_key,
-            region: nation_region,
-            name: nation_name,
-            regions: Arc::clone(&region_keys),
-            nations: Vec::new(),
-        },
-    )?
-    .into_iter()
-    .flat_map(|consumer| consumer.nations)
-    .collect();
-    // A code is a nation's place here, plus one: zero is no nation of the
-    // region. The rows are grouped by name, so a name is one nation's.
-    region_nations.sort_unstable();
-    if region_nations.len() > usize::from(u8::MAX) {
-        return Err(Error::Unsupported("a region of too many nations".into()));
-    }
-    if region_nations.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(Error::Unsupported("two nations share a key".into()));
-    }
-    let mut names: Vec<&str> = region_nations
-        .iter()
-        .map(|(_, name)| name.as_str())
-        .collect();
-    names.sort_unstable();
-    if names.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(Error::Unsupported("two nations share a name".into()));
-    }
-    let nation_codes: Vec<(i64, u8)> = region_nations
-        .iter()
-        .enumerate()
-        .map(|(place, (key, _))| (*key, place as u8 + 1))
-        .collect();
-    let nation_codes = Arc::new(nation_codes);
-
-    let read_codes = |table: &str, key: &str, nation: &str| {
-        let table = context.load_table(table)?;
-        let key = context.find_column(&table, key)?;
-        let nation = context.find_column(&table, nation)?;
-        let mut largest_key = 0;
-        for row_group in table.row_groups() {
-            let (lowest, highest) = RowGroupPages::read_bounds_of(row_group, key)?;
-            if lowest < 0 || highest > i64::from(u32::MAX) {
-                return Err(Error::Unsupported("a key does not fit 32 bits".into()));
+            let nation_key = context.find_column(&nations, "n_nationkey")?;
+            let nation_region = context.find_column(&nations, "n_regionkey")?;
+            let nation_name = context.find_column(&nations, "n_name")?;
+            let mut region_nations: Vec<(i64, String)> = scan_row_groups(
+                context.dispatcher,
+                &nations,
+                &[nation_key, nation_region, nation_name],
+                || NationConsumer {
+                    key: nation_key,
+                    region: nation_region,
+                    name: nation_name,
+                    regions: Arc::clone(&region_keys),
+                    nations: Vec::new(),
+                },
+            )?
+            .into_iter()
+            .flat_map(|consumer| consumer.nations)
+            .collect();
+            // A code is a nation's place here, plus one: zero is no nation of the
+            // region. The rows are grouped by name, so a name is one nation's.
+            region_nations.sort_unstable();
+            if region_nations.len() > usize::from(CodeByKey::MAX_CODE) {
+                return Err(Error::Unsupported("a region of too many nations".into()));
             }
-            largest_key = largest_key.max(highest);
-        }
-        let codes = Arc::new(CodeByKey::new(largest_key as u32)?);
-        scan_row_groups(context.dispatcher, &table, &[key, nation], || {
-            NationCodeConsumer {
-                key,
-                nation,
-                nation_codes: Arc::clone(&nation_codes),
-                codes: Arc::clone(&codes),
-                keys: Vec::new(),
-                nation_indices: Vec::new(),
+            if region_nations.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(Error::Unsupported("two nations share a key".into()));
             }
-        })?;
-        Ok(codes)
-    };
-    // The line items' row groups are listed while the other tables are read.
-    let (line_items, orders_read, supplier_codes) = std::thread::scope(|scope| {
-        let line_items = scope.spawn(|| context.load_table("lineitem"));
-        // Only the line items ask for a supplier's code: the suppliers are
-        // read while the orders are.
-        let supplier_codes = scope.spawn(|| read_codes("supplier", "s_suppkey", "s_nationkey"));
-        let read_orders = || {
-            let customer_codes = read_codes("customer", "c_custkey", "c_nationkey")?;
+            let mut names: Vec<&str> = region_nations
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect();
+            names.sort_unstable();
+            if names.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(Error::Unsupported("two nations share a name".into()));
+            }
+            let nation_codes: Vec<(i64, u8)> = region_nations
+                .iter()
+                .enumerate()
+                .map(|(place, (key, _))| (*key, place as u8 + 1))
+                .collect();
+            let nation_codes = Arc::new(nation_codes);
 
-            let orders = context.load_table("orders")?;
+            // Only the line items ask for a supplier's code: the suppliers are
+            // read while the orders are.
+            let supplier_codes = scope.spawn({
+                let nation_codes = Arc::clone(&nation_codes);
+                move || {
+                    KeyTable::list(context, "supplier", "s_suppkey", "s_nationkey")?
+                        .read_codes(context, &nation_codes)
+                }
+            });
+            let customers = KeyTable::list(context, "customer", "c_custkey", "c_nationkey")?;
+            // Listing the orders' many row groups takes a while: it is done beside
+            // the scan of the customers.
+            let orders = scope.spawn(|| context.load_table("orders"));
+            let customer_codes = customers.read_codes(context, &nation_codes)?;
+            // Listing the line items' many row groups takes a processor from a
+            // worker for a while, which a long scan makes up for and a short one
+            // waits out: it is done beside the scan of the orders.
+            let line_items = scope.spawn(|| context.load_table("lineitem"));
+            let orders = orders.join().expect("listing row groups does not panic")?;
             let order_key = context.find_column(&orders, "o_orderkey")?;
             let order_customer = context.find_column(&orders, "o_custkey")?;
             let order_date = context.find_column(&orders, "o_orderdate")?;
@@ -629,7 +778,7 @@ pub fn run(context: &QueryContext<'_>, literals: &Literals) -> Result<RecordBatc
                     codes: Vec::new(),
                     runs: Vec::new(),
                     customer_keys: Vec::new(),
-                    in_range_masks: Vec::new(),
+                    marks_in_range: RowMarks::default(),
                     rows_in_range: Vec::new(),
                     coded_rows: Vec::new(),
                 },
@@ -659,21 +808,20 @@ pub fn run(context: &QueryContext<'_>, literals: &Literals) -> Result<RecordBatc
                     "two row groups of orders overlap in their keys".into(),
                 ));
             }
-            Ok(kept_orders)
-        };
-        let orders_read = read_orders();
-        let supplier_codes = supplier_codes
-            .join()
-            .expect("a failed scan is an error, not a panic");
-        let line_items = line_items
-            .join()
-            .expect("listing row groups does not panic");
-        (line_items, orders_read, supplier_codes)
-    });
-    let kept_orders = orders_read?;
-    let supplier_codes = supplier_codes?;
-    let kept_orders = Arc::new(kept_orders);
-    let line_items = line_items?;
+            let supplier_codes = supplier_codes
+                .join()
+                .expect("a failed scan is an error, not a panic")?;
+            let line_items = line_items
+                .join()
+                .expect("listing row groups does not panic")?;
+            Ok::<_, Error>((
+                region_nations,
+                nation_codes,
+                line_items,
+                Arc::new(kept_orders),
+                supplier_codes,
+            ))
+        })?;
 
     let line_order_key = context.find_column(&line_items, "l_orderkey")?;
     let line_supplier = context.find_column(&line_items, "l_suppkey")?;
@@ -705,10 +853,16 @@ pub fn run(context: &QueryContext<'_>, literals: &Literals) -> Result<RecordBatc
             supplier_codes: Arc::clone(&supplier_codes),
             revenues: vec![0; code_count],
             line_counts: vec![0; code_count],
-            order_lines: Vec::new(),
             order_spans: Vec::new(),
-            lines: Vec::new(),
+            wanted_keys: Vec::new(),
+            wanted_codes: Vec::new(),
+            found_lines: Vec::new(),
+            line_rows: Vec::new(),
+            line_codes: Vec::new(),
             supplier_keys: Vec::new(),
+            matched_rows: Vec::new(),
+            matched_codes: Vec::new(),
+            prices: Vec::new(),
         },
     )?;
 
@@ -760,6 +914,29 @@ mod tests {
             [codes.read(700), codes.read(701), codes.read(5000)],
             [3, 0, 0]
         );
+    }
+
+    #[test]
+    fn keys_in_a_row_are_given_their_codes_together() {
+        let codes = CodeByKey::new(400).unwrap();
+        let row_codes: Vec<u8> = (0..300).map(|place| (place % 4) as u8).collect();
+
+        codes.set_consecutive(50, &row_codes).unwrap();
+
+        let read: Vec<u8> = (50..350).map(|key| codes.read(key)).collect();
+        assert_eq!(read, row_codes);
+        assert!((50..350).all(|key| codes.has_code(key) == (codes.read(key) != 0)));
+        assert_eq!((codes.read(49), codes.read(350)), (0, 0));
+    }
+
+    #[test]
+    fn keys_in_a_row_are_given_a_code_once() {
+        let codes = CodeByKey::new(400).unwrap();
+        codes.set(200, 3).unwrap();
+
+        let set_again = codes.set_consecutive(50, &[1; 300]);
+
+        assert!(set_again.is_err());
     }
 
     #[test]

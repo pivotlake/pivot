@@ -7,6 +7,7 @@ use super::Error;
 use super::bits::{Unpacked, prefetch_range, read_bits};
 use super::delta::DeltaDecoder;
 use super::hybrid::{HybridDecoder, PlacedRun, PlacedValues};
+use super::index_set::{IndexFlags, RowMarks};
 use super::scan::ColumnChunkPages;
 use crate::thrift::general::Encoding;
 use crate::types::page::DataPage;
@@ -83,6 +84,45 @@ impl<'a> IndexReader<'a> {
 }
 
 impl IndexReader<'_> {
+    /// Takes every mark of `marks` away, then marks those of the next
+    /// `row_count` rows whose index is in `flags`, counted from the reader's
+    /// next row. The chunk must hold the rows. Fails for an index past the
+    /// flags' dictionary.
+    pub fn mark_members(
+        &mut self,
+        flags: &IndexFlags,
+        row_count: usize,
+        marks: &mut RowMarks,
+    ) -> Result<(), Error> {
+        marks.reset(row_count);
+        let mut tested = 0;
+        while tested < row_count {
+            if self.left_in_page == 0 {
+                let page = self
+                    .pages
+                    .next()
+                    .expect("the chunk holds the rows asked for");
+                self.left_in_page = page.header.num_values as usize;
+                self.decoder = Some(HybridDecoder::new(self.chunk.slice_page_values(page)));
+                continue;
+            }
+            let count = (row_count - tested).min(self.left_in_page);
+            let are_all_known = self
+                .decoder
+                .as_mut()
+                .expect("a page is open")
+                .mark_members(flags, count, tested, marks);
+            if !are_all_known {
+                return Err(Error::Unsupported(
+                    "an index points past its dictionary".into(),
+                ));
+            }
+            self.left_in_page -= count;
+            tested += count;
+        }
+        Ok(())
+    }
+
     /// Advances past the next `count` indices, which the chunk must hold.
     pub fn skip(&mut self, mut count: usize) {
         while count > 0 {
