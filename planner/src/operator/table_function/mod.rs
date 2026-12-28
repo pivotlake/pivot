@@ -132,9 +132,13 @@ impl TableFunctionScan {
         &self,
         dispatcher: &DataFlowDispatcher,
         slots: &mut RuntimeFilterSlots,
+        filter: Option<&crate::operator::Filter>,
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
+        let layout_matches =
+            extract_projection.is_none() && projection.indices().len() == self.columns.len();
+        let scan_filter = layout_matches.then_some(filter).flatten();
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
         let scan = self
             .table
@@ -143,11 +147,16 @@ impl TableFunctionScan {
                 projection,
                 dynamic_filters,
                 self.emit_row_group_metadata,
+                scan_filter,
             )
             .map_err(Error::TableScan)?;
-        match extract_projection {
-            Some(extract_projection) => extract_projection.compile(scan),
-            None => Ok(scan),
+        let scan = match extract_projection {
+            Some(extract_projection) => extract_projection.compile(scan)?,
+            None => scan,
+        };
+        match (filter, scan_filter) {
+            (Some(f), None) => f.compile(scan),
+            _ => Ok(scan),
         }
     }
 

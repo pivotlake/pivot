@@ -6,19 +6,41 @@
 //! `RootUnaryOperatorFactory`, the channel factories). The stages are: row-group
 //! injection + fetching (source) → index → decompress → decode.
 
-use std::sync::Arc;
+use std::marker::PhantomData;
 use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 use crate::RowGroupFilter;
 use crate::reading::empty_projection_scan::empty_projection_scan;
+use crate::reading::fetching_filter::WorkerFilter;
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
 use dispatch::{
-    DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection, RECORD_BATCH_SIZE,
-    RecordBatchOperatorSpec, RootUnaryOperatorFactory, SingleWorkerUnaryFactory,
-    UnaryOperatorFactory, return_to_worker_mpsc, shared_work_queue,
-    shared_work_queue_waking_io_waiters, stealable, stealable_fifo, to_single_worker_mpsc,
+    ChannelFactory, DataFlowDispatcher, MpscReceiver, MpscSender, OperatorFactory, OperatorSpec,
+    Projection, RECORD_BATCH_SIZE, RecordBatchOperatorSpec, RootUnaryOperatorFactory,
+    SingleWorkerUnaryFactory, UnaryOperatorFactory, mpsc_channel, return_to_worker_mpsc,
+    shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
+    to_single_worker_mpsc,
 };
+
+/// Non-stealable per-worker channel so a staged filtered scan keeps
+/// `RangeCutter -> Decoder -> FetchingFilter` on the claiming worker.
+struct LocalChannelFactory<T>(PhantomData<fn() -> T>);
+
+impl<T: Send + 'static> LocalChannelFactory<T> {
+    fn for_workers(workers: usize) -> Vec<Self> {
+        (0..workers).map(|_| Self(PhantomData)).collect()
+    }
+}
+
+impl<T: Send + 'static> ChannelFactory<T> for LocalChannelFactory<T> {
+    type Sender = MpscSender<T>;
+    type Receiver = MpscReceiver<T>;
+
+    fn build(self) -> (Self::Sender, Self::Receiver) {
+        mpsc_channel()
+    }
+}
 
 use crate::{
     CompressedPage, DecodeRange, DecoderFactory, DecompressedPage, DecompressorFactory,
@@ -72,6 +94,7 @@ pub(crate) fn compaction_scan(
         true, // add_row_group_metadata
         Arc::new(Vec::new()),
         None,
+        None,
     )
 }
 
@@ -84,6 +107,7 @@ fn read_parquet<OF>(
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    staged_filter: Option<Vec<WorkerFilter>>,
 ) -> RecordBatchOperatorSpec
 where
     OF: OperatorFactory<RowGroupBuffer> + Send + 'static,
@@ -109,6 +133,7 @@ where
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
+            staged_filter,
         )
     } else {
         let topology = input.dispatcher().topology();
@@ -123,6 +148,7 @@ where
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
+            staged_filter,
         )
     }
 }
@@ -136,6 +162,7 @@ fn decode_pages(
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    staged_filter: Option<Vec<WorkerFilter>>,
 ) -> RecordBatchOperatorSpec {
     let n = pages.dispatcher().worker_count();
     let topology = pages.dispatcher().topology();
@@ -156,137 +183,162 @@ fn decode_pages(
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
     let batch_allocators: Vec<Arc<WorkerAllocator>> =
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
-    let decoded = decompressed
-        .chain(
-            return_to_worker_mpsc::<DecompressedPage>(n)
-                .into_iter()
-                .collect(),
-            dictionary_allocators
-                .into_iter()
-                .map(|allocator| RangeCutterFactory {
-                    eq_predicates: eq_predicates.clone(),
-                    outstanding_row_groups: outstanding_row_groups.clone(),
-                    allocator,
-                })
-                .collect(),
-        )
-        // A worker takes its own row groups' ranges oldest first, so it
-        // follows each row group as one stream; a peer with nothing to do
-        // takes the oldest range waiting on another worker.
-        .chain(
-            stealable_fifo::<DecodeRange>(topology)
-                .into_iter()
-                .collect(),
-            batch_allocators
-                .into_iter()
-                .map(|allocator| DecoderFactory {
-                    batch_size: RECORD_BATCH_SIZE,
-                    add_row_group_metadata,
-                    allocator,
-                })
-                .collect(),
-        );
+    let ranges = decompressed.chain(
+        return_to_worker_mpsc::<DecompressedPage>(n)
+            .into_iter()
+            .collect(),
+        dictionary_allocators
+            .into_iter()
+            .enumerate()
+            .map(|(w, allocator)| RangeCutterFactory {
+                eq_predicates: eq_predicates.clone(),
+                outstanding_row_groups: outstanding_row_groups.clone(),
+                staged_filter: staged_filter.as_ref().map(|states| states[w].clone()),
+                allocator,
+            })
+            .collect(),
+    );
+    let decoders: Vec<_> = batch_allocators
+        .into_iter()
+        .map(|allocator| DecoderFactory {
+            batch_size: RECORD_BATCH_SIZE,
+            add_row_group_metadata,
+            allocator,
+        })
+        .collect();
+    // Staged filtered scans keep DecodeRange -> Decoder -> FetchingFilter on
+    // the claiming worker so each worker's `WorkerFilter` mutex is never
+    // contended.
+    if let Some(worker_filters) = staged_filter {
+        let filtered = ranges
+            .chain(LocalChannelFactory::<DecodeRange>::for_workers(n), decoders)
+            .chain(
+                LocalChannelFactory::<RecordBatch>::for_workers(n),
+                worker_filters,
+            );
+        return RecordBatchOperatorSpec::from_spec(filtered);
+    }
+    // A worker takes its own row groups' ranges oldest first, so it
+    // follows each row group as one stream; a peer with nothing to do
+    // takes the oldest range waiting on another worker.
+    let decoded = ranges.chain(
+        stealable_fifo::<DecodeRange>(topology)
+            .into_iter()
+            .collect(),
+        decoders,
+    );
     RecordBatchOperatorSpec::from_spec(decoded)
 }
 
-/// A [`RecordBatchOperatorSpec`] that scans a Parquet table.
+/// Build a Parquet scan, applying `row_filter` either via staged column
+/// reads ([`FetchingFilter`]) when selective staging can skip columns, or as
+/// a standard filter above the scan otherwise.
+#[allow(clippy::too_many_arguments)]
 pub fn table_input(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
     projection: Projection,
     add_row_group_metadata: bool,
-) -> RecordBatchOperatorSpec {
-    table_input_with_filter_and_eq_predicates(
-        dispatcher,
-        table,
-        projection,
-        add_row_group_metadata,
-        None,
-        None,
-        Arc::new(Vec::new()),
-    )
-}
-
-/// Like [`table_input`] but with a dynamic [`RowGroupFilter`] consulted as each
-/// row group is stolen (a Top-N above the scan pruning against a live predicate).
-pub fn table_input_with_filter(
-    dispatcher: &DataFlowDispatcher,
-    table: &Arc<ParquetTable>,
-    projection: Projection,
-    add_row_group_metadata: bool,
-    filter: Option<RowGroupFilter>,
-) -> RecordBatchOperatorSpec {
-    table_input_with_filter_and_eq_predicates(
-        dispatcher,
-        table,
-        projection,
-        add_row_group_metadata,
-        filter,
-        None,
-        Arc::new(Vec::new()),
-    )
-}
-
-/// Like [`table_input`] but with both a dynamic [`RowGroupFilter`] and
-/// pushed-down equality predicates (the decoder pruning row groups by
-/// dictionary contents). Either can be inert (`None` / empty `Vec`).
-pub fn table_input_with_filter_and_eq_predicates(
-    dispatcher: &DataFlowDispatcher,
-    table: &Arc<ParquetTable>,
-    projection: Projection,
-    add_row_group_metadata: bool,
-    filter: Option<RowGroupFilter>,
+    row_group_filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-) -> RecordBatchOperatorSpec {
+    row_filter: Option<&planner::operator::Filter>,
+) -> Result<RecordBatchOperatorSpec, planner::compile::Error> {
     let n = dispatcher.worker_count();
-    // A projection with no data columns can't go through the column-driven page
-    // pipeline (it would fetch nothing and emit no rows), so route it to a source
-    // that emits each row group's rows straight from `num_rows` (no IO, no
-    // decode), appending row-group/row-index metadata only when requested. Covers
-    // a late-materialized plain `LIMIT` (metadata, for the downstream
-    // `Materialize`) and any other zero-column scan (a row count).
     if projection.indices().is_empty() {
-        return empty_projection_scan(dispatcher, table, filter, add_row_group_metadata);
+        let spec = empty_projection_scan(dispatcher, table, row_group_filter, add_row_group_metadata);
+        return match row_filter {
+            Some(f) => f.compile(spec),
+            None => Ok(spec),
+        };
     }
+
+    let shared_projection = Arc::new(projection);
+    let staged_filter = match row_filter {
+        Some(f) => WorkerFilter::try_new_for_workers(
+            table.clone(),
+            shared_projection.clone(),
+            &f.conditions,
+            add_row_group_metadata,
+            n,
+        )?,
+        None => None,
+    };
+
+    // Give each worker its own 1-worker cache-miss queue during a staged scan:
+    // if an in-memory-predicted row group misses the cache, it must stay on the
+    // claiming worker because that worker's `WorkerFilter` owns its stage.
+    let cache_miss_channels: Vec<_> = if staged_filter.is_some() {
+        (0..n)
+            .map(|_| {
+                shared_work_queue::<QueryRowGroupMetadata>(1)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            })
+            .collect()
+    } else {
+        shared_work_queue::<QueryRowGroupMetadata>(n)
+            .into_iter()
+            .collect()
+    };
+
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
     // for early is judged against a boundary that has not tightened yet.
     let reads_ahead_of_cpu_work = scan_order.is_none();
     let (in_memory_injector, io_row_groups_injector, outstanding_row_groups) =
         RowGroupInjectorFactory::create_by_expected_need(
             table,
-            projection.clone(),
-            filter,
+            shared_projection,
+            row_group_filter,
             scan_order,
             dispatcher.topology().node_count,
         );
     let siblings = Arc::new(AtomicUsize::new(n));
     let read_medium = table.get_read_medium();
-    let factories: Vec<_> = shared_work_queue::<QueryRowGroupMetadata>(n)
+    let factories: Vec<_> = cache_miss_channels
         .into_iter()
-        .map(|uncached_row_groups_channel| {
+        .enumerate()
+        .map(|(worker, uncached_row_groups_channel)| {
+            let (in_memory, io_injector) = match &staged_filter {
+                Some(states) => (
+                    in_memory_injector
+                        .clone()
+                        .for_filtered_worker(states[worker].clone()),
+                    io_row_groups_injector
+                        .clone()
+                        .for_filtered_worker(states[worker].clone()),
+                ),
+                None => (in_memory_injector.clone(), io_row_groups_injector.clone()),
+            };
             RootUnaryOperatorFactory::new(
                 RowGroupFetcherFactory::new(
                     read_medium,
                     reads_ahead_of_cpu_work,
-                    io_row_groups_injector.clone(),
+                    io_injector,
                     uncached_row_groups_channel,
                 ),
-                in_memory_injector.clone(),
+                in_memory,
                 siblings.clone(),
                 dispatcher.plan_node_id(),
             )
         })
         .collect();
     let input = OperatorSpec::new(dispatcher.clone(), factories);
-    read_parquet(
+    let has_staged = staged_filter.is_some();
+    let spec = read_parquet(
         input,
         true,  // populate_page_cache
         false, // prefer_request_order
-        add_row_group_metadata,
+        add_row_group_metadata || has_staged,
         eq_predicates,
         outstanding_row_groups,
-    )
+        staged_filter,
+    );
+    match row_filter {
+        Some(f) if !has_staged => f.compile(spec),
+        _ => Ok(spec),
+    }
 }
 
 /// Late materialization: take an existing `RecordBatch` spec (whose rows carry
@@ -358,6 +410,7 @@ pub fn materialize(
         false, // prefer_request_order
         false, // add_row_group_metadata
         Arc::new(Vec::new()),
+        None,
         None,
     )
 }

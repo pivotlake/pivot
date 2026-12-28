@@ -8,7 +8,6 @@ use arrow_schema::{DataType, Field, Schema};
 
 use common::*;
 use dispatch::{AggregationKind, AggregationSlot, Projection};
-use parquet_engine::table_input;
 
 /// A batch dropped before the next one is decoded gives its memory back:
 /// the allocator restarts at the buffer's start once nothing carved from it

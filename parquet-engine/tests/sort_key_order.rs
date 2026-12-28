@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema};
-use dispatch::io::FileRange;
 use dispatch::{DataFlowDispatcher, Dispatch, Projection};
 use object_storage::DataFile;
 use parquet::arrow::ArrowWriter;
@@ -765,7 +764,12 @@ fn warm_columns(table: &Arc<ParquetTable>, columns: &[usize]) {
         table,
         Projection::columns(columns.iter().copied()),
         false,
+        None,
+        None,
+        Arc::default(),
+        None,
     )
+    .unwrap()
     .collect()
     .unwrap();
 }
@@ -820,7 +824,12 @@ fn compaction_does_not_warm_either_query_cache() {
         &table,
         Projection::columns([0, 1]),
         false,
+        None,
+        None,
+        Arc::default(),
+        None,
     )
+    .unwrap()
     .collect();
 
     assert!(result.is_err());

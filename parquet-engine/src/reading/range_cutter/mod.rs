@@ -19,6 +19,7 @@ pub use row_group_pages::DecodeRange;
 
 use crate::reading::decoding::leaf_decoders::{BuiltDictionary, LeafDecoder};
 use crate::reading::decoding::{DecodePlan, ScanEqualityPredicate, WorkerAllocator};
+use crate::reading::fetching_filter::WorkerFilter;
 use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DICTIONARY;
 use crate::types::page::{DecompressedPage, DecompressedPageType};
 use ahash::HashMap;
@@ -39,6 +40,9 @@ pub struct RangeCutterFactory {
     /// range is decoded, on whichever worker; one that is pruned or empty
     /// is released here.
     pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    /// For staged filtered scans, notified when a row group is pruned or empty
+    /// here so the worker's injector stops waiting for it.
+    pub(crate) staged_filter: Option<WorkerFilter>,
     /// The worker's allocator for the dictionaries it builds.
     pub allocator: Arc<WorkerAllocator>,
 }
@@ -50,6 +54,7 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for RangeCutterFactory {
         Built::new(RangeCutter::new(
             self.eq_predicates,
             self.outstanding_row_groups,
+            self.staged_filter,
             self.allocator,
             context.create_custom_stat_sender(),
         ))
@@ -79,12 +84,14 @@ pub struct RangeCutter {
     /// group can have several projections or ranges in flight.
     open: HashMap<usize, OpenRowGroup>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    staged_filter: Option<WorkerFilter>,
 }
 
 impl RangeCutter {
-    pub fn new(
+    pub(crate) fn new(
         eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
         outstanding_row_groups: Option<Arc<AtomicUsize>>,
+        staged_filter: Option<WorkerFilter>,
         allocator: Arc<WorkerAllocator>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
@@ -94,6 +101,7 @@ impl RangeCutter {
             custom_stat_sender,
             open: HashMap::default(),
             outstanding_row_groups,
+            staged_filter,
         }
     }
 
@@ -105,10 +113,14 @@ impl RangeCutter {
             .remove(&request_id)
             .expect("a request is closed once");
         open.pages.metadata().mark_closed();
-        if let Some(outstanding) = &self.outstanding_row_groups
-            && (open.pages.range_count() == 0 || open.pages.metadata().is_pruned())
-        {
-            outstanding.fetch_sub(1, Ordering::Relaxed);
+        let no_output = open.pages.range_count() == 0 || open.pages.metadata().is_pruned();
+        if no_output {
+            if let Some(outstanding) = &self.outstanding_row_groups {
+                outstanding.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let Some(filter) = &self.staged_filter {
+                filter.finish_row_group(open.pages.metadata().row_group_index);
+            }
         }
     }
 
@@ -372,6 +384,7 @@ mod tests {
         let cutter = RangeCutter::new(
             Arc::new(Vec::new()),
             Some(outstanding.clone()),
+            None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         );
@@ -393,6 +406,7 @@ mod tests {
         let dict = i32_dict_page(metadata.clone(), &[10, 20]);
         let cutter = RangeCutter::new(
             Arc::new(vec![i32_eq_predicate(5)]),
+            None,
             None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),

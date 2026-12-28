@@ -143,15 +143,22 @@ impl BoundTable for TestTable {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        filter: Option<&crate::operator::Filter>,
     ) -> crate::catalog::Result<RecordBatchOperatorSpec> {
         let projected = self
             .batch
             .project(projection.indices())
             .expect("projection indices are valid for the test schema");
-        Ok(RecordBatchOperatorSpec::from_nullary(
+        let scan = RecordBatchOperatorSpec::from_nullary(
             dispatcher,
             [ReplayFactory { batch: projected }],
-        ))
+        );
+        match filter {
+            Some(f) => f
+                .compile(scan)
+                .map_err(|error| crate::catalog::Error::Other(Box::new(error))),
+            None => Ok(scan),
+        }
     }
 
     fn columns(&self) -> Vec<Column> {

@@ -216,7 +216,12 @@ fn read_with_pivot(dispatch: &Dispatch, bytes: Vec<u8>, columns: usize) -> Recor
         &table,
         Projection::all(columns),
         false,
+        None,
+        None,
+        Arc::default(),
+        None,
     )
+    .unwrap()
     .collect()
     .unwrap();
     arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap()

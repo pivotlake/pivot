@@ -332,6 +332,33 @@ impl PlanNode {
             return Ok(spec);
         }
 
+        // Peephole: hand a `Filter` directly above a scan to that scan so the
+        // table decides how to apply it (e.g. Parquet staged column reads).
+        if let crate::Operator::Filter(filter) = &self.operator
+            && self.inputs.len() == 1
+        {
+            let child_disp;
+            let scan_disp = if dispatcher.live_stats_enabled() {
+                child_disp = dispatcher.clone().for_plan_node(Some(plan_node_id + 1));
+                &child_disp
+            } else {
+                dispatcher
+            };
+            match &self.inputs[0].operator {
+                crate::Operator::Input(o) => {
+                    return o
+                        .compile(scan_disp, slots, Some(filter))
+                        .map(|s| s.for_plan_node(Some(plan_node_id)));
+                }
+                crate::Operator::TableFunctionScan(o) => {
+                    return o
+                        .compile(scan_disp, slots, Some(filter))
+                        .map(|s| s.for_plan_node(Some(plan_node_id)));
+                }
+                _ => {}
+            }
+        }
+
         // EXPLAIN renders its (already-optimized) child plan as text and emits
         // that. The child is formatted here, not compiled, so the explained
         // query never runs. This must happen before the input-compile loop below.
@@ -362,9 +389,9 @@ impl PlanNode {
         }
 
         match &self.operator {
-            crate::Operator::Input(o) => o.compile(dispatcher, slots),
+            crate::Operator::Input(o) => o.compile(dispatcher, slots, None),
             crate::Operator::Values(o) => o.compile(dispatcher),
-            crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots),
+            crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots, None),
             crate::Operator::Projection(o) => o.compile(inputs.remove(0)),
             crate::Operator::Filter(o) => o.compile(inputs.remove(0)),
             crate::Operator::Aggregate(o) => {

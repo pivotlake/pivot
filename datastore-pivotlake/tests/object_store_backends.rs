@@ -27,13 +27,12 @@ use parquet::file::properties::WriterProperties;
 use catalog::datastore::DatastoreTransaction;
 use common::{
     DispatchGuard, collect_i64s, commit_datastore_transaction, current_parquet,
-    dispatch_with_buffers, strings_and_ints,
+    dispatch_with_buffers, strings_and_ints, table_input,
 };
 use datastore_pivotlake::PivotlakeDatastore;
 use dispatch::Projection;
 use harness::Backend;
 use object_storage::ObjectPath;
-use parquet_engine::table_input;
 use planner::catalog::{Column, CreateTableRequest, DropTableRequest, SchemaQualifiedTableName};
 use planner::types::Type;
 

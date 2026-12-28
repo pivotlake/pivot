@@ -693,7 +693,7 @@ fn timestamp_cast_pushdown_prunes_native_timestamp_row_groups() {
     // 120-second row group should survive statistics pruning.
     let batches = input
         .table
-        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false)
+        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false, None)
         .unwrap()
         .collect()
         .unwrap();
@@ -747,7 +747,7 @@ fn scanned_row_count(datastore: &Arc<PivotlakeDatastore>, sql: &str) -> usize {
     let input = first_input(&plan.root).expect("query has a table scan");
     input
         .table
-        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false)
+        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false, None)
         .unwrap()
         .collect()
         .unwrap()

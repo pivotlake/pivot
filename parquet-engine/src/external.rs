@@ -16,10 +16,7 @@ use planner::catalog::{
 use planner::expression::Expression;
 use planner::types::{Type, type_from_physical};
 
-use crate::{
-    ParquetTable, PushedPredicate, is_variant_field, materialize,
-    table_input_with_filter_and_eq_predicates,
-};
+use crate::{ParquetTable, PushedPredicate, is_variant_field, materialize};
 use object_storage::{
     DataFile, ExternalStoreFactory, FileRef, ObjectPath, ObjectStore, StoreScheme, local_path,
 };
@@ -103,6 +100,7 @@ impl BoundTable for ExternalParquetTable {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
+        row_filter: Option<&planner::operator::Filter>,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         let equality_predicates = crate::equality_predicates(&self.predicates);
         let parquet = Arc::new(self.parquet.prune_row_groups(&self.predicates));
@@ -116,7 +114,7 @@ impl BoundTable for ExternalParquetTable {
             self.parquet
                 .report_row_groups_pruned_by_statistics(&self.predicates, dispatcher);
         }
-        Ok(table_input_with_filter_and_eq_predicates(
+        crate::table_input(
             dispatcher,
             &parquet,
             projection,
@@ -124,7 +122,9 @@ impl BoundTable for ExternalParquetTable {
             parquet.build_row_group_filter(dynamic_filters),
             None,
             Arc::new(equality_predicates),
-        ))
+            row_filter,
+        )
+        .map_err(|e| planner::catalog::Error::Other(Box::new(e)))
     }
 
     fn applies_variant_extracts(&self) -> bool {

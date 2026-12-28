@@ -233,7 +233,7 @@ fn materializes_a_remote_footer_over_the_ring() {
     assert_eq!(table.row_groups().len(), 4, "all row-group footers parsed");
 
     // And the materialized table scans back the rows over the ring.
-    let results = table_input(&dispatch, &table, Projection::all(2), false)
+    let results = table_input(&dispatch, &table, Projection::all(2), false, None, None, Arc::default(), None).unwrap()
         .collect()
         .unwrap();
     assert_eq!(results.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
@@ -268,7 +268,7 @@ fn materializes_many_remote_footers_concurrently() {
     );
     assert_eq!(table.row_groups().len(), 16, "8 files x 2 row groups each");
 
-    let results = table_input(&dispatch, &table, Projection::all(2), false)
+    let results = table_input(&dispatch, &table, Projection::all(2), false, None, None, Arc::default(), None).unwrap()
         .collect()
         .unwrap();
     assert_eq!(results.iter().map(|b| b.num_rows()).sum::<usize>(), 16);
@@ -326,7 +326,7 @@ fn row_group_scan_keeps_many_reads_in_flight() {
         Arc::new(ParquetTable::from_locations(&dispatch, remote_files(&files), &[]).unwrap());
     peak.store(0, Ordering::SeqCst);
 
-    table_input(&dispatch, &table, Projection::all(2), false)
+    table_input(&dispatch, &table, Projection::all(2), false, None, None, Arc::default(), None).unwrap()
         .collect()
         .unwrap();
 
@@ -349,7 +349,7 @@ fn remote_scan_reports_io_and_cpu_stats() {
         ParquetTable::from_locations(&dispatch, remote_files(&[(url, size)]), &[]).unwrap(),
     );
 
-    let (batches, stats) = table_input(&dispatch, &table, Projection::all(2), false)
+    let (batches, stats) = table_input(&dispatch, &table, Projection::all(2), false, None, None, Arc::default(), None).unwrap()
         .collect_with_stats()
         .unwrap();
 

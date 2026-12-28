@@ -308,9 +308,19 @@ fn bench_decode(c: &mut Criterion, dispatch: &Dispatch, table: &Arc<ParquetTable
         g.throughput(Throughput::Elements(rows as u64));
         g.bench_function(name, |b| {
             b.iter(|| {
-                let out = table_input(d, table, proj.clone(), false)
-                    .collect()
-                    .unwrap();
+                let out = table_input(
+                    d,
+                    table,
+                    proj.clone(),
+                    false,
+                    None,
+                    None,
+                    Arc::default(),
+                    None,
+                )
+                .unwrap()
+                .collect()
+                .unwrap();
                 black_box(out);
             });
         });

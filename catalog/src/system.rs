@@ -718,13 +718,20 @@ impl BoundTable for BoundRelation {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        filter: Option<&planner::operator::Filter>,
     ) -> Result<RecordBatchOperatorSpec> {
         let batch = RecordBatch::try_new(self.relation.schema.clone(), self.arrays.clone())
             .expect("system table columns have equal lengths and declared physical types");
         let projected = batch
             .project(projection.indices())
             .map_err(|error| planner::catalog::Error::Other(Box::new(error)))?;
-        Ok(values_input(dispatcher, [projected]).record_batches())
+        let scan = values_input(dispatcher, [projected]).record_batches();
+        match filter {
+            Some(f) => f
+                .compile(scan)
+                .map_err(|error| planner::catalog::Error::Other(Box::new(error))),
+            None => Ok(scan),
+        }
     }
 
     fn columns(&self) -> Vec<Column> {
@@ -784,12 +791,15 @@ impl BoundTable for ScannedRelation {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        filter: Option<&planner::operator::Filter>,
     ) -> Result<RecordBatchOperatorSpec> {
-        Ok((self.compile_function)(
-            dispatcher,
-            self.relation.schema.clone(),
-            projection,
-        ))
+        let scan = (self.compile_function)(dispatcher, self.relation.schema.clone(), projection);
+        match filter {
+            Some(f) => f
+                .compile(scan)
+                .map_err(|error| planner::catalog::Error::Other(Box::new(error))),
+            None => Ok(scan),
+        }
     }
 
     fn columns(&self) -> Vec<Column> {

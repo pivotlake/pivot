@@ -1,5 +1,5 @@
 //! Scan-side dynamic-filter pruning: a [`RowGroupFilter`] passed to
-//! `table_input_with_filter` is consulted as each row group is stolen, and a
+//! `table_input` is consulted as each row group is stolen, and a
 //! row group it rejects is never read. We make pruning observable by writing
 //! one row group per three rows and asserting a rejected group's values are
 //! absent from the scan output.
@@ -18,7 +18,6 @@ use tempfile::TempDir;
 
 use common::*;
 use dispatch::Projection;
-use parquet_engine::table_input_with_filter;
 use parquet_engine::{RowGroupFilter, RowGroupMetadata};
 
 /// Write a single Int64 column with one row group per three rows, so each row
@@ -69,10 +68,19 @@ fn row_group_filter_skips_rejected_groups() {
     let filter: RowGroupFilter =
         Arc::new(|rg: &RowGroupMetadata| min_i64(rg, 0).unwrap_or(0) >= 100);
 
-    let results =
-        table_input_with_filter(&dispatch, &table, Projection::all(1), false, Some(filter))
-            .collect()
-            .unwrap();
+    let results = parquet_engine::table_input(
+        &dispatch,
+        &table,
+        Projection::all(1),
+        false,
+        Some(filter),
+        None,
+        Arc::default(),
+        None,
+    )
+    .unwrap()
+    .collect()
+    .unwrap();
     let mut vals = collect_i64s(&results, 0);
     vals.sort_unstable();
 
@@ -85,9 +93,19 @@ fn no_filter_reads_every_group() {
     let (_dir, table) = row_group_per_three(&dispatch, &[100, 101, 102, 1, 2, 3, 200, 201, 202]);
 
     // Control: same scan with no filter reads all nine rows.
-    let results = table_input_with_filter(&dispatch, &table, Projection::all(1), false, None)
-        .collect()
-        .unwrap();
+    let results = parquet_engine::table_input(
+        &dispatch,
+        &table,
+        Projection::all(1),
+        false,
+        None,
+        None,
+        Arc::default(),
+        None,
+    )
+    .unwrap()
+    .collect()
+    .unwrap();
 
     assert_eq!(results.iter().map(|b| b.num_rows()).sum::<usize>(), 9);
 }

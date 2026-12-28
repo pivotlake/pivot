@@ -6040,6 +6040,7 @@ fn asking_a_filtered_binding_for_nullability_reads_what_its_scan_reads_and_no_mo
             dispatch::Projection::columns(vec![0, 1]),
             Vec::new(),
             false,
+            None,
         )
         .unwrap();
     let scan_reads = reads.take();
@@ -6335,7 +6336,7 @@ fn a_scan_handed_a_variant_extract_emits_the_field_alone() {
     );
 
     let scanned = binding
-        .compile_scan(harness.dispatcher(), extract_of_a, Vec::new(), false)
+        .compile_scan(harness.dispatcher(), extract_of_a, Vec::new(), false, None)
         .unwrap()
         .collect()
         .unwrap();

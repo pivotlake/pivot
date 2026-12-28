@@ -141,9 +141,19 @@ fn an_extracted_sub_variant_is_read_for_the_rows_left_live() {
         ],
     );
 
-    let batches = parquet_engine::table_input(test_dispatcher(), &table, projection, false)
-        .collect()
-        .unwrap();
+    let batches = parquet_engine::table_input(
+        test_dispatcher(),
+        &table,
+        projection,
+        false,
+        None,
+        None,
+        Arc::default(),
+        None,
+    )
+    .unwrap()
+    .collect()
+    .unwrap();
 
     let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
     assert!(matches!(batch.column(0).data_type(), DataType::Struct(_)));

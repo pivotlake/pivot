@@ -151,7 +151,7 @@ fn create_table_over_adopted_parquet_scans_rows() {
         .expect("table created");
     assert_eq!(table.columns.len(), 2);
     let parquet = current_parquet(&datastore, "events");
-    let results = table_input(&dispatch, &parquet, Projection::all(2), false)
+    let results = table_input(&dispatch, &parquet, Projection::all(2), false, None, None, Arc::default(), None).unwrap()
         .collect()
         .unwrap();
     assert_eq!(results.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
@@ -205,7 +205,7 @@ fn tables_persist_across_reopen() {
         .expect("table reloaded from the manifest");
     assert_eq!(table.columns.len(), 2);
     let parquet = current_parquet(&reopened, "events");
-    let results = table_input(&dispatch, &parquet, Projection::all(2), false)
+    let results = table_input(&dispatch, &parquet, Projection::all(2), false, None, None, Arc::default(), None).unwrap()
         .collect()
         .unwrap();
     assert_eq!(results.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
@@ -450,7 +450,7 @@ fn create_fetches_footers_across_workers_before_commit() {
 
     assert_eq!(current_parquet(&datastore, "events").row_groups().len(), 8);
     let parquet = current_parquet(&datastore, "events");
-    let results = table_input(&dispatch, &parquet, Projection::all(2), false)
+    let results = table_input(&dispatch, &parquet, Projection::all(2), false, None, None, Arc::default(), None).unwrap()
         .collect()
         .unwrap();
     assert_eq!(results.iter().map(|b| b.num_rows()).sum::<usize>(), 24);

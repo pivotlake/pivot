@@ -333,7 +333,12 @@ fn a_scan_distinguishes_empty_and_missing_shredded_objects() {
         &Arc::new(table),
         dispatch::Projection::columns([0]),
         false,
+        None,
+        None,
+        Arc::default(),
+        None,
     )
+    .unwrap()
     .collect()
     .unwrap();
     let actual = batches.iter().flat_map(documents).collect::<Vec<_>>();

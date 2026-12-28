@@ -2051,9 +2051,19 @@ mod tests {
             column_indices,
             extracts: Vec::new(),
         };
-        let batches = crate::table_input(test_dispatcher(), table, projection, false)
-            .collect()
-            .unwrap();
+        let batches = crate::table_input(
+            test_dispatcher(),
+            table,
+            projection,
+            false,
+            None,
+            None,
+            Arc::default(),
+            None,
+        )
+        .unwrap()
+        .collect()
+        .unwrap();
         arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap()
     }
 
@@ -2121,9 +2131,19 @@ mod tests {
             ],
         };
 
-        let batches = crate::table_input(test_dispatcher(), &table, projection, false)
-            .collect()
-            .unwrap();
+        let batches = crate::table_input(
+            test_dispatcher(),
+            &table,
+            projection,
+            false,
+            None,
+            None,
+            Arc::default(),
+            None,
+        )
+        .unwrap()
+        .collect()
+        .unwrap();
         let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
 
         assert_eq!(batch.num_rows(), 3);

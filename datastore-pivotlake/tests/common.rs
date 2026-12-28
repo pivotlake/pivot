@@ -79,6 +79,26 @@ fn init_tracing() {
     });
 }
 
+/// Test helper: scan `table` with default (no filter / no order / no eq predicates).
+pub fn table_input(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<parquet_engine::ParquetTable>,
+    projection: dispatch::Projection,
+    add_row_group_metadata: bool,
+) -> dispatch::RecordBatchOperatorSpec {
+    parquet_engine::table_input(
+        dispatcher,
+        table,
+        projection,
+        add_row_group_metadata,
+        None,
+        None,
+        Arc::default(),
+        None,
+    )
+    .unwrap()
+}
+
 /// RAII wrapper around the owned `Dispatch`: derefs to its
 /// `DataFlowDispatcher` for `table_input(&dispatch, …)` usage and calls
 /// [`Dispatch::exit`] on drop to clean up worker threads.

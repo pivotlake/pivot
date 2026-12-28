@@ -22,7 +22,6 @@ use crate::reading::scan_live_stats::{
 };
 use crate::{
     ParquetTable, PushedPredicate, equality_predicates, materialize, scan_order_from,
-    table_input_with_filter_and_eq_predicates,
 };
 
 /// What a scan over some filters reads of a table version.
@@ -220,6 +219,7 @@ impl BoundTable for ParquetTableBinding {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
+        row_filter: Option<&planner::operator::Filter>,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         // The file set this query was bound against, less what the pushed
         // predicates rule out by partition, by file bounds and by row-group
@@ -251,7 +251,7 @@ impl BoundTable for ParquetTableBinding {
         // Order the scan by the Top-N's key so its boundary tightens after the
         // first row group and the rest get pruned, instead of racing file order.
         let scan_order = scan_order_from(&dynamic_filters);
-        Ok(table_input_with_filter_and_eq_predicates(
+        crate::table_input(
             dispatcher,
             &parquet,
             projection,
@@ -259,7 +259,9 @@ impl BoundTable for ParquetTableBinding {
             parquet.build_row_group_filter(dynamic_filters),
             scan_order,
             Arc::new(eq_predicates),
-        ))
+            row_filter,
+        )
+        .map_err(|e| planner::catalog::Error::Other(Box::new(e)))
     }
 
     fn compile_insert(

@@ -457,6 +457,11 @@ pub trait BoundTable: Debug + Send + Sync {
     /// ignore it; the bridge only sets it on a late-materialized query's narrow
     /// scan.
     ///
+    /// `filter`, when `Some`, is the [`Filter`](crate::operator::Filter)
+    /// directly above this scan (referencing columns by their position in
+    /// `projection`). The scan **must** apply it—either with its own staged
+    /// filtering or by calling `filter.compile(scan)`.
+    ///
     /// The binding is self-contained: it captured its datastore snapshot at bind
     /// time, so it resolves its own file set here without a transaction handle.
     fn compile_scan(
@@ -465,6 +470,7 @@ pub trait BoundTable: Debug + Send + Sync {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
+        filter: Option<&crate::operator::Filter>,
     ) -> Result<RecordBatchOperatorSpec>;
 
     /// Whether a scan of this table applies the variant field extracts carried

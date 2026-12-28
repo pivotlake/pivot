@@ -50,8 +50,9 @@
 //!     fn table_revision(&self) -> TableRevision {
 //!         TableRevision { identity: "hits".into(), version: "0".into() }
 //!     }
-//!     fn compile(&self, dispatcher: &DataFlowDispatcher, projection: Projection, _filters: Vec<DynamicScanPredicate>, _emit_row_group_metadata: bool) -> planner::catalog::Result<RecordBatchOperatorSpec> {
-//!         Ok(table_input(dispatcher, &self.parquet, projection, false))
+//!     fn compile_scan(&self, dispatcher: &DataFlowDispatcher, projection: Projection, _filters: Vec<DynamicScanPredicate>, emit_row_group_metadata: bool, filter: Option<&planner::operator::Filter>) -> planner::catalog::Result<RecordBatchOperatorSpec> {
+//!         table_input(dispatcher, &self.parquet, projection, emit_row_group_metadata, None, None, Arc::default(), filter)
+//!             .map_err(|e| planner::catalog::Error::Other(Box::new(e)))
 //!     }
 //!     fn columns(&self) -> Vec<Column> { self.columns.clone() }
 //!     fn clone_box(&self) -> Box<dyn BoundTable> { Box::new(MyTable { parquet: self.parquet.clone(), columns: self.columns.clone() }) }
