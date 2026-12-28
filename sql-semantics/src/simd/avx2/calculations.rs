@@ -5,10 +5,6 @@ use super::*;
 use crate::simd::bits::take_into_checksum;
 #[cfg(any(test, verus_only))]
 use crate::simd::instructions::ExactNumber;
-#[cfg(any(test, verus_only))]
-use crate::sql::float::{add_floats, divide_floats, multiply_floats, subtract_floats};
-#[cfg(any(test, verus_only))]
-use crate::sql::float_order::is_larger_number;
 
 promise_sums! {
     __m256i as i8x32[32]: _mm256_add_epi8, _mm256_sub_epi8;
@@ -49,14 +45,6 @@ promise_magnitudes! {
     __m256i as i8x32: [i8; 32]: _mm256_abs_epi8;
     __m256i as i16x16: [i16; 16]: _mm256_abs_epi16;
     __m256i as i32x8: [i32; 8]: _mm256_abs_epi32;
-}
-
-promise_float_calculations! {
-    __m256d as f64x4[4]: _mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd, _mm256_div_pd;
-}
-
-promise_float_extremes! {
-    __m256d as f64x4[4]: _mm256_min_pd, _mm256_max_pd;
 }
 
 promise_logic! {

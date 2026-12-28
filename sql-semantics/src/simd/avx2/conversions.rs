@@ -5,12 +5,6 @@ use super::*;
 use crate::simd::bits::{find_u32, find_u64};
 #[cfg(any(test, verus_only))]
 use crate::simd::instructions::ExactNumber;
-#[cfg(verus_only)]
-use crate::sql::float::nearest_float;
-#[cfg(test)]
-use crate::sql::float::round_to_float as nearest_float;
-#[cfg(any(test, verus_only))]
-use crate::sql::float::widen_float;
 
 promise_views! {
     __m256i;
@@ -49,30 +43,6 @@ promise_lanes! {
     /// The floats that have these bits.
     fn _mm256_castsi256_ps(value: __m256i) -> __m256: f32x8[i < 8] = {
         f32::from_bits(u32x8(value)[i])
-    }
-    /// The first four lanes, as larger floats.
-    fn _mm256_cvtps_pd_low(value: __m256) -> __m256d: f64x4[i < 4] = {
-        widen_float(f32x8(value)[i])
-    } by {
-        arch::_mm256_cvtps_pd(arch::_mm256_castps256_ps128(value))
-    }
-    /// The last four lanes, as larger floats.
-    fn _mm256_cvtps_pd_high(value: __m256) -> __m256d: f64x4[i < 4] = {
-        widen_float(f32x8(value)[i + 4])
-    } by {
-        arch::_mm256_cvtps_pd(arch::_mm256_extractf128_ps::<1>(value))
-    }
-    /// The first four lanes, as floats, which have every number of 32 bits.
-    fn _mm256_cvtepi32_pd_low(value: __m256i) -> __m256d: f64x4[i < 4] = {
-        nearest_float(i32x8(value)[i] as ExactNumber)
-    } by {
-        arch::_mm256_cvtepi32_pd(arch::_mm256_castsi256_si128(value))
-    }
-    /// The last four lanes, as floats, which have every number of 32 bits.
-    fn _mm256_cvtepi32_pd_high(value: __m256i) -> __m256d: f64x4[i < 4] = {
-        nearest_float(i32x8(value)[i + 4] as ExactNumber)
-    } by {
-        arch::_mm256_cvtepi32_pd(arch::_mm256_extracti128_si256::<1>(value))
     }
 }
 

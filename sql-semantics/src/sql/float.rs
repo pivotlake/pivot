@@ -6,10 +6,10 @@
 //! That is all it takes to do what a plan does. Nothing can be proved about doing it in another
 //! way, like adding three floats in another order.
 //!
-//! There is one exception: if several inputs of a calculation are NaN and these have different
-//! bits, neither the compiler nor the processor says which of them it returns. SQL gives NaN only
-//! one place after all numbers, but NaNs with different bits are in an order as well, and are
-//! different keys of a group.
+//! There is one exception: if two inputs of a calculation are NaN and have different bits, the
+//! result can have the bits of either, and which one depends on how the compiler arranged the
+//! calculation. The proofs assume that it is always the same one. A query can only tell the
+//! difference by sorting or grouping by such a result, because only there the bits of a NaN matter.
 
 #[cfg(verus_only)]
 use vstd::arithmetic::power::pow;

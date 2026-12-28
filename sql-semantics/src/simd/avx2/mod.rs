@@ -3,6 +3,7 @@
 //!
 //! - `comparisons` has those that mark lanes, and choose by such marks.
 //! - `calculations` has arithmetic, and moves bits.
+//! - `floats` calculates with floats, and turns them into other numbers and back.
 //! - `conversions` makes lanes of another type.
 //! - `arrangements` moves lanes to other places.
 //! - `positions` has those that read or write only some values, or values that are far apart.
@@ -16,6 +17,7 @@ mod arrangements;
 mod calculations;
 mod comparisons;
 mod conversions;
+mod floats;
 mod positions;
 
 pub use arrangements::*;
@@ -25,6 +27,7 @@ pub use conversions::*;
 #[cfg(not(verus_only))]
 use core::arch::x86_64 as arch;
 pub use core::arch::x86_64::{__m256, __m256d, __m256i};
+pub use floats::*;
 pub use positions::*;
 use vstd::prelude::*;
 

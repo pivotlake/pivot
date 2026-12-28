@@ -12,6 +12,7 @@ mod arrangements;
 mod calculations;
 mod comparisons;
 mod conversions;
+mod floats;
 mod positions;
 
 #[cfg(any(test, verus_only))]
@@ -23,6 +24,7 @@ pub use conversions::*;
 #[cfg(not(verus_only))]
 use core::arch::x86_64 as arch;
 pub use core::arch::x86_64::{__m256, __m256i, __m512, __m512d, __m512i};
+pub use floats::*;
 pub use positions::*;
 use vstd::prelude::*;
 

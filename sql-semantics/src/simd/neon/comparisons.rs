@@ -82,6 +82,15 @@ promise_lanes! {
         f64::from_bits((f64x2(left)[i].to_bits() & u64x2(marks)[i])
             | (f64x2(right)[i].to_bits() & !u64x2(marks)[i]))
     }
+    /// The bits of `left` where `marks` has a bit set, and those of `right` elsewhere.
+    fn vbslq_f32(
+        marks: uint32x4_t,
+        left: float32x4_t,
+        right: float32x4_t,
+    ) -> float32x4_t: f32x4[i < 4] = {
+        f32::from_bits((f32x4(left)[i].to_bits() & u32x4(marks)[i])
+            | (f32x4(right)[i].to_bits() & !u32x4(marks)[i]))
+    }
     /// Four bits of each byte, so that a register of marks fits into one number: all four are set
     /// where all bits of the byte are, and none where none is.
     fn narrow_marks(marks: uint8x16_t) -> u64: split_marks[i < 16] = {

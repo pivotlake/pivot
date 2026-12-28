@@ -1,28 +1,100 @@
 //! Tables of the instructions that x86_64 has for registers of 32 and of 64 bytes.
 
-/// Instructions that find the smaller and the larger one of two floats.
+/// Instructions that find the smaller or the larger float. `through` is the function that makes a
+/// float of 64 bits of one of 32.
 macro_rules! promise_float_extremes {
     ($([if $available:ident])? $(
-        $type:ident as $view:ident[$count:literal]: $smaller:ident, $larger:ident;
+        $type:ident as $view:ident[$count:literal] $(through $widen:ident)?:
+            $smaller:ident, $larger:ident;
     )+) => {
         promise_lanes! { $([if $available])? $(
             /// `left` if it is the smaller number, and `right` otherwise, also if one is NaN.
             fn $smaller(left: $type, right: $type) -> $type: $view[i < $count] = {
-                if is_larger_number($view(right)[i], $view(left)[i]) {
-                    $view(left)[i]
-                } else {
-                    $view(right)[i]
-                }
+                let (left, right) = ($view(left)[i], $view(right)[i]);
+                if is_larger_number($($widen)?(right), $($widen)?(left)) { left } else { right }
             }
             /// `left` if it is the larger number, and `right` otherwise, also if one is NaN.
             fn $larger(left: $type, right: $type) -> $type: $view[i < $count] = {
-                if is_larger_number($view(left)[i], $view(right)[i]) {
-                    $view(left)[i]
-                } else {
-                    $view(right)[i]
-                }
+                let (left, right) = ($view(left)[i], $view(right)[i]);
+                if is_larger_number($($widen)?(left), $($widen)?(right)) { left } else { right }
             }
         )+ }
+    };
+}
+
+/// Instructions that multiply and add, but round only once. Nothing is promised if two inputs are
+/// NaN, or one that has its sign changed: which NaN these return is not certain.
+macro_rules! promise_products_with_sums {
+    ($([if $available:ident])? $(
+        $type:ident as $view:ident[$count:literal] $(through $widen:ident)?
+            by $calculate:ident and $negate:ident:
+            $add:ident, $subtract:ident, $add_negated:ident, $subtract_negated:ident;
+    )+) => {
+        promise_lanes! { $([if $available])? $(
+            /// `left * right + other`, if at least two of them are numbers.
+            fn $add(left: $type, right: $type, other: $type) -> $type: $view[i < $count] = {
+                $calculate($view(left)[i], $view(right)[i], $view(other)[i])
+            } if {
+                let left_is_number = is_same_number($($widen)?($view(left)[i]), $($widen)?($view(left)[i]));
+                let right_is_number = is_same_number($($widen)?($view(right)[i]), $($widen)?($view(right)[i]));
+                let other_is_number = is_same_number($($widen)?($view(other)[i]), $($widen)?($view(other)[i]));
+                left_is_number && right_is_number || left_is_number && other_is_number
+                    || right_is_number && other_is_number
+            }
+            /// `left * right - other`, if `other` and one more are numbers.
+            fn $subtract(left: $type, right: $type, other: $type) -> $type: $view[i < $count] = {
+                $calculate($view(left)[i], $view(right)[i], $negate($view(other)[i]))
+            } if {
+                is_same_number($($widen)?($view(other)[i]), $($widen)?($view(other)[i]))
+                    && (is_same_number($($widen)?($view(left)[i]), $($widen)?($view(left)[i]))
+                        || is_same_number($($widen)?($view(right)[i]), $($widen)?($view(right)[i])))
+            }
+            /// `-left * right + other`, if `left` and one more are numbers.
+            fn $add_negated(
+                left: $type,
+                right: $type,
+                other: $type,
+            ) -> $type: $view[i < $count] = {
+                $calculate($negate($view(left)[i]), $view(right)[i], $view(other)[i])
+            } if {
+                is_same_number($($widen)?($view(left)[i]), $($widen)?($view(left)[i]))
+                    && (is_same_number($($widen)?($view(right)[i]), $($widen)?($view(right)[i]))
+                        || is_same_number($($widen)?($view(other)[i]), $($widen)?($view(other)[i])))
+            }
+            /// `-left * right - other`, if `left` and `other` are numbers.
+            fn $subtract_negated(
+                left: $type,
+                right: $type,
+                other: $type,
+            ) -> $type: $view[i < $count] = {
+                $calculate($negate($view(left)[i]), $view(right)[i], $negate($view(other)[i]))
+            } if {
+                is_same_number($($widen)?($view(left)[i]), $($widen)?($view(left)[i]))
+                    && is_same_number($($widen)?($view(other)[i]), $($widen)?($view(other)[i]))
+            }
+        )+ }
+    };
+}
+
+/// Instructions that turn floats into integers. The one without `after` drops the digits after the
+/// point, and the others round first. `convert` finds the integer of a float of 64 bits, and
+/// `through` makes one of a float of 32.
+macro_rules! promise_integers_of_floats {
+    ($([if $available:ident])? $(
+        $type:ident as $view:ident -> $integers:ident as $integer_view:ident:
+            [$lane:ident; $count:literal] by $convert:ident or $outside:ident:
+            $($name:ident $(after $round:ident)? $(through $widen:ident)?),+;
+    )+) => {
+        promise_lanes! { $([if $available])? $($(
+            /// The integer of each number. All that have none become the same integer: the
+            /// smallest one if integers can be below zero, and the largest one otherwise.
+            fn $name(value: $type) -> $integers: $integer_view[i < $count] = {
+                match $convert($($widen)?($($round)?($view(value)[i]))) {
+                    Some(whole) => whole,
+                    None => $lane::$outside,
+                }
+            }
+        )+)+ }
     };
 }
 

@@ -6,10 +6,6 @@ use super::*;
 use crate::simd::bits::{take_into_checksum, zeros_before_u8, zeros_before_u16, zeros_before_u32};
 #[cfg(any(test, verus_only))]
 use crate::simd::instructions::ExactNumber;
-#[cfg(any(test, verus_only))]
-use crate::sql::float::{add_floats, divide_floats, multiply_floats, subtract_floats};
-#[cfg(any(test, verus_only))]
-use crate::sql::float_order::{is_larger_number, is_same_number};
 
 promise_sums! {
     int8x16_t as i8x16[16]: vaddq_s8, vsubq_s8;
@@ -56,10 +52,6 @@ promise_magnitudes! {
     int16x8_t as i16x8: [i16; 8]: vabsq_s16;
     int32x4_t as i32x4: [i32; 4]: vabsq_s32;
     int64x2_t as i64x2: [i64; 2]: vabsq_s64;
-}
-
-promise_float_calculations! {
-    float64x2_t as f64x2[2]: vaddq_f64, vsubq_f64, vmulq_f64, vdivq_f64;
 }
 
 promise_logic! {
@@ -213,32 +205,6 @@ promise_lanes! {
     /// How many bits of each byte are set.
     fn vcntq_u8(value: uint8x16_t) -> uint8x16_t: u8x16[i < 16] = {
         u8x16(value)[i].count_ones() as u8
-    }
-    /// The smaller one of both, if both are numbers. `-0.0` is smaller than `0.0`.
-    fn vminq_f64(left: float64x2_t, right: float64x2_t) -> float64x2_t: f64x2[i < 2] = {
-        if is_larger_number(f64x2(right)[i], f64x2(left)[i]) {
-            f64x2(left)[i]
-        } else if is_larger_number(f64x2(left)[i], f64x2(right)[i]) {
-            f64x2(right)[i]
-        } else {
-            f64::from_bits(f64x2(left)[i].to_bits() | f64x2(right)[i].to_bits())
-        }
-    } if {
-        is_same_number(f64x2(left)[i], f64x2(left)[i])
-            && is_same_number(f64x2(right)[i], f64x2(right)[i])
-    }
-    /// The larger one of both, if both are numbers. `0.0` is larger than `-0.0`.
-    fn vmaxq_f64(left: float64x2_t, right: float64x2_t) -> float64x2_t: f64x2[i < 2] = {
-        if is_larger_number(f64x2(left)[i], f64x2(right)[i]) {
-            f64x2(left)[i]
-        } else if is_larger_number(f64x2(right)[i], f64x2(left)[i]) {
-            f64x2(right)[i]
-        } else {
-            f64::from_bits(f64x2(left)[i].to_bits() & f64x2(right)[i].to_bits())
-        }
-    } if {
-        is_same_number(f64x2(left)[i], f64x2(left)[i])
-            && is_same_number(f64x2(right)[i], f64x2(right)[i])
     }
     /// Multiplies the four bytes of each lane, and adds the products to that of `sum`.
     fn vdotq_u32(

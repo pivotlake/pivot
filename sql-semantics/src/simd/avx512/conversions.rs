@@ -2,17 +2,11 @@
 
 use super::*;
 #[cfg(any(test, verus_only))]
-use crate::simd::avx2::{f32x8, i8x32, i16x16, i32x8, u8x32, u16x16, u32x8, u64x4};
+use crate::simd::avx2::{i8x32, i16x16, i32x8, u8x32, u16x16, u32x8, u64x4};
 #[cfg(any(test, verus_only))]
 use crate::simd::bits::{find_u32, find_u64};
 #[cfg(any(test, verus_only))]
 use crate::simd::instructions::{ExactNumber, LaneNumber};
-#[cfg(verus_only)]
-use crate::sql::float::nearest_float;
-#[cfg(test)]
-use crate::sql::float::round_to_float as nearest_float;
-#[cfg(any(test, verus_only))]
-use crate::sql::float::widen_float;
 
 promise_views! {
     __m512i;
@@ -50,36 +44,6 @@ promise_lanes! {
     /// The floats that have these bits.
     fn _mm512_castsi512_ps(value: __m512i) -> __m512: f32x16[i < 16] = {
         f32::from_bits(u32x16(value)[i])
-    }
-    /// The lanes as larger floats.
-    fn _mm512_cvtps_pd(value: __m256) -> __m512d: f64x8[i < 8] = { widen_float(f32x8(value)[i]) }
-    /// The first eight lanes, as larger floats.
-    fn _mm512_cvtps_pd_low(value: __m512) -> __m512d: f64x8[i < 8] = {
-        widen_float(f32x16(value)[i])
-    } by {
-        arch::_mm512_cvtps_pd(arch::_mm512_castps512_ps256(value))
-    }
-    /// The last eight lanes, as larger floats.
-    fn _mm512_cvtps_pd_high(value: __m512) -> __m512d: f64x8[i < 8] = {
-        widen_float(f32x16(value)[i + 8])
-    } by {
-        arch::_mm512_cvtps_pd(arch::_mm512_extractf32x8_ps::<1>(value))
-    }
-    /// The float that is closest to each integer.
-    fn _mm512_cvtepi64_pd(value: __m512i) -> __m512d: f64x8[i < 8] = {
-        nearest_float(i64x8(value)[i] as ExactNumber)
-    }
-    /// The float that is closest to each integer.
-    fn _mm512_cvtepu64_pd(value: __m512i) -> __m512d: f64x8[i < 8] = {
-        nearest_float(u64x8(value)[i] as ExactNumber)
-    }
-    /// The lanes as floats, which have every number of 32 bits.
-    fn _mm512_cvtepi32_pd(value: __m256i) -> __m512d: f64x8[i < 8] = {
-        nearest_float(i32x8(value)[i] as ExactNumber)
-    }
-    /// The lanes as floats, which have every number of 32 bits.
-    fn _mm512_cvtepu32_pd(value: __m256i) -> __m512d: f64x8[i < 8] = {
-        nearest_float(u32x8(value)[i] as ExactNumber)
     }
 }
 

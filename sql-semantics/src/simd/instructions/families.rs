@@ -104,30 +104,20 @@ macro_rules! promise_magnitudes {
     };
 }
 
-/// Instructions that calculate with floats, as `sql::float` has it.
-macro_rules! promise_float_calculations {
+/// Instructions that calculate each lane as a function of `sql::float` does.
+macro_rules! promise_float_functions {
     ($([if $available:ident])? $(
-        $type:ident as $view:ident[$count:literal]:
-            $add:ident, $subtract:ident, $multiply:ident, $divide:ident;
+        $type:ident as $view:ident[$count:literal]: $(
+            $name:ident($($input:ident),+) is $calculate:ident($($argument:ident),+)
+                $(by $body:block)?
+        ),+;
     )+) => {
-        promise_lanes! { $([if $available])? $(
-            /// The sum of both, as `sql::float` has it.
-            fn $add(left: $type, right: $type) -> $type: $view[i < $count] = {
-                add_floats($view(left)[i], $view(right)[i])
-            }
-            /// The difference of both, as `sql::float` has it.
-            fn $subtract(left: $type, right: $type) -> $type: $view[i < $count] = {
-                subtract_floats($view(left)[i], $view(right)[i])
-            }
-            /// The product of both, as `sql::float` has it.
-            fn $multiply(left: $type, right: $type) -> $type: $view[i < $count] = {
-                multiply_floats($view(left)[i], $view(right)[i])
-            }
-            /// The quotient of both, as `sql::float` has it.
-            fn $divide(left: $type, right: $type) -> $type: $view[i < $count] = {
-                divide_floats($view(left)[i], $view(right)[i])
-            }
-        )+ }
+        promise_lanes! { $([if $available])? $($(
+            /// Calculates each lane as `sql::float` does.
+            fn $name($($input: $type),+) -> $type: $view[i < $count] = {
+                $calculate($($view($argument)[i]),+)
+            } $(by $body)?
+        )+)+ }
     };
 }
 

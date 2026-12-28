@@ -5,10 +5,6 @@ use super::*;
 use crate::simd::bits::{zeros_before_u32, zeros_before_u64};
 #[cfg(any(test, verus_only))]
 use crate::simd::instructions::ExactNumber;
-#[cfg(any(test, verus_only))]
-use crate::sql::float::{add_floats, divide_floats, multiply_floats, subtract_floats};
-#[cfg(any(test, verus_only))]
-use crate::sql::float_order::is_larger_number;
 
 promise_sums! {
     [if has_avx512]
@@ -60,16 +56,6 @@ promise_magnitudes! {
     __m512i as i16x32: [i16; 32]: _mm512_abs_epi16;
     __m512i as i32x16: [i32; 16]: _mm512_abs_epi32;
     __m512i as i64x8: [i64; 8]: _mm512_abs_epi64;
-}
-
-promise_float_calculations! {
-    [if has_avx512]
-    __m512d as f64x8[8]: _mm512_add_pd, _mm512_sub_pd, _mm512_mul_pd, _mm512_div_pd;
-}
-
-promise_float_extremes! {
-    [if has_avx512]
-    __m512d as f64x8[8]: _mm512_min_pd, _mm512_max_pd;
 }
 
 promise_logic! {

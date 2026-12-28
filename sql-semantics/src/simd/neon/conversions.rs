@@ -5,12 +5,6 @@ use super::*;
 use crate::simd::bits::{find_u16, find_u32, find_u64};
 #[cfg(any(test, verus_only))]
 use crate::simd::instructions::ExactNumber;
-#[cfg(verus_only)]
-use crate::sql::float::nearest_float;
-#[cfg(test)]
-use crate::sql::float::round_to_float as nearest_float;
-#[cfg(any(test, verus_only))]
-use crate::sql::float::widen_float;
 
 macro_rules! promise_other_views {
     ($(
@@ -88,24 +82,6 @@ promise_lanes! {
     /// The floats that have these bits.
     fn vreinterpretq_f32_u32(value: uint32x4_t) -> float32x4_t: f32x4[i < 4] = {
         f32::from_bits(u32x4(value)[i])
-    }
-    /// The first two lanes, as larger floats.
-    fn vcvt_low_f64_f32(value: float32x4_t) -> float64x2_t: f64x2[i < 2] = {
-        widen_float(f32x4(value)[i])
-    } by {
-        arch::vcvt_f64_f32(arch::vget_low_f32(value))
-    }
-    /// The last two lanes, as larger floats.
-    fn vcvt_high_f64_f32(value: float32x4_t) -> float64x2_t: f64x2[i < 2] = {
-        widen_float(f32x4(value)[i + 2])
-    }
-    /// The float that is closest to each integer.
-    fn vcvtq_f64_s64(value: int64x2_t) -> float64x2_t: f64x2[i < 2] = {
-        nearest_float(i64x2(value)[i] as ExactNumber)
-    }
-    /// The float that is closest to each integer.
-    fn vcvtq_f64_u64(value: uint64x2_t) -> float64x2_t: f64x2[i < 2] = {
-        nearest_float(u64x2(value)[i] as ExactNumber)
     }
 }
 

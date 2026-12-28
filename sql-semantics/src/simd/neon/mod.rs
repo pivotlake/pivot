@@ -2,6 +2,7 @@
 //!
 //! - `comparisons` has those that mark lanes, and choose by such marks.
 //! - `calculations` has arithmetic, also of all lanes of a register, and moves bits.
+//! - `floats` calculates with floats, and turns them into other numbers and back.
 //! - `conversions` makes lanes of another type.
 //! - `arrangements` moves lanes to other places.
 //!
@@ -12,6 +13,7 @@ mod arrangements;
 mod calculations;
 mod comparisons;
 mod conversions;
+mod floats;
 
 pub use arrangements::*;
 pub use calculations::*;
@@ -23,6 +25,7 @@ pub use core::arch::aarch64::{
     float32x4_t, float64x2_t, int8x16_t, int16x8_t, int32x4_t, int64x2_t, uint8x16_t, uint16x8_t,
     uint32x4_t, uint64x2_t,
 };
+pub use floats::*;
 use vstd::prelude::*;
 
 declare_registers! {
