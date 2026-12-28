@@ -13,6 +13,7 @@
 //!   writes the module that the chain is proved for. The chain is proved for any row
 //!   groups. Which ones it gets, pivot takes from the plan: a proof cannot tell whether
 //!   the row groups that a plan leaves out have no row for it.
+//! - `simd` says what the instructions of the processor do that work on several values at once.
 //!
 //! The rest is not trusted:
 //!
@@ -80,6 +81,7 @@ pub mod proved_plan;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod query;
 pub mod scan;
+pub mod simd;
 pub mod sql;
 #[cfg(test)]
 mod test_values;
