@@ -12,7 +12,7 @@
 mod compiled;
 mod dynamic;
 
-pub use compiled::{Compiled, CountSlot, CountValidSlot, MaxSlot, MinSlot, OpTuple, SumSlot};
+pub use compiled::{Compiled, CountSlot, CountValidSlot, MaxSlot, MinSlot, OpTuple, Pair, SumSlot};
 pub use dynamic::Dynamic;
 
 use crate::arrays::SlabColumn;

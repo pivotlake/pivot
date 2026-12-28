@@ -86,12 +86,14 @@ impl<T> Receiver<T> for NodeWorkQueueReceiver<T> {
 /// Creates one endpoint per worker, backed by one queue per NUMA node.
 pub fn node_work_queue<T: NodeIdOutput + Send>(
     topology: Topology,
-) -> impl IntoIterator<Item = NodeWorkQueueChannelFactory<T>> {
+) -> Vec<NodeWorkQueueChannelFactory<T>> {
     let queues: Arc<[Injector<T>]> = (0..topology.node_count).map(|_| Injector::new()).collect();
-    (0..topology.total_workers()).map(move |worker_id| NodeWorkQueueChannelFactory {
-        queues: queues.clone(),
-        node_id: topology.node_of_worker(worker_id),
-    })
+    (0..topology.total_workers())
+        .map(|worker_id| NodeWorkQueueChannelFactory {
+            queues: queues.clone(),
+            node_id: topology.node_of_worker(worker_id),
+        })
+        .collect()
 }
 
 #[cfg(test)]

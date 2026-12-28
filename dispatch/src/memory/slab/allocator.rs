@@ -1,6 +1,6 @@
 use crate::memory::slab::slab_buffer::SlabBuffer;
 use crate::memory::slab::{MultiSlabBuffer, Slab, SlabBacking};
-use crate::memory::{BUFFER_SIZE, WriteBuffer, memory_ctx};
+use crate::memory::{BUFFER_SIZE, WriteBuffer, has_memory_context, memory_ctx};
 use std::sync::Arc;
 
 /// Bump allocator that carves [`Slab`]s out of 2MB [`WriteBuffer`]s.
@@ -35,7 +35,15 @@ pub struct SlabAllocator {
 impl SlabAllocator {
     /// Creates a new allocator with a fresh buffer from the free pool.
     /// If `zeroed` is true, prefers a pre-zeroed buffer.
+    ///
+    /// # Panics
+    ///
+    /// On a thread that is not a worker, because only workers have ring memory.
     pub fn new(zeroed: bool) -> Self {
+        assert!(
+            has_memory_context(),
+            "ring memory can only be used on a worker"
+        );
         let working_buffer = memory_ctx().get_write_buffer(zeroed);
         Self {
             working_buffer_zeroed: working_buffer.zeroed,
@@ -276,6 +284,12 @@ mod tests {
     use super::*;
     use crate::memory::context::init_two_node_test_free_pool;
     use crate::memory::{BUFFER_SIZE, init_test_free_pool};
+
+    #[test]
+    #[should_panic(expected = "ring memory can only be used on a worker")]
+    fn cannot_be_created_on_a_thread_that_is_not_a_worker() {
+        SlabAllocator::new(false);
+    }
 
     #[test]
     fn returns_zeroed_slab() {

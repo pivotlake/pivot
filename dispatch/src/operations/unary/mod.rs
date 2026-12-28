@@ -46,8 +46,8 @@ pub use group::{
     CountValidSlot, Distinct, Dynamic, F64Cell, Fold, GroupFactory, GroupLimit,
     HashOnlyIntKeyExtractor, IntCell, IntKeyExtractor, IntPairKeyExtractor, IntRead,
     IntStrKeyExtractor, KeyExtractor, Max, MaxSlot, Min, MinSlot, NoKeyConfig, NoRead, NoSeenMask,
-    OpTuple, Read, RowKeyExtractor, RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum,
-    SumSlot, WideCell, WideSum,
+    OpTuple, Pair, Read, RowKeyExtractor, RowKeySchema, SeenMask, StrMax, StrMin, StrRead,
+    StringCell, StringKeyExtractor, Sum, SumSlot, ValidRead, WideCell, WideSum,
 };
 
 #[cfg(any(test, feature = "test-util"))]
@@ -79,7 +79,7 @@ pub mod filter;
 pub use filter::FilterFactory;
 
 mod map;
-pub use map::MapFactory;
+pub use map::{Map, MapFactory};
 
 mod default_unary_factory;
 pub use default_unary_factory::DefaultUnaryFactory;

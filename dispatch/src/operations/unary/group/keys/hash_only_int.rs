@@ -46,11 +46,9 @@ fn mix64(mut z: u64) -> u64 {
 
 /// A keys-only [`KeyExtractor`] over a single integer column: stores a bijective
 /// hash and a `()` key (8-byte entries). For exact global `COUNT(DISTINCT col)`.
-pub struct HashOnlyIntKeyExtractor<T: ArrowPrimitiveType>(PhantomData<T>)
-where
-    T::Native: IntBits;
+pub struct HashOnlyIntKeyExtractor<T: ArrowPrimitiveType>(PhantomData<T>);
 
-unsafe impl<T: ArrowPrimitiveType> Send for HashOnlyIntKeyExtractor<T> where T::Native: IntBits {}
+unsafe impl<T: ArrowPrimitiveType> Send for HashOnlyIntKeyExtractor<T> {}
 
 impl<T: ArrowPrimitiveType + Send + 'static> KeyExtractor for HashOnlyIntKeyExtractor<T>
 where

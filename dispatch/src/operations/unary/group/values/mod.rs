@@ -28,16 +28,17 @@ pub mod distinct;
 pub mod fold;
 pub mod read;
 
-pub use cell::{Cell, F64Cell, IntCell, WideCell};
+pub use cell::{Cell, F64Cell, IntCell, StringCell, WideCell};
 pub use container::{
-    Compiled, CountSlot, CountValidSlot, Dynamic, MaxSlot, MinSlot, NoSeenMask, OpTuple, SumSlot,
+    Compiled, CountSlot, CountValidSlot, Dynamic, MaxSlot, MinSlot, NoSeenMask, OpTuple, Pair,
+    SeenMask, SumSlot,
 };
 pub use distinct::Distinct;
 pub use fold::{
     Count, F64Max, F64Min, F64Sum, Fold, Max, Min, StrMax, StrMin, Sum, U128Max, U128Min, U128Sum,
     WideSum,
 };
-pub use read::{IntRead, NoRead, Read, StrRead};
+pub use read::{IntRead, NoRead, Read, StrRead, ValidRead};
 
 /// Operation computed by one aggregation slot.
 ///
