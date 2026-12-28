@@ -10,7 +10,9 @@ use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::runs::are_first_numbers;
 use crate::scan::decoding::runs::read_numbers;
 #[cfg(verus_only)]
-use crate::scan::page_encoding::{bits_for, page_levels, page_positions, split_page};
+use crate::scan::page_encoding::{
+    bits_for, boolean_runs, numbers_in_runs, page_levels, page_positions, split_page,
+};
 use dispatch::UnaryError;
 #[cfg(verus_only)]
 use vstd::arithmetic::power2::{lemma_pow2_unfold, lemma2_to64, pow2};
@@ -96,6 +98,35 @@ pub fn read_positions(
     }
     let runs = slice_subrange(value_bytes, 1, value_bytes.len());
     read_numbers(allocator, runs, width, most)
+}
+
+/// Reads the first `most` values of a page that has booleans as runs. A one is true.
+pub fn read_booleans(
+    allocator: &mut SlabAllocator,
+    value_bytes: &[u8],
+    most: usize,
+) -> (result: Result<RingVec<u32>, UnaryError>)
+    ensures
+        result matches Ok(values) ==> {
+            &&& boolean_runs(value_bytes@) is Some
+            &&& are_first_numbers(
+                values@,
+                numbers_in_runs(boolean_runs(value_bytes@)->0, 1),
+                most as nat,
+            )
+        },
+{
+    if value_bytes.len() < 4 {
+        return Err(create_error("a page ends before its values start"));
+    }
+    let len = read_u32(value_bytes, 0) as usize;
+    proof {
+        assert(value_bytes@.subrange(0, 4) =~= value_bytes@.take(4));
+    }
+    if value_bytes.len() - 4 < len {
+        return Err(create_error("a page ends before its values do"));
+    }
+    read_numbers(allocator, slice_subrange(value_bytes, 4, 4 + len), 1, most)
 }
 
 /// How many bits it takes to write any number up to `largest`.

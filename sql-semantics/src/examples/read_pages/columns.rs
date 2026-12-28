@@ -1,8 +1,8 @@
 //! Decodes the pages of one column.
 
-use super::plain_values::{HeldValue, PlainValues};
+use super::page_values::{HeldValue, PageValues};
 #[cfg(verus_only)]
-use super::plain_values::{held_type, read_held};
+use super::page_values::{encoding_of, held_type, read_held};
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
@@ -19,10 +19,12 @@ use crate::scan::decoding::page_parts::{find_page_parts, read_levels, read_posit
 #[cfg(verus_only)]
 use crate::scan::decoding::runs::are_first_numbers;
 #[cfg(verus_only)]
-use crate::scan::page_encoding::{count_values, page_levels, page_positions, split_page};
+use crate::scan::page_encoding::{
+    ValueEncoding, count_values, page_levels, page_positions, split_page,
+};
 #[cfg(verus_only)]
 use crate::scan::stored_pages::{
-    has_values_of, joined, stored_value_of, type_in_range, value_in_table,
+    encoded_page, has_values_of, joined, stored_value_of, type_in_range, value_in_table,
 };
 #[cfg(verus_only)]
 use crate::sql::value::Value;
@@ -34,22 +36,69 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Rows of a row group.
+#[derive(Clone, Copy)]
+pub enum RowsToRead<'a> {
+    /// `count` rows from `first_row` on.
+    From { first_row: u32, count: usize },
+    /// The rows at these positions.
+    At(&'a [u32]),
+}
+
+impl RowsToRead<'_> {
+    pub open spec fn len(&self) -> nat {
+        match self {
+            RowsToRead::From { count, .. } => *count as nat,
+            RowsToRead::At(positions) => positions.len() as nat,
+        }
+    }
+
+    pub open spec fn position(&self, i: int) -> int {
+        match self {
+            RowsToRead::From { first_row, .. } => first_row + i,
+            RowsToRead::At(positions) => positions[i] as int,
+        }
+    }
+
+    pub fn count(&self) -> (count: usize)
+        ensures
+            count == self.len(),
+    {
+        match self {
+            RowsToRead::From { count, .. } => *count,
+            RowsToRead::At(positions) => positions.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn find_position(&self, i: usize) -> (position: u64)
+        requires
+            i < self.len(),
+            i <= u32::MAX,
+        ensures
+            position == self.position(i as int),
+    {
+        match self {
+            RowsToRead::From { first_row, .. } => *first_row as u64 + i as u64,
+            RowsToRead::At(positions) => positions[i] as u64,
+        }
+    }
+}
+
 /// Which values of a range to decode.
 pub struct ColumnToRead<'a> {
     pub range: Ghost<DecodeRange>,
     pub column: Ghost<int>,
     pub stored: StoredColumn<'a>,
     pub column_type: &'a Type,
-    /// The first row, as the row group counts them.
-    pub first_row: u32,
-    pub row_count: usize,
+    pub rows: RowsToRead<'a>,
 }
 
 impl ColumnToRead<'_> {
     pub open spec fn is_valid(&self) -> bool {
         &&& has_values_of(self.stored, self.range@, self.column@)
         &&& type_in_range(self.range@, self.column@) == *self.column_type
-        &&& self.row_count <= MAX_NEW_ROWS
+        &&& self.rows.len() <= MAX_NEW_ROWS
     }
 
     /// The value of a row of the page at `i`.
@@ -70,40 +119,21 @@ impl ColumnToRead<'_> {
 
     /// Whether `values` are those of the first rows to read.
     pub open spec fn are_first_values(&self, values: Seq<Value>) -> bool {
-        &&& values.len() <= self.row_count
+        &&& values.len() <= self.rows.len()
         &&& forall|i: int|
             0 <= i < values.len() ==> self.is_table_value(
-                self.first_row + i,
+                self.rows.position(i),
                 #[trigger] values[i],
             )
     }
 
-    /// Whether every page has an encoding that is read here.
-    pub fn has_known_encodings(&self) -> bool {
-        let has_dictionary = self.stored.dictionary_page().is_some();
-        for page in self.stored.pages() {
-            let is_known = match page.bytes() {
-                PageBytes::Plain(_) => true,
-                PageBytes::Dictionary(_) => has_dictionary,
-                PageBytes::OtherEncoding | PageBytes::Skipped => false,
-            };
-            if !is_known {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Decodes the values. A column is not read here if its type has no `HeldValue`.
-    pub fn read(&self, allocator: &mut SlabAllocator) -> (result: Result<
-        Option<ArrayRef>,
-        UnaryError,
-    >)
+    /// Decodes the values. Fails if the type has no `HeldValue`.
+    pub fn read(&self, allocator: &mut SlabAllocator) -> (result: Result<ArrayRef, UnaryError>)
         requires
             self.is_valid(),
         ensures
-            result matches Ok(Some(values)) ==> {
-                &&& values.values().len() == self.row_count
+            result matches Ok(values) ==> {
+                &&& values.values().len() == self.rows.len()
                 &&& self.are_first_values(values.values())
                 &&& values.column_type() == held_type(*self.column_type)
             },
@@ -120,14 +150,17 @@ impl ColumnToRead<'_> {
                         stored_pages[i].bytes(),
                     ),
         {
-            let bytes = match stored_pages[i].bytes() {
-                PageBytes::Plain(buffers) | PageBytes::Dictionary(buffers) => join_buffers(
-                    allocator,
-                    buffers,
-                )?,
-                PageBytes::OtherEncoding | PageBytes::Skipped => return Ok(None),
+            let buffers = match stored_pages[i].bytes() {
+                PageBytes::Plain(buffers)
+                | PageBytes::Dictionary(buffers)
+                | PageBytes::DeltaBinaryPacked(buffers)
+                | PageBytes::DeltaLengthByteArray(buffers)
+                | PageBytes::Rle(buffers) => buffers,
+                PageBytes::OtherEncoding | PageBytes::Skipped => {
+                    return Err(create_error("the values of a page cannot be read"));
+                },
             };
-            pages.push(bytes);
+            pages.push(join_buffers(allocator, buffers)?);
         }
         let physical_type = self.stored.physical_type();
         let dictionary_bytes = match self.stored.dictionary_page() {
@@ -135,11 +168,11 @@ impl ColumnToRead<'_> {
             None => None,
         };
         let dictionary = match &dictionary_bytes {
-            Some(bytes) => Some(PlainValues::new(allocator, bytes.as_slice(), physical_type)?),
+            Some(bytes) => Some(PageValues::new(allocator, bytes.as_slice(), physical_type)?),
             None => None,
         };
         let pages = OpenPages { bytes: &pages, dictionary };
-        let values = match self.column_type {
+        match self.column_type {
             Type::Boolean => self.read_pages::<bool>(allocator, &pages),
             Type::Int8 => self.read_pages::<i8>(allocator, &pages),
             Type::Int16 => self.read_pages::<i16>(allocator, &pages),
@@ -160,9 +193,8 @@ impl ColumnToRead<'_> {
             Type::Float32 => self.read_pages::<f32>(allocator, &pages),
             Type::Float64 => self.read_pages::<f64>(allocator, &pages),
             Type::Utf8 => self.read_pages::<&[u8]>(allocator, &pages),
-            _ => return Ok(None),
-        };
-        Ok(Some(values?))
+            _ => Err(create_error("a column has a type that is not read here")),
+        }
     }
 
     fn read_pages<'a, T: HeldValue<'a> + 'a>(
@@ -176,13 +208,14 @@ impl ColumnToRead<'_> {
             held_type(*self.column_type) == T::column_type(),
         ensures
             result matches Ok(values) ==> {
-                &&& values.values().len() == self.row_count
+                &&& values.values().len() == self.rows.len()
                 &&& self.are_first_values(values.values())
                 &&& values.column_type() == T::column_type()
             },
     {
         let stored_pages = self.stored.pages();
-        let mut values = ColumnBuilder::<'a, T>::new(allocator, self.row_count);
+        let row_count = self.rows.count();
+        let mut values = ColumnBuilder::<'a, T>::new(allocator, row_count);
         let mut count = 0;
         for i in 0..stored_pages.len()
             invariant
@@ -192,17 +225,19 @@ impl ColumnToRead<'_> {
                 stored_pages == self.stored.pages(),
                 self.are_first_values(values@),
                 count == values@.len(),
-                values.capacity() == self.row_count,
+                row_count == self.rows.len(),
+                values.capacity() == row_count,
                 values.column_type() == T::column_type(),
         {
-            let next = self.first_row as u64 + count as u64;
-            let page_start = stored_pages[i].first_row() as u64;
-            if count < self.row_count && page_start <= next && next < page_start
-                + stored_pages[i].row_count() as u64 {
-                count = self.read_page(allocator, pages, i, &mut values, count)?;
+            if count < row_count {
+                let next = self.rows.find_position(count);
+                let page_start = stored_pages[i].first_row() as u64;
+                if page_start <= next && next < page_start + stored_pages[i].row_count() as u64 {
+                    count = self.read_page(allocator, pages, i, &mut values, count)?;
+                }
             }
         }
-        if count < self.row_count {
+        if count < row_count {
             return Err(create_error("a page is missing"));
         }
         Ok(values.finish())
@@ -225,8 +260,7 @@ impl ColumnToRead<'_> {
             i < self.stored.pages().len(),
             self.are_first_values(old(values)@),
             count == old(values)@.len(),
-            old(values).capacity() == self.row_count,
-            self.stored.pages()[i as int].first_row() <= self.first_row + count,
+            old(values).capacity() == self.rows.len(),
         ensures
             result matches Ok(count) ==> {
                 &&& self.are_first_values(final(values)@)
@@ -246,21 +280,19 @@ impl ColumnToRead<'_> {
         }
         let physical_type = self.stored.physical_type();
         let (own_values, positions) = match page.bytes() {
-            PageBytes::Plain(_) => (
-                Some(PlainValues::new(allocator, parts.values, physical_type)?),
+            PageBytes::Dictionary(_) => (None, read_positions(allocator, parts.values, page_rows)?),
+            encoded => (
+                Some(PageValues::of_page(allocator, encoded, parts.values, physical_type, page_rows)?),
                 RingVec::new(),
             ),
-            PageBytes::Dictionary(_) => (None, read_positions(allocator, parts.values, page_rows)?),
-            PageBytes::OtherEncoding | PageBytes::Skipped => {
-                return Err(create_error("a page has an encoding that is not read here"));
-            },
         };
-        let plain_values = match (&own_values, &pages.dictionary) {
+        let page_values = match (&own_values, &pages.dictionary) {
             (Some(own_values), _) => own_values,
             (None, Some(dictionary)) => dictionary,
             (None, None) => return Err(create_error("a dictionary is missing")),
         };
         let ghost all_levels = page_levels(parts.levels@, max_level as nat);
+        let row_count = self.rows.count();
         let mut count = count;
         let mut next_value: usize = 0;
         for row in 0..page_rows
@@ -281,37 +313,40 @@ impl ColumnToRead<'_> {
                     page_rows as nat,
                 ),
                 max_level > 0 ==> levels@.len() == page_rows,
-                plain_values.is_valid(),
-                plain_values.physical_type == self.stored.physical_type(),
+                page_values.is_valid(),
+                page_values.physical_type == self.stored.physical_type(),
                 match page.bytes() {
-                    PageBytes::Plain(_) => own_values is Some && plain_values.bytes@
-                        == parts.values@,
                     PageBytes::Dictionary(_) => {
                         &&& own_values is None
                         &&& self.stored.dictionary_page() matches Some(dictionary)
-                            && plain_values.bytes@ == joined(dictionary.buffers@)
+                            && page_values.bytes@ == joined(dictionary.buffers@)
+                        &&& page_values.encoding@ == ValueEncoding::Plain
                         &&& are_first_numbers(
                             positions@,
                             page_positions(parts.values@),
                             page_rows as nat,
                         )
                     },
-                    _ => false,
+                    _ => {
+                        &&& own_values is Some
+                        &&& page_values.bytes@ == parts.values@
+                        &&& encoding_of(page.bytes()) == Some(page_values.encoding@)
+                    },
                 },
                 next_value == count_values(all_levels, max_level as nat, row as nat),
                 next_value <= row,
                 self.are_first_values(values@),
                 count == values@.len(),
-                values.capacity() == self.row_count,
+                row_count == self.rows.len(),
+                values.capacity() == row_count,
                 values.capacity() == old(values).capacity(),
                 values.column_type() == old(values).column_type(),
-                count < self.row_count ==> page.first_row() + row <= self.first_row + count,
         {
-            if count == self.row_count {
+            if count == row_count {
                 return Ok(count);
             }
             let is_there = max_level == 0 || levels.get(row) == max_level as u32;
-            if page.first_row() as u64 + row as u64 == self.first_row as u64 + count as u64 {
+            if page.first_row() as u64 + row as u64 == self.rows.find_position(count) {
                 let ghost stored_value = self.stored_value(i as int, row as nat);
                 let value = if !is_there {
                     None
@@ -323,12 +358,12 @@ impl ColumnToRead<'_> {
                     } else {
                         return Err(create_error("a page has less positions than values"));
                     };
-                    let value = T::read_plain(plain_values, self.column_type, position);
+                    let value = T::read_value(page_values, self.column_type, position);
                     if value.is_none() {
                         return Err(create_error("a page does not have a value of a row"));
                     }
                     proof {
-                        assert(stored_value == plain_values.value(
+                        assert(stored_value == page_values.value(
                             *self.column_type,
                             position as nat,
                         ));
@@ -337,7 +372,10 @@ impl ColumnToRead<'_> {
                 };
                 proof {
                     assert(!is_there ==> stored_value == Some(Value::Null));
-                    assert(self.is_table_value(self.first_row + count, value_or_null(value)));
+                    assert(self.is_table_value(
+                        self.rows.position(count as int),
+                        value_or_null(value),
+                    ));
                 }
                 values.push(allocator, value)?;
                 count += 1;
@@ -353,7 +391,11 @@ impl ColumnToRead<'_> {
 /// Whether `bytes` are those of a page that `stored` are the buffers of.
 pub open spec fn has_bytes_of(bytes: Seq<u8>, stored: PageBytes<'_>) -> bool {
     match stored {
-        PageBytes::Plain(buffers) | PageBytes::Dictionary(buffers) => bytes == joined(buffers@),
+        PageBytes::Plain(buffers)
+        | PageBytes::Dictionary(buffers)
+        | PageBytes::DeltaBinaryPacked(buffers)
+        | PageBytes::DeltaLengthByteArray(buffers)
+        | PageBytes::Rle(buffers) => bytes == joined(buffers@),
         PageBytes::OtherEncoding | PageBytes::Skipped => false,
     }
 }
@@ -361,7 +403,7 @@ pub open spec fn has_bytes_of(bytes: Seq<u8>, stored: PageBytes<'_>) -> bool {
 /// The pages of a column, each in one piece.
 struct OpenPages<'a> {
     bytes: &'a [JoinedBytes<'a>],
-    dictionary: Option<PlainValues<'a>>,
+    dictionary: Option<PageValues<'a>>,
 }
 
 impl OpenPages<'_> {
@@ -375,6 +417,7 @@ impl OpenPages<'_> {
         &&& match (self.dictionary, stored.dictionary_page()) {
             (Some(values), Some(page)) => {
                 &&& values.is_valid()
+                &&& values.encoding@ == ValueEncoding::Plain
                 &&& values.bytes@ == joined(page.buffers@)
                 &&& values.physical_type == stored.physical_type()
             },

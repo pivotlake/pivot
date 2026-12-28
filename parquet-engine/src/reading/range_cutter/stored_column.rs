@@ -62,7 +62,13 @@ pub enum PageBytes<'a> {
     Plain(&'a [Bytes]),
     /// The values are positions in the dictionary of the column.
     Dictionary(&'a [Bytes]),
-    /// The values are in an encoding that only the decoder reads.
+    /// The values are integers in the DELTA_BINARY_PACKED encoding.
+    DeltaBinaryPacked(&'a [Bytes]),
+    /// The values are in the DELTA_LENGTH_BYTE_ARRAY encoding.
+    DeltaLengthByteArray(&'a [Bytes]),
+    /// The values are booleans in the RLE encoding.
+    Rle(&'a [Bytes]),
+    /// The values are in an encoding that the decoder does not read either.
     OtherEncoding,
     /// None of the rows was asked for, so the page was not decompressed.
     Skipped,
@@ -86,6 +92,9 @@ impl StoredPage {
                 Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                     PageBytes::Dictionary(&page.data)
                 }
+                Encoding::DELTA_BINARY_PACKED => PageBytes::DeltaBinaryPacked(&page.data),
+                Encoding::DELTA_LENGTH_BYTE_ARRAY => PageBytes::DeltaLengthByteArray(&page.data),
+                Encoding::RLE => PageBytes::Rle(&page.data),
                 _ => PageBytes::OtherEncoding,
             },
         }

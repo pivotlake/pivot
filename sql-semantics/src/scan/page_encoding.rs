@@ -1,8 +1,7 @@
 //! What the bytes of a Parquet page mean.
 //!
 //! This is the part of Parquet's format that is about the pages of a column whose values are not
-//! nested, with two encodings: PLAIN has the values one after the other, and with a dictionary,
-//! a page has positions in a list of values that the pages of a column share.
+//! nested. The values can be stored in several ways, see `ValueEncoding`.
 //!
 //! The definitions return `None` for what they do not describe, like a page whose bytes end too
 //! early.
@@ -11,6 +10,8 @@
 use crate::pipeline::bytes::number_of;
 #[cfg(verus_only)]
 use crate::pipeline::column_type::has_digits;
+#[cfg(verus_only)]
+use crate::scan::delta_encoding::{numbers_from_differences, text_after_lengths};
 #[cfg(verus_only)]
 use crate::sql::float::{float_of_bits, single_of_bits, widen};
 #[cfg(verus_only)]
@@ -292,12 +293,82 @@ pub open spec fn page_positions(value_bytes: Seq<u8>) -> Seq<nat> {
     }
 }
 
-/// The value of a row of `page`. If there is a `dictionary`, the page has positions in it.
+/// How a page stores the values that are not missing.
+pub enum ValueEncoding {
+    /// One after the other.
+    Plain,
+    /// As positions in the dictionary with these bytes, which has its values one after the other.
+    Dictionary(Seq<u8>),
+    /// As the differences between them. They are integers.
+    DeltaBinaryPacked,
+    /// Their lengths are stored in that way, and the texts follow.
+    DeltaLengthByteArray,
+    /// As runs, which follow their length in 4 bytes. They are booleans.
+    Rle,
+}
+
+/// The value at `i` of those that are not missing.
+pub open spec fn encoded_value(
+    values: Seq<u8>,
+    encoding: ValueEncoding,
+    physical_type: PhysicalType,
+    column_type: Type,
+    i: nat,
+) -> Option<Value> {
+    match encoding {
+        ValueEncoding::Plain => plain_value(values, physical_type, column_type, i),
+        ValueEncoding::Dictionary(dictionary) => {
+            let positions = page_positions(values);
+            if i < positions.len() {
+                plain_value(dictionary, physical_type, column_type, positions[i as int])
+            } else {
+                None
+            }
+        },
+        ValueEncoding::DeltaBinaryPacked => match numbers_from_differences(values) {
+            Some((numbers, _)) if i < numbers.len() => match physical_type {
+                PhysicalType::Int32 => value_of_32_bits(numbers[i as int] as u32, column_type),
+                PhysicalType::Int64 => value_of_64_bits(numbers[i as int], column_type),
+                _ => None,
+            },
+            _ => None,
+        },
+        ValueEncoding::DeltaLengthByteArray => match text_after_lengths(values, i) {
+            Some(text) if physical_type is ByteArray && column_type is Utf8 => Some(
+                Value::Text(text),
+            ),
+            _ => None,
+        },
+        ValueEncoding::Rle => match boolean_runs(values) {
+            Some(runs) if physical_type is Boolean && column_type is Boolean => {
+                let numbers = numbers_in_runs(runs, 1);
+                if i < numbers.len() {
+                    Some(Value::Boolean(numbers[i as int] == 1))
+                } else {
+                    None
+                }
+            },
+            _ => None,
+        },
+    }
+}
+
+/// The runs in `bytes`, which start with their length.
+pub open spec fn boolean_runs(bytes: Seq<u8>) -> Option<Seq<u8>> {
+    let end = 4 + number_of(bytes.take(4));
+    if 4 <= bytes.len() && end <= bytes.len() {
+        Some(bytes.subrange(4, end as int))
+    } else {
+        None
+    }
+}
+
+/// The value of a row of `page`.
 pub open spec fn value_in_page(
     page: Seq<u8>,
     max_level: nat,
     row: nat,
-    dictionary: Option<Seq<u8>>,
+    encoding: ValueEncoding,
     physical_type: PhysicalType,
     column_type: Type,
 ) -> Option<Value> {
@@ -309,15 +380,8 @@ pub open spec fn value_in_page(
                 None
             } else if max_level > 0 && levels[row as int] != max_level {
                 Some(Value::Null)
-            } else if let Some(dictionary) = dictionary {
-                let positions = page_positions(values);
-                if i < positions.len() {
-                    plain_value(dictionary, physical_type, column_type, positions[i as int])
-                } else {
-                    None
-                }
             } else {
-                plain_value(values, physical_type, column_type, i)
+                encoded_value(values, encoding, physical_type, column_type, i)
             }
         },
         None => None,

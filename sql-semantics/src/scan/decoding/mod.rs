@@ -6,12 +6,15 @@
 //! - `joined_buffers` puts a page together that is split over several buffers.
 //! - `page_parts` splits a page into the levels and the values.
 //! - `runs` goes through the runs that levels and positions in a dictionary are stored in.
-//! - `packed_numbers` reads any number out of a run.
+//! - `packed_numbers` reads any number out of a run, and `varints` those with a length of their own.
+//! - `differences` reads numbers that are stored as the differences between them.
 //! - `texts` finds the texts of a page, and `signed_numbers` reads decimals.
 
+pub mod differences;
 pub mod joined_buffers;
 pub mod packed_numbers;
 pub mod page_parts;
 pub mod runs;
 pub mod signed_numbers;
 pub mod texts;
+pub mod varints;

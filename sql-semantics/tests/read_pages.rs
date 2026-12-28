@@ -9,10 +9,9 @@ use arrow_array::{
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::take::take_record_batch;
-use common::{sort_rows, write_table_with};
+use common::{sort_rows, write_table_with, write_table_with_pivot};
 use dispatch::{
-    DataFlowError, Dispatch, Projection, UnaryError, copy_out, return_to_worker_mpsc,
-    stealable_fifo,
+    DataFlowError, Dispatch, Projection, copy_out, return_to_worker_mpsc, stealable_fifo,
 };
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterPropertiesBuilder;
@@ -22,13 +21,13 @@ use parquet_engine::{
 };
 use planner::types::Type;
 use sql_semantics::examples::read_pages::ReadPagesFactory;
-use sql_semantics::examples::read_pages::ranges::read_range;
 use sql_semantics::examples::read_pages::table::read_table;
 use sql_semantics::pipeline::chain::BoxedChain;
-use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::scan::request_injector::RequestInjector;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(verus_only)]
 use tempfile::TempDir;
 use vstd::prelude::Ghost;
 
@@ -59,7 +58,8 @@ fn create_columns(value_count: usize, has_nulls: bool) -> (RecordBatch, Vec<Type
     let days = cast(&from_integers(DataType::Int32, days), &DataType::Date32).unwrap();
     let singles = values().map(|value| value.map(|value| value as f32 * -0.37));
     let doubles = values().map(|value| value.map(|value| (value as f64 - 1.0).ln()));
-    let texts = values().map(|value| value.map(|value| "text ".repeat(value as usize % 7)));
+    let texts =
+        values().map(|value| value.map(|value| format!("{value} ").repeat(value as usize % 7)));
     let decimal = |precision, scale| Type::Decimal { precision, scale };
     let microseconds = DataType::Timestamp(TimeUnit::Microsecond, None);
     let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
@@ -157,15 +157,6 @@ fn create_batch(columns: Vec<(Type, ArrayRef)>, has_nulls: bool) -> (RecordBatch
     )
 }
 
-/// What a range is decoded with.
-#[derive(Clone, Copy)]
-enum DecodeWith {
-    /// The function that reads the bytes. It fails if it cannot read them.
-    ReadRange,
-    /// The operator, which gives pivot's decoder the ranges that it cannot read.
-    Operator,
-}
-
 /// Reads the pages with the rows that `selection` has of each row group.
 fn cut_ranges(
     dispatch: &Dispatch,
@@ -202,27 +193,47 @@ fn read_selected_rows(
     table: &Arc<ParquetTable>,
     types: &[Type],
     selection: &RowSelection,
-    decode_with: DecodeWith,
 ) -> Result<Vec<RecordBatch>, DataFlowError> {
     let ranges = cut_ranges(dispatch, table, types, selection);
-    let types = types.to_vec();
-    let batches = match decode_with {
-        DecodeWith::ReadRange => ranges
-            .map_each(move |range: DecodeRange| {
-                let batch = read_range(&mut SlabAllocator::new(false), &range, &types)?;
-                range.decoded();
-                batch.ok_or_else(|| UnaryError::Operator("a range was not read".into()))
-            })
-            .boxed(),
-        DecodeWith::Operator => {
-            let channels = stealable_fifo(ranges.dispatcher().topology());
-            let operators = (0..4).map(|_| ReadPagesFactory {
-                column_types: types.clone(),
-            });
-            ranges.chain(channels, operators.collect()).boxed()
-        }
-    };
+    let channels = stealable_fifo(ranges.dispatcher().topology());
+    let operators = (0..4).map(|_| ReadPagesFactory {
+        column_types: types.to_vec(),
+    });
+    let batches = ranges.chain(channels, operators.collect());
     batches.map_each(|batch| copy_out(&batch)).collect()
+}
+
+/// What the pages of each column have their values in.
+fn list_encodings(
+    dispatch: &Dispatch,
+    table: &Arc<ParquetTable>,
+    types: &[Type],
+) -> Vec<BTreeSet<&'static str>> {
+    let ranges = cut_ranges(dispatch, table, types, &RowSelection::All);
+    let column_count = types.len();
+    let encodings = ranges.map_each(move |range| {
+        let encodings = (0..column_count).map(|column| {
+            let pages = range.stored_column(column).unwrap().pages().iter();
+            let encodings = pages.map(|page| match page.bytes() {
+                PageBytes::Plain(_) => "plain",
+                PageBytes::Dictionary(_) => "dictionary",
+                PageBytes::DeltaBinaryPacked(_) => "differences",
+                PageBytes::DeltaLengthByteArray(_) => "lengths and texts",
+                PageBytes::Rle(_) => "runs",
+                PageBytes::OtherEncoding => "other",
+                PageBytes::Skipped => "skipped",
+            });
+            BTreeSet::from_iter(encodings)
+        });
+        Ok(Vec::from_iter(encodings))
+    });
+    let mut all = vec![BTreeSet::new(); types.len()];
+    for of_range in encodings.collect().unwrap() {
+        for (all, encodings) in all.iter_mut().zip(of_range) {
+            all.extend(encodings);
+        }
+    }
+    all
 }
 
 /// Reads the rows with pivot's own scan.
@@ -245,7 +256,14 @@ fn assert_same_columns(read: &[RecordBatch], expected: &RecordBatch) {
     }
 }
 
-/// Writes columns of every type, and asserts that reading the bytes gives what pivot's scan does.
+/// Asserts that the operator reads the same rows of a table as pivot's scan.
+fn assert_reads_table(dispatch: &Dispatch, table: &Arc<ParquetTable>, types: &[Type]) {
+    let read = read_selected_rows(dispatch, table, types, &RowSelection::All);
+    let scanned = scan_table(dispatch, table, types);
+    assert_same_columns(&read.unwrap(), &scanned);
+}
+
+/// Writes columns of every type, and asserts that they are read.
 fn assert_reads_columns(
     value_count: usize,
     has_nulls: bool,
@@ -255,18 +273,9 @@ fn assert_reads_columns(
     let (rows, types) = create_columns(value_count, has_nulls);
     let (_directory, table) = write_table_with(&dispatch, &rows, change);
 
-    let read = read_selected_rows(
-        &dispatch,
-        &table,
-        &types,
-        &RowSelection::All,
-        DecodeWith::ReadRange,
-    );
-    let scanned = scan_table(&dispatch, &table, &types);
-    dispatch.exit();
+    assert_reads_table(&dispatch, &table, &types);
 
-    assert_eq!(scanned.num_rows(), ROW_COUNT);
-    assert_same_columns(&read.unwrap(), &scanned);
+    dispatch.exit();
 }
 
 #[test]
@@ -295,32 +304,92 @@ fn reads_columns_that_have_both() {
     });
 }
 
-/// Two columns, of which the second is not in an encoding that is read here.
-fn write_numbers(dispatch: &Dispatch) -> (TempDir, Arc<ParquetTable>, Vec<Type>) {
-    let numbers = Int64Array::from_iter_values((0..ROW_COUNT as i64).map(|row| row * row));
-    let (rows, types) = create_batch(vec![(Type::Int64, Arc::new(numbers))], false);
-    let (directory, table) = write_table_with(dispatch, &rows, |properties| {
-        properties
-            .set_dictionary_enabled(false)
-            .set_column_encoding("column 1".into(), Encoding::DELTA_BINARY_PACKED)
-    });
-    (directory, table, types)
+/// The columns of the types that can be stored in it have the encoding.
+fn set_encoding(
+    properties: WriterPropertiesBuilder,
+    columns: impl IntoIterator<Item = usize>,
+    encoding: Encoding,
+) -> WriterPropertiesBuilder {
+    columns
+        .into_iter()
+        .fold(properties, |properties, column: usize| {
+            properties.set_column_encoding(format!("column {column}").into(), encoding)
+        })
 }
 
 #[test]
-fn leaves_other_encodings_to_the_decoder() {
-    let dispatch = Dispatch::spin_up(4, 512, None);
-    let (_directory, table, types) = write_numbers(&dispatch);
+fn reads_pages_with_differences_and_runs() {
+    for value_count in [1, 300, 20_000] {
+        for has_nulls in [false, true] {
+            assert_reads_columns(value_count, has_nulls, |properties| {
+                let properties = properties.set_dictionary_enabled(false);
+                let properties = set_encoding(properties, [1], Encoding::RLE);
+                let integers = (2..=9).chain(12..=16);
+                let properties = set_encoding(properties, integers, Encoding::DELTA_BINARY_PACKED);
+                set_encoding(properties, [19], Encoding::DELTA_LENGTH_BYTE_ARRAY)
+            });
+        }
+    }
+}
 
-    let [by_function, by_operator] =
-        [DecodeWith::ReadRange, DecodeWith::Operator].map(|decode_with| {
-            read_selected_rows(&dispatch, &table, &types, &RowSelection::All, decode_with)
-        });
-    let scanned = scan_table(&dispatch, &table, &types);
+/// Numbers whose differences take each number of bits up to 64.
+#[test]
+fn reads_differences_of_any_size() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let numbers = (0..ROW_COUNT).map(|row| {
+        let largest = u64::MAX.unbounded_shr((row / 700 % 65) as u32) as i64;
+        largest.wrapping_mul(row as i64 * 7_919 % 5)
+    });
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(numbers));
+    let (rows, types) = create_batch(vec![(Type::Int64, numbers)], false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        let properties = properties.set_dictionary_enabled(false);
+        set_encoding(properties, [0, 1], Encoding::DELTA_BINARY_PACKED)
+    });
+
+    assert_reads_table(&dispatch, &table, &types);
+
+    dispatch.exit();
+}
+
+#[test]
+fn reads_tables_that_pivot_wrote() {
+    let dispatch = Dispatch::spin_up(4, 1024, None);
+    let mut encodings = BTreeSet::new();
+
+    for value_count in [300, 20_000] {
+        for has_nulls in [false, true] {
+            let (rows, types) = create_columns(value_count, has_nulls);
+            let (_directory, table) = write_table_with_pivot(&dispatch, &rows);
+            assert_reads_table(&dispatch, &table, &types);
+            encodings.extend(
+                list_encodings(&dispatch, &table, &types)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
     dispatch.exit();
 
-    assert!(by_function.is_err());
-    assert_same_columns(&by_operator.unwrap(), &scanned);
+    let expected = ["dictionary", "differences", "lengths and texts", "plain"];
+    assert_eq!(Vec::from_iter(encodings), expected);
+}
+
+/// Pivot's scan does not read these texts either.
+#[test]
+fn fails_for_an_encoding_that_pivot_does_not_read() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let texts = StringViewArray::from_iter_values((0..100).map(|row| format!("text {row}")));
+    let (rows, types) = create_batch(vec![(Type::Utf8, Arc::new(texts))], false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        let properties = properties.set_dictionary_enabled(false);
+        set_encoding(properties, [1], Encoding::DELTA_BYTE_ARRAY)
+    });
+
+    let read = read_selected_rows(&dispatch, &table, &types, &RowSelection::All);
+    dispatch.exit();
+
+    assert!(read.is_err());
 }
 
 #[test]
@@ -332,9 +401,9 @@ fn reads_the_selected_rows() {
     let every_seventh = Vec::from_iter((3..ROW_COUNT as u32).step_by(7));
 
     let range = RowSelection::Range(6_500..30_001);
-    let in_range = read_selected_rows(&dispatch, &table, &types, &range, DecodeWith::ReadRange);
+    let in_range = read_selected_rows(&dispatch, &table, &types, &range);
     let indices = RowSelection::Indices(every_seventh.clone().into());
-    let at_indices = read_selected_rows(&dispatch, &table, &types, &indices, DecodeWith::Operator);
+    let at_indices = read_selected_rows(&dispatch, &table, &types, &indices);
     dispatch.exit();
 
     let expected = scanned.slice(6_500, 30_001 - 6_500);
@@ -379,14 +448,7 @@ fn reads_pages_that_are_split_over_buffers() {
             .set_compression(Compression::UNCOMPRESSED)
     });
 
-    let read = read_selected_rows(
-        &dispatch,
-        &table,
-        &types,
-        &RowSelection::All,
-        DecodeWith::ReadRange,
-    );
-    let scanned = scan_table(&dispatch, &table, &types);
+    assert_reads_table(&dispatch, &table, &types);
     let ranges = cut_ranges(&dispatch, &table, &types, &RowSelection::All);
     let counted = ranges.map_each(|range| {
         let pages = range.stored_column(1).unwrap().pages();
@@ -399,6 +461,5 @@ fn reads_pages_that_are_split_over_buffers() {
     counted.collect().unwrap();
     dispatch.exit();
 
-    assert_same_columns(&read.unwrap(), &scanned);
     assert!(SPLIT_PAGES.load(Ordering::Relaxed) > 0);
 }

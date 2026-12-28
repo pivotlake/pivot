@@ -6,7 +6,7 @@
 //! are what `page_encoding` says that the bytes of the pages mean.
 
 #[cfg(verus_only)]
-use crate::scan::page_encoding::value_in_page;
+use crate::scan::page_encoding::{ValueEncoding, value_in_page};
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, read_types};
 #[cfg(verus_only)]
@@ -135,6 +135,31 @@ pub assume_specification<'a>[ StoredColumn::<'a>::dictionary_page ](
         page == dictionary_page_of(column),
 ;
 
+/// The bytes of a page, and how they have its values. `None` for a page that was not read, or
+/// that needs a dictionary where there is none.
+pub open spec fn encoded_page(
+    page: PageBytes<'_>,
+    dictionary: Option<&DictionaryPage>,
+) -> Option<(Seq<u8>, ValueEncoding)> {
+    match page {
+        PageBytes::Plain(buffers) => Some((joined(buffers@), ValueEncoding::Plain)),
+        PageBytes::Dictionary(buffers) => match dictionary {
+            Some(dictionary) => Some(
+                (joined(buffers@), ValueEncoding::Dictionary(joined(dictionary.buffers@))),
+            ),
+            None => None,
+        },
+        PageBytes::DeltaBinaryPacked(buffers) => Some(
+            (joined(buffers@), ValueEncoding::DeltaBinaryPacked),
+        ),
+        PageBytes::DeltaLengthByteArray(buffers) => Some(
+            (joined(buffers@), ValueEncoding::DeltaLengthByteArray),
+        ),
+        PageBytes::Rle(buffers) => Some((joined(buffers@), ValueEncoding::Rle)),
+        PageBytes::OtherEncoding | PageBytes::Skipped => None,
+    }
+}
+
 /// The value that `page` has for its row at `row`, or `None` if `page_encoding` does not say.
 pub open spec fn stored_value_of(
     column: StoredColumn<'_>,
@@ -142,19 +167,16 @@ pub open spec fn stored_value_of(
     page: StoredPage,
     row: nat,
 ) -> Option<Value> {
-    let max_level = column.max_definition_level() as nat;
-    let physical_type = column.physical_type();
-    match (page.bytes(), column.dictionary_page()) {
-        (PageBytes::Plain(buffers), _) => {
-            let page = joined(buffers@);
-            value_in_page(page, max_level, row, None, physical_type, column_type)
-        },
-        (PageBytes::Dictionary(buffers), Some(dictionary)) => {
-            let page = joined(buffers@);
-            let dictionary = Some(joined(dictionary.buffers@));
-            value_in_page(page, max_level, row, dictionary, physical_type, column_type)
-        },
-        _ => None,
+    match encoded_page(page.bytes(), column.dictionary_page()) {
+        Some((bytes, encoding)) => value_in_page(
+            bytes,
+            column.max_definition_level() as nat,
+            row,
+            encoding,
+            column.physical_type(),
+            column_type,
+        ),
+        None => None,
     }
 }
 

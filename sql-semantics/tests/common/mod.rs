@@ -4,11 +4,14 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray, TimestampM
 use arrow_ord::sort::sort_to_indices;
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
-use dispatch::Dispatch;
+use dispatch::{Dispatch, values_input};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
 use parquet_engine::ParquetTable;
+use parquet_engine::writing::{
+    Partitioning, ROW_GROUP_ROWS, encode_record_batches_spec, unshred_batches_spec,
+};
 use std::fs::File;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -40,6 +43,35 @@ pub fn write_table_with(
     writer.write(batch).unwrap();
     writer.close().unwrap();
     let table = ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
+    (directory, Arc::new(table))
+}
+
+/// The same with the writer that pivot itself writes tables with.
+#[allow(dead_code, reason = "not every test file uses it")]
+pub fn write_table_with_pivot(
+    dispatch: &Dispatch,
+    batch: &RecordBatch,
+) -> (TempDir, Arc<ParquetTable>) {
+    let batches = values_input(dispatch.dispatcher(), vec![batch.clone()]).record_batches();
+    let files = encode_record_batches_spec(
+        unshred_batches_spec(batches),
+        batch.schema(),
+        Partitioning::by_columns(&[]),
+        Arc::from([]),
+        ROW_GROUP_ROWS,
+        usize::MAX,
+    );
+    let files =
+        files.map_each(|file| Ok(file.bytes.runs().flatten().copied().collect::<Vec<u8>>()));
+    let directory = TempDir::new().unwrap();
+    let paths = files.collect().unwrap().into_iter().enumerate();
+    let paths = paths.map(|(i, bytes)| {
+        let path = directory.path().join(format!("{i}.parquet"));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    });
+    let paths = Vec::from_iter(paths);
+    let table = ParquetTable::from_files(dispatch.dispatcher(), &paths, &[]).unwrap();
     (directory, Arc::new(table))
 }
 

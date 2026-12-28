@@ -10,9 +10,10 @@ use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::packed_numbers::read_packed_number;
+use crate::scan::decoding::varints::{read_varint, skip_bytes};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
-    after, numbers_in_runs, packed_number, repeat, repeated_number_len, unpack, varint,
+    numbers_in_runs, packed_number, repeat, repeated_number_len, unpack,
 };
 use dispatch::UnaryError;
 use vstd::prelude::*;
@@ -97,6 +98,9 @@ impl<'a> RunReader<'a> {
         }
         let width = self.width;
         let (header, header_len) = read_varint(self.bytes)?;
+        if header > u32::MAX as u64 {
+            return Err(create_error("a run is longer than a page can be"));
+        }
         let bytes = skip_bytes(self.bytes, header_len);
         let count = (header >> 1) as usize;
         proof {
@@ -235,100 +239,6 @@ pub fn read_numbers(
         }
     }
     Ok(numbers)
-}
-
-/// `bytes` without the first `count`.
-#[inline(always)]
-fn skip_bytes(bytes: &[u8], count: usize) -> (rest: &[u8])
-    requires
-        count <= bytes.len(),
-    ensures
-        rest@ == after(bytes@, count as nat),
-{
-    vstd::slice::slice_subrange(bytes, count, bytes.len())
-}
-
-/// Reads the number at the start of `bytes`, and returns in how many bytes it is.
-#[inline(always)]
-fn read_varint(bytes: &[u8]) -> (result: Result<(u32, usize), UnaryError>)
-    ensures
-        result matches Ok((number, len)) ==> {
-            &&& varint(bytes@) == Some((number as nat, len as nat))
-            &&& 0 < len <= bytes.len()
-        },
-{
-    if !bytes.is_empty() && bytes[0] < 128 {
-        return Ok((bytes[0] as u32, 1));
-    }
-    read_long_varint(bytes)
-}
-
-/// The same for a number of any length.
-fn read_long_varint(bytes: &[u8]) -> (result: Result<(u32, usize), UnaryError>)
-    ensures
-        result matches Ok((number, len)) ==> {
-            &&& varint(bytes@) == Some((number as nat, len as nat))
-            &&& 0 < len <= bytes.len()
-        },
-{
-    let mut len = 0;
-    // Counts the bytes up to the one that ends the number.
-    loop
-        invariant
-            len <= bytes.len(),
-            len <= 4,
-            forall|i: int| 0 <= i < len ==> bytes[i] >= 128,
-        ensures
-            len < bytes.len(),
-            len <= 4,
-            bytes[len as int] < 128,
-            forall|i: int| 0 <= i < len ==> bytes[i] >= 128,
-        decreases bytes.len() - len,
-    {
-        if len == bytes.len() {
-            return Err(create_error("a run ends before its length does"));
-        }
-        if bytes[len] < 128 {
-            break ;
-        }
-        if len == 4 {
-            return Err(create_error("a run is longer than a page can be"));
-        }
-        len += 1;
-    }
-    // Goes back to the start, where the least significant bits are.
-    let mut number = bytes[len] as u64;
-    let mut next = len;
-    proof {
-        assert(varint(bytes@.skip(len as int)) == Some((bytes[len as int] as nat, 1nat)));
-    }
-    while next > 0
-        invariant
-            next <= len < bytes.len(),
-            len <= 4,
-            forall|i: int| 0 <= i < len ==> bytes[i] >= 128,
-            varint(bytes@.skip(next as int)) == Some((number as nat, (len - next + 1) as nat)),
-            next == 4 ==> number < 0x80,
-            next == 3 ==> number < 0x4000,
-            next == 2 ==> number < 0x20_0000,
-            next == 1 ==> number < 0x1000_0000,
-            next == 0 ==> number < 0x8_0000_0000,
-        decreases next,
-    {
-        let ghost later = bytes@.skip(next as int);
-        next -= 1;
-        proof {
-            assert(bytes@.skip(next as int).drop_first() =~= later);
-        }
-        number = number * 128 + (bytes[next] - 128) as u64;
-    }
-    if number > u32::MAX as u64 {
-        return Err(create_error("a run is longer than a page can be"));
-    }
-    proof {
-        assert(bytes@.skip(0) =~= bytes@);
-    }
-    Ok((number as u32, len + 1))
 }
 
 /// The number that the first `len` bytes are.
