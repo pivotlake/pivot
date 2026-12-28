@@ -135,10 +135,15 @@ impl<'a> StoredColumn<'a> {
 
 impl DecodeRange {
     /// The pages of output column `column`. `None` for one that is put
-    /// together from its pages in another way, like a variant or a struct,
-    /// and for one the file does not have.
+    /// together from its pages in another way, like a variant (see
+    /// [`stored_variant`](Self::stored_variant)) or a struct, and for one the
+    /// file does not have.
     pub fn stored_column(&self, column: usize) -> Option<StoredColumn<'_>> {
-        let leaf = self.plan().unchanged_scalar_leaf(column)?;
+        self.stored_leaf(self.plan().unchanged_scalar_leaf(column)?)
+    }
+
+    /// The pages of the decoded leaf `leaf`, unless the file does not have it.
+    pub(super) fn stored_leaf(&self, leaf: usize) -> Option<StoredColumn<'_>> {
         let chunk = &self.metadata().columns()[self.plan().file_leaves[leaf]];
         if chunk.absent {
             return None;

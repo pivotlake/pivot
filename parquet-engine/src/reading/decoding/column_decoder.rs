@@ -112,6 +112,17 @@ fn extract_variant_path(
     planner::expression::extract_variant_path(column, variant_path, as_type.as_ref())
 }
 
+/// What an output column is read out of a variant from.
+pub(crate) struct VariantRead<'a> {
+    /// The field that the leaves fold into: the variant, or a typed leaf of it.
+    /// `None` if nothing in the row group is at the path.
+    pub field: Option<&'a FieldRef>,
+    /// The decoded leaves that fold into it, in Parquet's depth-first order.
+    pub leaf_positions: &'a [usize],
+    /// The path from there to the values of the output column.
+    pub path: &'a [String],
+}
+
 /// Decodes one output column of a row group's batches.
 ///
 /// The leaf column chunks themselves are decoded once by the
@@ -240,12 +251,33 @@ impl ColumnDecoder {
         }
     }
 
+    /// What this column reads out of a variant, or `None` for any other column.
+    pub(super) fn variant_read(&self) -> Option<VariantRead<'_>> {
+        let (field, path): (_, &[String]) = match &self.transform {
+            None if !crate::is_variant_field(&self.pre_transform_field) => return None,
+            None | Some(OutputTransform::CastTypedVariant(_)) => {
+                (Some(&self.pre_transform_field), &[])
+            }
+            Some(OutputTransform::Extract { path, .. }) => (Some(&self.pre_transform_field), path),
+            Some(OutputTransform::AbsentPath { .. }) => (None, &[]),
+        };
+        Some(VariantRead {
+            field,
+            leaf_positions: &self.leaf_positions,
+            path,
+        })
+    }
+
+    /// The leaves whose definition levels tell which rows have the shredded
+    /// object around them.
+    ///
     /// A shredded object can be present even when every child is absent.
     /// Its first field's optional value sits under a required pair, so the
     /// level immediately below the leaf tells us whether the object exists.
-    pub(super) fn track_object_validity(&self, decoders: &mut [Box<dyn LeafDecoder>]) {
+    pub(super) fn object_presence_leaves(&self) -> Vec<usize> {
+        let mut presence_leaves = Vec::new();
         if !crate::is_variant_field(&self.pre_transform_field) {
-            return;
+            return presence_leaves;
         }
         let mut positions = self.leaf_positions.iter();
         let mut fields = vec![(&self.pre_transform_field, false)];
@@ -264,10 +296,11 @@ impl ColumnDecoder {
             } else {
                 let position = *positions.next().expect("one position per decoded leaf");
                 if first_in_object && field.is_nullable() {
-                    decoders[position].track_parent_validity();
+                    presence_leaves.push(position);
                 }
             }
         }
+        presence_leaves
     }
 
     /// Folds this column's share of the row group's `decoded` leaves into its

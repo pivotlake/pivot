@@ -52,9 +52,10 @@ pub(crate) mod reading;
 pub use reading::scan_live_stats;
 pub use reading::{
     ColumnDecoderError, DecodeRange, Decoder, DecoderFactory, DecompressorError,
-    DecompressorFactory, DictionaryPage, IndexerFactory, MaterializerFactory, PageBytes,
-    PhysicalType, RangeCutter, RangeCutterFactory, RowGroupFetcherFactory, RowGroupInjectorFactory,
-    ScanEqualityPredicate, StoredColumn, StoredPage, WorkerAllocator, materialize, table_input,
+    DecompressorFactory, DictionaryPage, IndexerFactory, MaterializerFactory, ObjectPresence,
+    PageBytes, PhysicalType, RangeCutter, RangeCutterFactory, RowGroupFetcherFactory,
+    RowGroupInjectorFactory, ScanEqualityPredicate, StoredColumn, StoredField, StoredObject,
+    StoredPage, StoredVariant, TypedValue, VariantNode, WorkerAllocator, materialize, table_input,
     table_input_with_filter, table_input_with_filter_and_eq_predicates,
 };
 

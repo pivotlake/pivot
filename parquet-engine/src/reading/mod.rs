@@ -30,8 +30,9 @@ pub use decoding::{
 
 mod range_cutter;
 pub use range_cutter::{
-    DecodeRange, DictionaryPage, PageBytes, PhysicalType, RangeCutter, RangeCutterFactory,
-    StoredColumn, StoredPage,
+    DecodeRange, DictionaryPage, ObjectPresence, PageBytes, PhysicalType, RangeCutter,
+    RangeCutterFactory, StoredColumn, StoredField, StoredObject, StoredPage, StoredVariant,
+    TypedValue, VariantNode,
 };
 
 mod materializer;

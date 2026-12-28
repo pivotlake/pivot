@@ -16,8 +16,12 @@
 
 pub(crate) mod row_group_pages;
 mod stored_column;
+mod stored_variant;
 pub use row_group_pages::{DecodeRange, StoredPage};
 pub use stored_column::{DictionaryPage, PageBytes, PhysicalType, StoredColumn};
+pub use stored_variant::{
+    ObjectPresence, StoredField, StoredObject, StoredVariant, TypedValue, VariantNode,
+};
 
 use crate::reading::decoding::leaf_decoders::{BuiltDictionary, LeafDecoder};
 use crate::reading::decoding::{DecodePlan, ScanEqualityPredicate, WorkerAllocator};
