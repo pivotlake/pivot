@@ -44,7 +44,7 @@ const LOOKUPS_AHEAD: usize = 32;
 const KEYS_TOGETHER: usize = 32768;
 
 /// A set of keys, a bit each up to the largest. Shared by the workers.
-struct KeySet {
+pub(super) struct KeySet {
     /// Bit `key % 64` of word `key / 64` is set for a key in the set.
     words: HugeWords,
 }
@@ -58,7 +58,7 @@ impl KeySet {
 
     /// A set that reaches the largest value the statistics of `table` give
     /// its column `key`.
-    fn new_for_keys_of(table: &ParquetTable, key: usize) -> Result<Self, Error> {
+    pub(super) fn new_for_keys_of(table: &ParquetTable, key: usize) -> Result<Self, Error> {
         let mut largest_key = 0;
         for row_group in table.row_groups() {
             let (lowest, highest) = RowGroupPages::read_bounds_of(row_group, key)?;
@@ -70,7 +70,7 @@ impl KeySet {
         Self::new(largest_key as u32)
     }
 
-    fn insert(&self, key: u32) -> Result<(), Error> {
+    pub(super) fn insert(&self, key: u32) -> Result<(), Error> {
         self.words
             .as_slice()
             .get(key as usize / 64)
@@ -81,11 +81,17 @@ impl KeySet {
 
     /// Whether `key` is in the set. A key past the largest is not.
     #[inline(always)]
-    fn contains(&self, key: u32) -> bool {
+    pub(super) fn contains(&self, key: u32) -> bool {
         match self.words.as_slice().get(key as usize / 64) {
             Some(word) => word.load(Ordering::Relaxed) >> (key % 64) & 1 != 0,
             None => false,
         }
+    }
+
+    /// Asks for the memory that tells whether `key` is in the set.
+    #[inline(always)]
+    pub(super) fn prefetch(&self, key: u32) {
+        super::bits::prefetch_at(self.words.as_slice(), key as usize / 64);
     }
 
     /// Appends to `distances` how far above `lowest` each key of the set

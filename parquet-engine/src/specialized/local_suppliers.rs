@@ -96,7 +96,7 @@ const WORDS_AHEAD: usize = 256;
 /// A code of four bits under every key up to the largest: zero until set.
 /// Which keys have one is kept a bit a key as well: a quarter of the memory
 /// to ask "has it one" of a table too large to stay at hand whole.
-struct CodeByKey {
+pub(super) struct CodeByKey {
     /// Sixteen keys a word: the code of key `key` is the four bits from bit
     /// `4 * (key % 16)` of word `key / 16`.
     codes: HugeWords,
@@ -106,7 +106,7 @@ struct CodeByKey {
 
 impl CodeByKey {
     /// The largest code a key can have.
-    const MAX_CODE: u8 = 15;
+    pub(super) const MAX_CODE: u8 = 15;
 
     fn new(largest_key: u32) -> Result<Self, Error> {
         Ok(Self {
@@ -200,7 +200,7 @@ impl CodeByKey {
 
     /// Whether `key` has a code. A key past the largest has none.
     #[inline(always)]
-    fn has_code(&self, key: u32) -> bool {
+    pub(super) fn has_code(&self, key: u32) -> bool {
         match self.coded.as_slice().get(key as usize / 64) {
             Some(word) => word.load(Ordering::Relaxed) >> (key % 64) & 1 != 0,
             None => false,
@@ -209,7 +209,7 @@ impl CodeByKey {
 
     /// The code under `key`; zero for a key past the largest.
     #[inline(always)]
-    fn read(&self, key: u32) -> u8 {
+    pub(super) fn read(&self, key: u32) -> u8 {
         match self.codes.as_slice().get(key as usize / 16) {
             Some(word) => (word.load(Ordering::Relaxed) >> (4 * (key % 16))) as u8 & Self::MAX_CODE,
             None => 0,
@@ -217,14 +217,14 @@ impl CodeByKey {
     }
 
     #[inline(always)]
-    fn prefetch(&self, key: u32) {
+    pub(super) fn prefetch(&self, key: u32) {
         prefetch_at(self.codes.as_slice(), key as usize / 16);
     }
 }
 
 /// A table whose rows have a key and a nation, and the codes its keys are
 /// given.
-struct KeyTable {
+pub(super) struct KeyTable {
     table: Arc<ParquetTable>,
     key: usize,
     nation: usize,
@@ -234,7 +234,7 @@ struct KeyTable {
 impl KeyTable {
     /// Lists `table`'s row groups and maps a table of codes that reaches
     /// its largest key.
-    fn list(
+    pub(super) fn list(
         context: &QueryContext<'_>,
         table: &str,
         key: &str,
@@ -261,7 +261,7 @@ impl KeyTable {
 
     /// Gives the key of every row of one of the nations in `nation_codes`
     /// that nation's code.
-    fn read_codes(
+    pub(super) fn read_codes(
         self,
         context: &QueryContext<'_>,
         nation_codes: &Arc<Vec<(i64, u8)>>,
@@ -358,13 +358,13 @@ impl RowGroupConsumer for NationCodeConsumer {
 }
 
 /// The orders one row group holds of those kept.
-struct OrderRun {
-    lowest_key: i64,
-    highest_key: i64,
+pub(super) struct OrderRun {
+    pub(super) lowest_key: i64,
+    pub(super) highest_key: i64,
     /// Which worker kept them, and where among those it kept.
-    worker: usize,
-    first: usize,
-    len: usize,
+    pub(super) worker: usize,
+    pub(super) first: usize,
+    pub(super) len: usize,
 }
 
 /// Keeps the orders placed in the range of days by a customer of one of the
@@ -471,12 +471,12 @@ impl RowGroupConsumer for OrderConsumer {
 }
 
 /// The orders kept, by all the workers.
-struct KeptOrders {
+pub(super) struct KeptOrders {
     /// In key order.
-    runs: Vec<OrderRun>,
+    pub(super) runs: Vec<OrderRun>,
     /// Per worker, as it kept them.
-    keys: Vec<Vec<u32>>,
-    codes: Vec<Vec<u8>>,
+    pub(super) keys: Vec<Vec<u32>>,
+    pub(super) codes: Vec<Vec<u8>>,
 }
 
 /// Adds up, per nation code, the revenue of the line items of the kept
