@@ -16,7 +16,8 @@ use crate::datastore::Datastore;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use dispatch::DataFlowDispatcher;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The user provided by a metastore configuration that does not define any
@@ -108,6 +109,37 @@ pub trait Metastore: Send + Sync + std::fmt::Debug {
         let _ = password;
         Err(format!("this metastore does not support creating users (user `{username}`)").into())
     }
+
+    /// The functions that are saved, by their names in lower case.
+    fn functions(&self) -> BTreeMap<String, SavedFunction> {
+        BTreeMap::new()
+    }
+
+    /// Saves the function `name`, durably, in place of one that is saved under
+    /// the same name. Fails on metastores that cannot persist functions.
+    fn save_function(&self, name: &str, _function: SavedFunction) -> Result<()> {
+        Err(
+            format!("this metastore does not support creating functions (function `{name}`)")
+                .into(),
+        )
+    }
+
+    /// Removes the function `name`, durably.
+    fn remove_function(&self, name: &str) -> Result<()> {
+        Err(format!("this metastore does not hold functions (function `{name}`)").into())
+    }
+}
+
+/// What a function is created from. A server checks and compiles it again each
+/// time it starts, because the compiled code only fits the build of the server
+/// that it was made for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedFunction {
+    /// The `CREATE FUNCTION` statement.
+    pub statement: String,
+    /// The files of its source, by their paths.
+    pub files: BTreeMap<String, String>,
 }
 
 /// Provider errors cross the trait boundary without making this crate depend on
