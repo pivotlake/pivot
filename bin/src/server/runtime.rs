@@ -11,6 +11,7 @@ use clap::Args;
 use dispatch::{BUFFER_SIZE, DataFlowDispatcher, Dispatch, SpillDirectory};
 use metastore_disk::{DiskMetastore, MetastoreConfig};
 use tracing::{error, info};
+use verified_functions::FunctionTools;
 
 use crate::server::config::MetastoreStore;
 use crate::server::mapped_files::populate_mapped_files;
@@ -148,6 +149,11 @@ pub fn run(options: ServerOptions) -> Result<(), Error> {
             cache.open()
         })
         .transpose()?;
+    // Tools that belong to another build of the server stop it from starting.
+    let function_tools = config
+        .function_tools
+        .map(|folder| FunctionTools::open(&folder))
+        .transpose()?;
     // Opening the directory checks that a spill file works in it, here, once:
     // a directory it does not work in stops the server from starting, rather
     // than failing the first query that spills.
@@ -205,6 +211,9 @@ pub fn run(options: ServerOptions) -> Result<(), Error> {
         )?;
         let catalog = build_catalog(&options.config, &metastore, dispatch.dispatcher()).await?;
         let mut server = Server::new(server_config.bind, dispatch, catalog, metastore)?;
+        if let Some(tools) = function_tools {
+            server = server.with_function_tools(tools);
+        }
         if let Some(acceptor) = tls {
             server = server.with_tls(acceptor);
         }

@@ -24,9 +24,10 @@ use dataflow::{
 };
 use planner::operator::TransactionStatement;
 use planning::{PlanCache, PlannerPool, plan_query};
-use verified_functions::FunctionStatement;
+use verified_functions::{FunctionStatement, FunctionTools};
 
 pub use copy::CopyIngest;
+pub use functions::FunctionUpload;
 pub use types::{
     Command, Error, ExecuteOptions, Execution, ExecutionStats, LIVE_STATS_INTERVAL_VARIABLE,
     Result, ResultColumn, STATS_VARIABLE, StatementOutput, is_truthy,
@@ -39,6 +40,8 @@ pub struct Executor {
     dispatcher: dispatch::DataFlowDispatcher,
     plan_cache: Arc<PlanCache>,
     planner_pool: Arc<PlannerPool>,
+    /// Checks and compiles the functions that users create. `None` refuses to create any.
+    function_tools: Option<Arc<FunctionTools>>,
 }
 
 impl Executor {
@@ -51,7 +54,14 @@ impl Executor {
             catalog,
             dispatcher,
             plan_cache: Arc::new(PlanCache::default()),
+            function_tools: None,
         })
+    }
+
+    /// Let users create functions, which `tools` check and compile.
+    pub fn with_function_tools(mut self, tools: Arc<FunctionTools>) -> Self {
+        self.function_tools = Some(tools);
+        self
     }
 
     /// Execute a statement and copy its Arrow batches out of dispatch memory.
@@ -156,7 +166,7 @@ impl Executor {
     {
         if let Some(statement) = FunctionStatement::parse(&sql)? {
             return self
-                .execute_function_statement(statement, transaction, convert)
+                .execute_function_statement(statement, sql, transaction, convert)
                 .await;
         }
 

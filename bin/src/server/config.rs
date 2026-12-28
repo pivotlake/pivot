@@ -7,7 +7,7 @@
 //! [`MetastoreConfig`] written at the top level of the file: read at startup
 //! and never rewritten by the server. `metastore` is [`MetastoreStore`]: the
 //! store the server writes to, a file of the same three maps that this process
-//! owns, where `CREATE USER` lands. All of it is read in a single pass, so a
+//! owns, where `CREATE USER` and `CREATE FUNCTION` land. All of it is read in a single pass, so a
 //! mistake anywhere is reported with its place in the file and stops startup.
 //!
 //! ```yaml
@@ -119,8 +119,12 @@ pub struct Config {
     /// level of the file. Never rewritten by the server.
     pub entries: MetastoreConfig,
     /// The store the server writes to. Omitted, the server serves `entries`
-    /// alone and refuses to create users.
+    /// alone and refuses to create users and functions.
     pub metastore: Option<MetastoreStore>,
+    /// The folder of tools that check and compile the functions that users
+    /// create, which `packaging/functions/build.py` builds together with the
+    /// server. Omitted, the server refuses to create functions.
+    pub function_tools: Option<PathBuf>,
 }
 
 /// The file as written: the instance settings and the three entry maps sit at
@@ -150,6 +154,7 @@ struct RawConfig {
     #[serde(default)]
     users: HashMap<String, UserConfig>,
     metastore: Option<MetastoreStore>,
+    function_tools: Option<PathBuf>,
 }
 
 fn default_datastore_refresh_interval() -> Interval {
@@ -173,6 +178,7 @@ impl From<RawConfig> for Config {
             server: raw.server,
             entries: MetastoreConfig::new(raw.datastores, raw.secrets, raw.users),
             metastore: raw.metastore,
+            function_tools: raw.function_tools,
         }
     }
 }

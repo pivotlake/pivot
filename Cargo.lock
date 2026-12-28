@@ -871,6 +871,7 @@ dependencies = [
  "sha2",
  "socket2",
  "sysinfo",
+ "tar",
  "tempfile",
  "testcontainers",
  "thiserror 2.0.18",

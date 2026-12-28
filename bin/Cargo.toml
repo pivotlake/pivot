@@ -98,3 +98,5 @@ testcontainers = { version = "0.24", features = ["blocking"] }
 ureq = { workspace = true, features = ["json"] }
 url = { workspace = true }
 chrono = "0.4"
+# The function test sends its source like `tar c` does.
+tar = { version = "0.4", default-features = false }
