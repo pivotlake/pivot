@@ -15,7 +15,9 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 
 use common::*;
-use dispatch::{DataFlowError, Dispatch, Distinct, IntKeyExtractor, SpillDirectory, values_input};
+use dispatch::{
+    DataFlowError, Dispatch, Distinct, IntKeyExtractor, NoKeyConfig, SpillDirectory, values_input,
+};
 
 /// A 2MB ring slot per entry. The scatter rows of a worker sit in one slab
 /// per partition, and a buffer can be spilled only once every slab in it has
@@ -43,7 +45,12 @@ fn group_distinct_ids(dispatcher: &DispatchGuard) -> Result<Vec<RecordBatch>, Da
         .collect();
     values_input(dispatcher, batches)
         .record_batches()
-        .group_by_aggregate::<IntKeyExtractor<Int64Type>, Distinct>(vec![0], Vec::new(), None, ())
+        .group_by_aggregate::<IntKeyExtractor<Int64Type>, Distinct>(
+            vec![0],
+            Vec::new(),
+            None,
+            NoKeyConfig,
+        )
         .collect()
 }
 

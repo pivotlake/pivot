@@ -30,7 +30,7 @@ pub mod read;
 
 pub use cell::{Cell, F64Cell, IntCell, WideCell};
 pub use container::{
-    Compiled, CountSlot, CountValidSlot, Dynamic, MaxSlot, MinSlot, OpTuple, SumSlot,
+    Compiled, CountSlot, CountValidSlot, Dynamic, MaxSlot, MinSlot, NoSeenMask, OpTuple, SumSlot,
 };
 pub use distinct::Distinct;
 pub use fold::{

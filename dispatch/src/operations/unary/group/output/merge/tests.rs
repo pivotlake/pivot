@@ -43,7 +43,7 @@ use crate::operations::unary::group::arena::SharedArena;
 use crate::operations::unary::group::hashtables::{
     AggregatedTable, AggregatedTableOutput, RadixConfig,
 };
-use crate::operations::unary::group::keys::{InlineKey, IntKeyExtractor};
+use crate::operations::unary::group::keys::{InlineKey, IntKeyExtractor, NoKeyConfig};
 use crate::operations::unary::group::values::{
     AggregationKind, AggregationSlot, AggregationValue, Compiled, CountSlot,
 };
@@ -91,7 +91,7 @@ fn make_worker_tables(
             0,
             DataType::Int64,
         )],
-        &(),
+        &NoKeyConfig,
         &COUNT_CFG,
     );
     // The test data is low-cardinality, so the worker never switches to radix:
@@ -310,7 +310,7 @@ fn make_worker_output(
                 0,
                 DataType::Int64,
             )],
-            &(),
+            &NoKeyConfig,
             &COUNT_CFG,
         );
     }

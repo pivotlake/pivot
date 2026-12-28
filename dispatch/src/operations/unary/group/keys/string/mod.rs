@@ -7,7 +7,9 @@ pub use live_key::{ResolvedKey, StringKey};
 use crate::arrays::SlabColumn;
 use crate::memory::SlabAllocator;
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
-use crate::operations::unary::group::keys::{KeyColumnBuilder, KeyExtractor, StoredKey};
+use crate::operations::unary::group::keys::{
+    KeyColumnBuilder, KeyExtractor, NoKeyConfig, StoredKey,
+};
 use ahash::RandomState;
 use arrow_array::{Array, ArrayRef, RecordBatch, StringViewArray};
 use arrow_buffer::{Buffer, ScalarBuffer};
@@ -23,7 +25,7 @@ use std::sync::Arc;
 pub struct StringKeyExtractor;
 
 impl KeyExtractor for StringKeyExtractor {
-    type Config = ();
+    type Config = NoKeyConfig;
     type Persisted = ArenaKey;
     type LiveKey<'a, 'b> = StringKey<'a, 'b>;
     type Stored = ArenaStored;
@@ -34,7 +36,7 @@ impl KeyExtractor for StringKeyExtractor {
     fn make_reader<'b>(
         batch: &'b RecordBatch,
         key_cols: &[usize],
-        _config: &(),
+        _config: &NoKeyConfig,
         _scratch: &'b mut (),
     ) -> Self::Reader<'b> {
         batch
@@ -78,9 +80,9 @@ pub struct StringKeyColumnBuilder {
 
 impl KeyColumnBuilder for StringKeyColumnBuilder {
     type Key = ArenaKey;
-    type Config = ();
+    type Config = NoKeyConfig;
 
-    fn with_capacity(allocator: &mut SlabAllocator, rows: usize, _config: &()) -> Self {
+    fn with_capacity(allocator: &mut SlabAllocator, rows: usize, _config: &NoKeyConfig) -> Self {
         // The view headers (one `u128` per group) are built onto a slab, like the
         // primitive output columns; the string bytes they point at already live
         // on the shared arena's ring buffers.

@@ -992,7 +992,7 @@ mod tests {
     use crate::io::{IORequester, OperatorIO};
     use crate::memory::memory_ctx;
     use crate::memory::{TestSpillDirectory, init_test_free_pool};
-    use crate::operations::unary::group::keys::IntKeyExtractor;
+    use crate::operations::unary::group::keys::{IntKeyExtractor, NoKeyConfig};
     use crate::operations::unary::group::values::{
         AggregationKind, AggregationSlot, Compiled, CountSlot,
     };
@@ -1027,7 +1027,7 @@ mod tests {
                     0,
                     DataType::Int64,
                 )],
-                &(),
+                &NoKeyConfig,
                 &(),
             );
         }

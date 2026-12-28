@@ -18,7 +18,9 @@ use crate::arrays::IntBits;
 use crate::memory::SlabAllocator;
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
 use crate::operations::unary::group::hashtables::PersistedKey;
-use crate::operations::unary::group::keys::{InlineKey, KeyColumnBuilder, KeyExtractor};
+use crate::operations::unary::group::keys::{
+    InlineKey, KeyColumnBuilder, KeyExtractor, NoKeyConfig,
+};
 use ahash::RandomState;
 use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowPrimitiveType;
@@ -59,7 +61,7 @@ where
     // in-place (no radix) — the out-of-band count lives on the in-place table.
     const DEDUP_BY_HASH: bool = true;
 
-    type Config = ();
+    type Config = NoKeyConfig;
     type Persisted = ();
     type LiveKey<'a, 'b> = ();
     type Stored = InlineKey<()>;
@@ -70,7 +72,7 @@ where
     fn make_reader<'b>(
         batch: &'b RecordBatch,
         key_cols: &[usize],
-        _config: &(),
+        _config: &NoKeyConfig,
         _scratch: &'b mut (),
     ) -> Self::Reader<'b> {
         batch.column(key_cols[0]).as_primitive::<T>()
@@ -100,9 +102,9 @@ pub struct NoKeyColumnBuilder;
 
 impl KeyColumnBuilder for NoKeyColumnBuilder {
     type Key = ();
-    type Config = ();
+    type Config = NoKeyConfig;
 
-    fn with_capacity(_allocator: &mut SlabAllocator, _rows: usize, _config: &()) -> Self {
+    fn with_capacity(_allocator: &mut SlabAllocator, _rows: usize, _config: &NoKeyConfig) -> Self {
         NoKeyColumnBuilder
     }
 

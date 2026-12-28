@@ -48,6 +48,10 @@ pub use string::{ArenaKey, StringKeyExtractor};
 mod row;
 pub use row::{RowKeyExtractor, RowKeySchema, RowScratch};
 
+/// The [`Config`](KeyExtractor::Config) of an extractor whose type says all there is to know.
+#[derive(Clone, Copy, Default)]
+pub struct NoKeyConfig;
+
 /// Defines how to extract, compare, and output group keys for a particular key
 /// shape.
 pub trait KeyExtractor: Send + 'static {
@@ -61,7 +65,7 @@ pub trait KeyExtractor: Send + 'static {
 
     /// Runtime configuration threaded from the operator spec to the per-batch
     /// reader and the output columns. Most extractors are fully determined by
-    /// their type and use `()`; [`RowKeyExtractor`] carries its key schema here
+    /// their type and use [`NoKeyConfig`]; [`RowKeyExtractor`] carries its key schema here
     /// — the one thing neither the reader nor the output decode can recover on
     /// their own.
     type Config: Clone + Send + Sync + 'static;

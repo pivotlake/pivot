@@ -150,9 +150,10 @@ pub use operations::{
     AggregationKind, AggregationSlot, AggregationValue, Cell, Compiled, Count, CountSlot,
     CountValidSlot, Distinct, Dynamic, Fold, GroupLimit, HashOnlyIntKeyExtractor, IntCell,
     IntKeyExtractor, IntPairKeyExtractor, IntRead, IntStrKeyExtractor, Max, MaxSlot, Min, MinSlot,
-    NoRead, Nullary, NullaryFactory, NullaryOperatorFactory, OneShotNullaryFactory, OpTuple,
-    Operator, OrderBy, Read, Result as OperatorResult, RowKeyExtractor, RowKeySchema, StrMax,
-    StrMin, StrRead, StringKeyExtractor, Sum, SumSlot, WideSum,
+    NoKeyConfig, NoRead, NoSeenMask, Nullary, NullaryFactory, NullaryOperatorFactory,
+    OneShotNullaryFactory, OpTuple, Operator, OrderBy, Read, Result as OperatorResult,
+    RowKeyExtractor, RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum, SumSlot,
+    WideSum,
 };
 pub use operations::{
     ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer,
@@ -712,7 +713,7 @@ mod tests {
                     arrow_schema::DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .collect()
             .unwrap();
