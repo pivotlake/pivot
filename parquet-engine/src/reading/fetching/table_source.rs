@@ -631,8 +631,8 @@ mod tests {
             sized_row_group(30),
             sized_row_group(20),
         ]));
-        let rejects_the_largest: RowGroupFilter =
-            Arc::new(|row_group| row_group.columns[0].total_compressed_size != 30);
+        let rejects_the_largest =
+            RowGroupFilter::new(|row_group| row_group.columns[0].total_compressed_size != 30);
 
         let [_, claimed] = claim_row_groups(&table, Some(rejects_the_largest));
 
@@ -906,8 +906,7 @@ mod tests {
     fn a_file_whose_row_groups_are_all_pruned_is_never_handed_out() {
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), None]);
-        let prune_files_with_deletes: RowGroupFilter =
-            Arc::new(|row_group| row_group.deletes.is_none());
+        let prune_files_with_deletes = RowGroupFilter::new(|row_group| row_group.deletes.is_none());
         let (reads, delete_queues) =
             build_scan_source_with_fresh_caches(&table, Some(prune_files_with_deletes), None);
 
@@ -921,8 +920,7 @@ mod tests {
     fn a_claimed_file_holds_the_row_groups_the_filter_keeps_alone() {
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), Some(&deletes)]);
-        let prune_the_second: RowGroupFilter =
-            Arc::new(|row_group| row_group.file_row_group_idx != 1);
+        let prune_the_second = RowGroupFilter::new(|row_group| row_group.file_row_group_idx != 1);
         let (reads, _delete_queues) =
             build_scan_source_with_fresh_caches(&table, Some(prune_the_second), None);
 
@@ -1164,7 +1162,7 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
         cache_deleted_rows(&deletes);
-        let prune_every_row_group: RowGroupFilter = Arc::new(|_| false);
+        let prune_every_row_group = RowGroupFilter::new(|_| false);
         let ScanSource {
             in_memory_injector: in_memory,
             delete_queues,
@@ -1304,8 +1302,7 @@ mod tests {
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[None, None, Some(&deletes)]);
         mark_in_memory(&table, &[0, 1]);
-        let keep_files_with_deletes: RowGroupFilter =
-            Arc::new(|row_group| row_group.deletes.is_some());
+        let keep_files_with_deletes = RowGroupFilter::new(|row_group| row_group.deletes.is_some());
         let ScanSource {
             in_memory_injector: in_memory,
             read_injector: reads,

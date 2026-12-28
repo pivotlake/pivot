@@ -1140,8 +1140,7 @@ fn the_deleted_positions_of_a_file_whose_row_groups_are_all_pruned_are_never_rea
     let pruned = write_data_file(&dir, "pruned.parquet", &[vec![3], vec![4]]);
     let missing = missing_blob_of_positions(&dir);
     let table = table_of(vec![(kept, None), (pruned, deletes_in_a_blob(missing))]);
-    let prune_files_with_deletes: RowGroupFilter =
-        Arc::new(|row_group| row_group.deletes.is_none());
+    let prune_files_with_deletes = RowGroupFilter::new(|row_group| row_group.deletes.is_none());
 
     let batches = table_input_with_filter(
         test_dispatcher(),
@@ -1183,7 +1182,7 @@ fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
         })
         .collect();
     let table = table_of(files);
-    let keep_values_below_300: RowGroupFilter = Arc::new(|row_group| {
+    let keep_values_below_300 = RowGroupFilter::new(|row_group| {
         let bounds = row_group.column_statistics(0).unwrap();
         let min = bounds.min().unwrap().into_inner();
         min.as_any().downcast_ref::<Int64Array>().unwrap().value(0) < 300
@@ -1225,7 +1224,7 @@ fn a_scan_in_a_keys_order_decodes_the_parquet_files_of_positions_of_the_files_it
         })
         .collect();
     let table = table_of(files);
-    let keep_values_below_300: RowGroupFilter = Arc::new(|row_group| {
+    let keep_values_below_300 = RowGroupFilter::new(|row_group| {
         let bounds = row_group.column_statistics(0).unwrap();
         let min = bounds.min().unwrap().into_inner();
         min.as_any().downcast_ref::<Int64Array>().unwrap().value(0) < 300
@@ -1492,7 +1491,7 @@ const ROW_GROUPS_IN_MEMORY: usize = 24;
 /// [`write_table_partly_in_memory`], which leaves their pages in memory and
 /// keeps the deleted rows of their files.
 fn read_row_groups_of_two_rows(dispatcher: &DataFlowDispatcher, table: &Arc<ParquetTable>) {
-    let holds_two_rows: RowGroupFilter = Arc::new(|row_group| row_group.num_rows == 2);
+    let holds_two_rows = RowGroupFilter::new(|row_group| row_group.num_rows == 2);
     let scan = table_input_with_filter(
         dispatcher,
         table,
@@ -1676,7 +1675,7 @@ fn list_values_left_of_files_read_once(file_count: i64) -> Vec<i64> {
 /// row group as a worker claims it or its file, once the scan's queues are
 /// filled and before the file's deleted rows are taken from the cache.
 fn drop_cached_deletes_at_every_claim() -> RowGroupFilter {
-    Arc::new(|_| {
+    RowGroupFilter::new(|_| {
         let memory = dispatch::memory_ctx();
         memory.deleted_rows_cache().clear();
         memory.page_caches().compressed.clear();
@@ -1744,9 +1743,9 @@ fn a_file_has_the_deleted_positions_read_once_that_the_caches_let_go_of_before_i
 /// caches for them after that would find none and have them read.
 fn prune_every_row_group(lets_go_of_cached_deletes: bool) -> RowGroupFilter {
     let let_go = drop_cached_deletes_at_every_claim();
-    Arc::new(move |row_group| {
+    RowGroupFilter::new(move |row_group| {
         if lets_go_of_cached_deletes {
-            let_go(row_group);
+            let_go.keeps(row_group);
         }
         false
     })
@@ -1808,8 +1807,8 @@ fn a_scan_a_limit_abandons_reads_the_deleted_positions_of_no_file_it_has_left() 
         let let_go = drop_cached_deletes_at_every_claim();
         // The first file's two row groups are offered as it is claimed, and
         // its one live row in memory is all the limit takes.
-        let let_go_after_the_first_file: RowGroupFilter = Arc::new(move |row_group| {
-            offered.fetch_add(1, Ordering::Relaxed) < 2 || let_go(row_group)
+        let let_go_after_the_first_file = RowGroupFilter::new(move |row_group| {
+            offered.fetch_add(1, Ordering::Relaxed) < 2 || let_go.keeps(row_group)
         });
 
         let scan = table_input_with_filter(
