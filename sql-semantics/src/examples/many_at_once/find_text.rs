@@ -71,8 +71,12 @@ pub fn contains_text(text: &[u8], searched: &[u8]) -> (is_found: bool)
                 }
             }
         }
-        place += skipped;
-        if skipped < STEP {
+        if skipped == STEP {
+            // The next step can begin before the processor knows that this one found nothing. With
+            // `skipped` it would have to wait.
+            place += STEP;
+        } else {
+            place += skipped;
             let there = slice_subrange(text, place, place + searched.len());
             if are_same_bytes(there, searched) {
                 assert(is_at(text@, place as int, searched@));
