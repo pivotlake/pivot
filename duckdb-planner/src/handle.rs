@@ -156,6 +156,7 @@ pub struct Plan {
     handle: UniquePtr<ffi::PlanHandle>,
     output_names: Vec<String>,
     requires_rebind: bool,
+    parameter_types: Vec<BoundLogicalType>,
 }
 
 impl Plan {
@@ -163,11 +164,13 @@ impl Plan {
         handle: UniquePtr<ffi::PlanHandle>,
         output_names: Vec<String>,
         requires_rebind: bool,
+        parameter_types: Vec<ffi::BridgeLogicalType>,
     ) -> Self {
         Self {
             handle,
             output_names,
             requires_rebind,
+            parameter_types: parameter_types.into_iter().map(bound_type_from).collect(),
         }
     }
 
@@ -189,6 +192,11 @@ impl Plan {
     /// execution because optimization embedded query-dependent state.
     pub fn requires_rebind(&self) -> bool {
         self.requires_rebind
+    }
+
+    /// The types of the statement's parameters, in order.
+    pub fn parameter_types(&self) -> &[BoundLogicalType] {
+        &self.parameter_types
     }
 
     /// Consume the plan, returning the resolved output names.
@@ -1457,6 +1465,7 @@ impl<'plan> Expr<'plan> {
             | T::COMPARE_GREATERTHANOREQUALTO => Expression::Compare(Compare { raw: self.raw }),
             T::COMPARE_BETWEEN => Expression::Between(Between { raw: self.raw }),
             T::VALUE_CONSTANT => Expression::Constant(Constant { raw: self.raw }),
+            T::VALUE_PARAMETER => Expression::Parameter(Parameter { raw: self.raw }),
             T::BOUND_AGGREGATE => Expression::AggregateFunc(AggregateFunc { raw: self.raw }),
             T::BOUND_FUNCTION => Expression::Function(Function { raw: self.raw }),
             T::OPERATOR_COALESCE => Expression::Coalesce(Coalesce { raw: self.raw }),
@@ -1486,6 +1495,8 @@ pub enum Expression<'plan> {
     Compare(Compare<'plan>),
     Between(Between<'plan>),
     Constant(Constant<'plan>),
+    /// A parameter of the statement, whose value is not known yet.
+    Parameter(Parameter<'plan>),
     /// An aggregate function call (`SUM`, `COUNT`, …).
     AggregateFunc(AggregateFunc<'plan>),
     /// A scalar function call (`BOUND_FUNCTION`).
@@ -1515,6 +1526,8 @@ define_handles! { ffi::Expression;
     Between,
     /// A constant value.
     Constant,
+    /// A parameter of the statement.
+    Parameter,
     /// An aggregate function call.
     AggregateFunc,
     /// A scalar function call.
@@ -1609,6 +1622,13 @@ impl<'plan> Between<'plan> {
 
     pub fn upper_inclusive(self) -> Result<bool> {
         Ok(ffi::expr_between_upper_inclusive(self.raw)?)
+    }
+}
+
+impl<'plan> Parameter<'plan> {
+    /// Which parameter of the statement this is, counted from 0.
+    pub fn index(self) -> Result<usize> {
+        Ok(ffi::expr_parameter_index(self.raw)?)
     }
 }
 

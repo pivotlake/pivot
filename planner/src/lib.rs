@@ -144,6 +144,7 @@ mod explain_analyze;
 pub mod expression;
 pub mod operator;
 pub mod plan;
+mod table_columns;
 #[cfg(test)]
 mod test_support;
 pub mod types;
@@ -159,6 +160,8 @@ use thiserror::Error;
 
 use crate::catalog::{CatalogTransaction, DuckDBTransactionAdapter};
 use crate::operator::built_in_table_function_defs;
+use crate::table_columns::ColumnsOnly;
+use crate::types::type_from_logical;
 pub use duckdb_planner::{
     DuckDBColumn, DuckDBTable, DuckDBTransaction, LogicalTypeId, ScalarValue,
 };
@@ -170,10 +173,17 @@ pub enum Error {
     Planning(#[from] duckdb_planner::Error),
     #[error("Error converting plan: {0}")]
     PlanConversion(#[from] plan::Error),
+    #[error("Unsupported argument: {0}")]
+    ArgumentType(#[from] types::Error),
     #[error(transparent)]
     Catalog(#[from] catalog::Error),
     #[error("Invalid table-function registry: {0}")]
     TableFunctionRegistry(String),
+    #[error(
+        "the SQL of a function cannot call now(), because it would keep the time at which the \
+         function was created; make the time an argument of the function"
+    )]
+    FunctionReadsTheTime,
 }
 
 impl From<duckdb_planner::BridgeError> for Error {
@@ -247,8 +257,37 @@ impl Planner {
         query: &str,
         transaction: Arc<dyn CatalogTransaction>,
     ) -> Result<Plan, Error> {
+        self.plan_with_parameters(query, &[], transaction)
+    }
+
+    /// Plan the `SELECT` of a function, which has a parameter (`?` or `$1`) for each argument.
+    /// `argument_types` are their SQL types.
+    ///
+    /// The plan depends on the columns of the tables, but not on what they hold, so it stays
+    /// the same while rows are added.
+    pub fn plan_function(
+        &mut self,
+        query: &str,
+        argument_types: &[String],
+        transaction: Arc<dyn CatalogTransaction>,
+    ) -> Result<Plan, Error> {
+        let transaction = Arc::new(ColumnsOnly { transaction });
+        let plan = self.plan_with_parameters(query, argument_types, transaction)?;
+        if plan.requires_rebind {
+            return Err(Error::FunctionReadsTheTime);
+        }
+        Ok(plan)
+    }
+
+    fn plan_with_parameters(
+        &mut self,
+        query: &str,
+        parameter_type_names: &[String],
+        transaction: Arc<dyn CatalogTransaction>,
+    ) -> Result<Plan, Error> {
         let adapter = Arc::new(DuckDBTransactionAdapter { transaction });
-        let planned = self.planner_context.plan(query, adapter)?;
+        let context = &mut self.planner_context;
+        let planned = context.plan_with_parameters(query, parameter_type_names, adapter)?;
         let mut root = build::build_plan(planned.root()?)?;
         // Push a top-k limit into a grouped aggregate that feeds ORDER BY DESC.
         root.annotate_group_topn();
@@ -259,10 +298,15 @@ impl Planner {
         // Let filters under a LIMIT or Top-N deliver rows as they are selected.
         root.annotate_filter_delivery();
         let requires_rebind = planned.requires_rebind();
+        let parameter_types = planned.parameter_types().iter().cloned();
+        let parameter_types = parameter_types
+            .map(type_from_logical)
+            .collect::<Result<_, _>>()?;
         Ok(Plan {
             root,
             output_names: planned.into_output_names(),
             requires_rebind,
+            parameter_types,
         })
     }
 }

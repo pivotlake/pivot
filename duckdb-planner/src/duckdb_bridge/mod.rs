@@ -13,7 +13,7 @@ use crate::catalog_provider::{
     catalog_context_default, catalog_context_names, catalog_does_schema_exist,
     catalog_get_scalar_function, catalog_get_table, catalog_table_functions,
     clone_table_function_table, pushdown_filter, table_estimate_row_count,
-    table_supports_late_materialization,
+    table_supports_filter_pushdown, table_supports_late_materialization,
 };
 
 /// CXX bridge to the hand-written C++ glue in `bridge.cpp` / `bridge.h`.
@@ -144,6 +144,8 @@ pub mod ffi {
         /// DuckDB found query-dependent state (such as its native `now()`)
         /// whose optimized value requires a fresh plan for another execution.
         pub requires_rebind: bool,
+        /// The types of the statement's parameters, in order.
+        pub parameter_types: Vec<BridgeLogicalType>,
     }
 
     extern "Rust" {
@@ -184,6 +186,7 @@ pub mod ffi {
         fn pushdown_filter(table: &mut OptionalTableWrapper, expr: &Expression) -> Result<bool>;
         fn table_estimate_row_count(table: &OptionalTableWrapper) -> CardinalityEstimate;
         fn table_supports_late_materialization(table: &OptionalTableWrapper) -> bool;
+        fn table_supports_filter_pushdown(table: &OptionalTableWrapper) -> bool;
     }
 
     unsafe extern "C++" {
@@ -216,10 +219,12 @@ pub mod ffi {
         /// table lookup during binding resolves through it (see
         /// `PivotSchemaCatalogEntry::LookupEntry`). The reference only
         /// needs to outlive this call; the C++ side clears its pointer before
-        /// returning.
+        /// returning. `parameter_type_names` are the SQL types of the statement's
+        /// parameters, in order.
         fn extract_plan(
             ctx: Pin<&mut DuckPlannerContext>,
             query: &str,
+            parameter_type_names: &[String],
             transaction: &TransactionContext,
         ) -> Result<ExtractPlanResult>;
 
@@ -630,6 +635,10 @@ pub mod ffi {
         fn expr_between_upper(expr: &Expression) -> Result<&Expression>;
         fn expr_between_lower_inclusive(expr: &Expression) -> Result<bool>;
         fn expr_between_upper_inclusive(expr: &Expression) -> Result<bool>;
+
+        // BoundParameterExpression
+        /// Which parameter of the statement this is, counted from 0.
+        fn expr_parameter_index(expr: &Expression) -> Result<usize>;
 
         // BoundConstantExpression
         fn expr_constant(expr: &Expression) -> Result<&Value>;

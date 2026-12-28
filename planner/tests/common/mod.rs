@@ -342,6 +342,18 @@ impl TestingPlanner {
         self.planner.plan(sql, transaction)
     }
 
+    /// Plan the `SELECT` of a function whose arguments have the SQL types `argument_types`.
+    pub fn plan_function(
+        &mut self,
+        sql: &str,
+        argument_types: &[&str],
+    ) -> Result<planner::Plan, planner::Error> {
+        let argument_types: Vec<String> = argument_types.iter().map(|t| t.to_string()).collect();
+        let transaction = self.catalog.begin_transaction();
+        self.planner
+            .plan_function(sql, &argument_types, transaction)
+    }
+
     /// A fresh transaction on this fixture's catalog, for compiling plans.
     pub fn transaction(&self) -> Arc<dyn CatalogTransaction> {
         self.catalog.begin_transaction()

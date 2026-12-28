@@ -147,7 +147,6 @@ TableFunction PivotTableCatalogEntry::GetScanFunction(ClientContext &context, un
 	bind_data = make_uniq<PivotScanBindData>(*this, *table);
 	TableFunction func(name, {}, nullptr, nullptr);
 	func.get_table_entry = PivotScanGetTableEntry;
-	func.pushdown_complex_filter = PivotScanPushdownComplexFilter;
 	// Enabling filter_pushdown lets DuckDB's optimizer passes install filters
 	// into get.table_filters — both `col op const` leftovers and the
 	// DynamicFilters produced by the Top-N pushdown pass. The Rust catalog
@@ -156,7 +155,10 @@ TableFunction PivotTableCatalogEntry::GetScanFunction(ClientContext &context, un
 	// LogicalFilter (for the static predicates, keeping the Rust-facing shape
 	// identical to filter_pushdown=false) plus dynamic-filter slot references
 	// attached to the Input and its producing Top-N.
-	func.filter_pushdown = true;
+	if (table_supports_filter_pushdown(*table)) {
+		func.pushdown_complex_filter = PivotScanPushdownComplexFilter;
+		func.filter_pushdown = true;
+	}
 	func.projection_pushdown = true;
 	// Push variant/struct field extracts into this scan's column_ids so we read
 	// only the referenced leaves. Gated by the optimizer on `func.statistics`

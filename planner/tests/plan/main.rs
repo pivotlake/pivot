@@ -3,4 +3,5 @@ mod common;
 
 mod catalog;
 mod expressions;
+mod function_parameters;
 mod operators;

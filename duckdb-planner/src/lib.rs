@@ -174,8 +174,21 @@ impl PlannerContext {
         query: &str,
         transaction: Arc<dyn DuckDBTransaction>,
     ) -> Result<Plan, Error> {
+        self.plan_with_parameters(query, &[], transaction)
+    }
+
+    /// Plan a `SELECT` with parameters, written as `?` or as `$1`, whose values are not known
+    /// yet. `parameter_type_names` are their SQL types, in order. The plan has an
+    /// [`Expression::Parameter`](handle::Expression::Parameter) where the value goes.
+    pub fn plan_with_parameters(
+        &mut self,
+        query: &str,
+        parameter_type_names: &[String],
+        transaction: Arc<dyn DuckDBTransaction>,
+    ) -> Result<Plan, Error> {
         let transaction_ctx = catalog_provider::TransactionContext::new(transaction);
-        let result = ffi::extract_plan(self.cxx_context.pin_mut(), query, &transaction_ctx)?;
+        let context = self.cxx_context.pin_mut();
+        let result = ffi::extract_plan(context, query, parameter_type_names, &transaction_ctx)?;
         if !result.error_kind.is_empty() {
             return Err(bridge_error(&result));
         }
@@ -184,8 +197,14 @@ impl PlannerContext {
             plan,
             output_names,
             requires_rebind,
+            parameter_types,
             ..
         } = result;
-        Ok(Plan::new(plan, output_names, requires_rebind))
+        Ok(Plan::new(
+            plan,
+            output_names,
+            requires_rebind,
+            parameter_types,
+        ))
     }
 }

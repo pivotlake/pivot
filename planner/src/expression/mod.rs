@@ -34,6 +34,7 @@ mod logarithm;
 mod maybe_error;
 mod normalized_interval;
 mod not;
+mod parameter;
 mod prefix;
 mod reference;
 mod regexp;
@@ -75,6 +76,7 @@ pub use logarithm::{Logarithm, LogarithmBase};
 pub use maybe_error::MaybeError;
 pub use normalized_interval::NormalizedInterval;
 pub use not::Not;
+pub use parameter::Parameter;
 pub use prefix::Prefix;
 pub use reference::Ref;
 pub use regexp::{RegexpFullMatch, RegexpReplace};
@@ -154,6 +156,7 @@ pub enum Expression {
     Compare(Compare),
     Between(Between),
     Constant(Scalar<ArrayRef>),
+    Parameter(Parameter),
     AggregateFunc(AggregateFunc),
     Function(Function),
     InList(InList),
@@ -171,7 +174,7 @@ impl Expression {
     /// evaluating it pays for the row gather (see the `Filter` operator).
     pub fn count_kernels(&self) -> usize {
         match self {
-            Expression::Ref(_) | Expression::Constant(_) => 0,
+            Expression::Ref(_) | Expression::Constant(_) | Expression::Parameter(_) => 0,
             Expression::Compare(c) => 1 + c.left.count_kernels() + c.right.count_kernels(),
             Expression::Between(b) => 2 + b.input.count_kernels(),
             Expression::AggregateFunc(_) => 1,
@@ -204,7 +207,7 @@ impl Expression {
     pub fn collect_column_refs(&self, out: &mut Vec<usize>) {
         match self {
             Expression::Ref(r) => out.push(r.column_idx),
-            Expression::Constant(_) => {}
+            Expression::Constant(_) | Expression::Parameter(_) => {}
             Expression::Compare(c) => {
                 c.left.collect_column_refs(out);
                 c.right.collect_column_refs(out);
@@ -252,56 +255,65 @@ impl Expression {
     }
 
     /// Visit every column reference in this expression, in expression order.
-    /// An exhaustive walk keeps transformations over bound references in one
-    /// place instead of making each transformation know every expression
-    /// shape.
     pub fn visit_column_refs_mut(&mut self, visit: &mut impl FnMut(&mut Ref)) {
+        self.visit_leaves_mut(&mut |leaf| {
+            if let Expression::Ref(column) = leaf {
+                visit(column);
+            }
+        });
+    }
+
+    /// Visit every column reference, constant and parameter in this expression, in expression
+    /// order. `visit` may put another expression in its place.
+    ///
+    /// An exhaustive walk keeps transformations over the leaves in one place instead of making
+    /// each transformation know every expression shape.
+    pub fn visit_leaves_mut(&mut self, visit: &mut impl FnMut(&mut Expression)) {
         match self {
-            Expression::Ref(r) => visit(r),
-            Expression::Constant(_) => {}
+            Expression::Ref(_) | Expression::Constant(_) | Expression::Parameter(_) => visit(self),
             Expression::Compare(c) => {
-                c.left.visit_column_refs_mut(visit);
-                c.right.visit_column_refs_mut(visit);
+                c.left.visit_leaves_mut(visit);
+                c.right.visit_leaves_mut(visit);
             }
             Expression::Between(b) => {
-                b.input.visit_column_refs_mut(visit);
-                b.lower.visit_column_refs_mut(visit);
-                b.upper.visit_column_refs_mut(visit);
+                b.input.visit_leaves_mut(visit);
+                b.lower.visit_leaves_mut(visit);
+                b.upper.visit_leaves_mut(visit);
             }
             Expression::AggregateFunc(a) => {
                 for argument in a.arguments_mut() {
-                    argument.visit_column_refs_mut(visit);
+                    argument.visit_leaves_mut(visit);
                 }
             }
             Expression::Function(f) => {
-                f.for_each_argument_mut(&mut |argument| argument.visit_column_refs_mut(visit));
+                f.for_each_argument_mut(&mut |argument| argument.visit_leaves_mut(visit));
             }
             Expression::InList(l) => {
-                l.input.visit_column_refs_mut(visit);
+                l.input.visit_leaves_mut(visit);
                 for value in &mut l.values {
-                    value.visit_column_refs_mut(visit);
+                    value.visit_leaves_mut(visit);
                 }
             }
             Expression::Conjunction(c) => {
                 for child in &mut c.children {
-                    child.visit_column_refs_mut(visit);
+                    child.visit_leaves_mut(visit);
                 }
             }
             Expression::Case(c) => {
                 for check in &mut c.checks {
-                    check.when.visit_column_refs_mut(visit);
-                    check.then.visit_column_refs_mut(visit);
+                    check.when.visit_leaves_mut(visit);
+                    check.then.visit_leaves_mut(visit);
                 }
-                c.else_expr.visit_column_refs_mut(visit);
+                c.else_expr.visit_leaves_mut(visit);
             }
             Expression::MaybeError(m) => {
-                m.check.visit_column_refs_mut(visit);
-                m.message.visit_column_refs_mut(visit);
-                m.value.visit_column_refs_mut(visit);
+                m.check.visit_leaves_mut(visit);
+                m.message.visit_leaves_mut(visit);
+                m.value.visit_leaves_mut(visit);
             }
-            Expression::Not(n) => n.input.visit_column_refs_mut(visit),
-            Expression::IsNull(n) => n.input.visit_column_refs_mut(visit),
-            Expression::Cast(c) => c.source.visit_column_refs_mut(visit),
+            Expression::Not(n) => n.input.visit_leaves_mut(visit),
+            Expression::IsNull(n) => n.input.visit_leaves_mut(visit),
+            Expression::Cast(c) => c.source.visit_leaves_mut(visit),
         }
     }
 
@@ -315,6 +327,7 @@ impl Expression {
             Expression::Ref(r) => Ok(r.return_type.clone()),
             Expression::Constant(s) => types::type_from_physical(s.get().0.data_type())
                 .ok_or_else(|| compile::Error::IndeterminateResultType(self.clone())),
+            Expression::Parameter(p) => Ok(p.parameter_type.clone()),
             // Comparisons and the boolean combinators all yield booleans.
             Expression::Compare(_)
             | Expression::Between(_)
@@ -345,6 +358,7 @@ impl Expression {
         match self {
             Expression::Ref(r) => input.get(r.column_idx).copied().unwrap_or(true),
             Expression::Constant(c) => c.get().0.is_null(0),
+            Expression::Parameter(_) => true,
             // `IS NULL` is the one predicate that never yields NULL itself.
             Expression::IsNull(_) => false,
             Expression::Compare(c) => c.left.nullability(input) || c.right.nullability(input),
@@ -408,6 +422,7 @@ impl Display for Expression {
             Expression::Compare(c) => write!(f, "{c}"),
             Expression::Between(b) => write!(f, "{b}"),
             Expression::Constant(c) => f.write_str(&format_constant(c)),
+            Expression::Parameter(p) => write!(f, "{p}"),
             Expression::AggregateFunc(a) => write!(f, "{a}"),
             Expression::Function(fun) => write!(f, "{fun}"),
             Expression::InList(i) => write!(f, "{i}"),
