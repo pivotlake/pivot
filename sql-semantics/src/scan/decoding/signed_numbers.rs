@@ -225,4 +225,36 @@ proof fn number_with_next_byte(earlier: Seq<u8>, next: u8)
     assert(8 + 8 * earlier.len() == 8 * earlier.push(next).len());
 }
 
+/// Whether the number is not much further away from zero than `size`.
+pub open spec fn is_long_within(number: i64, size: u64) -> bool {
+    -size - 1 <= number <= size
+}
+
+/// Makes `size` large enough for this number too.
+#[inline(always)]
+pub fn add_long_to_size(number: i64, size: u64) -> (larger: u64)
+    ensures
+        size <= larger,
+        is_long_within(number, larger),
+{
+    // This is the number itself, or how far it is below -1.
+    let own_size = (number ^ (number >> 63)) as u64;
+    let larger = size | own_size;
+    proof {
+        assert(size <= larger && own_size <= larger) by (bit_vector)
+            requires
+                larger == size | own_size,
+        ;
+        assert(number >= 0 ==> own_size == number) by (bit_vector)
+            requires
+                own_size == (number ^ (number >> 63)) as u64,
+        ;
+        assert(number < 0 ==> own_size == -1 - number) by (bit_vector)
+            requires
+                own_size == (number ^ (number >> 63)) as u64,
+        ;
+    }
+    larger
+}
+
 } // verus!
