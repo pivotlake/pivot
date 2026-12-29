@@ -6,6 +6,7 @@ pub mod column_writers;
 pub mod columns;
 pub mod dictionaries;
 pub mod held_values;
+pub mod object_rows;
 pub mod open_page;
 pub mod page_values;
 pub mod picked_numbers;
@@ -16,6 +17,7 @@ pub mod row_marks;
 pub mod selected_rows;
 pub mod table;
 pub mod value_reader;
+pub mod variant_nodes;
 pub mod variants;
 
 use self::column_readers::DecoderMemory;
