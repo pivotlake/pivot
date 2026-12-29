@@ -98,7 +98,7 @@ pub proof fn rows_are_neighbors(positions: Seq<u32>, i: int, j: int)
 }
 
 /// How to read the next of the selected rows.
-enum NextRows {
+pub enum NextRows {
     /// So many rows follow each other.
     Neighbors(usize),
     /// So many rows are in a block.
@@ -108,7 +108,7 @@ enum NextRows {
 /// Finds out how to read the selected rows from the one at `start` on, where the page has
 /// `rows_left` from that on. A block has at least `fewest_in_block` of them.
 #[inline(always)]
-fn find_next_rows(
+pub fn find_next_rows(
     positions: &[u32],
     start: usize,
     rows_left: usize,

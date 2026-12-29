@@ -70,7 +70,7 @@ impl RowsToRead<'_> {
         }
     }
 
-    fn find_position(&self, i: usize) -> (position: u64)
+    pub fn find_position(&self, i: usize) -> (position: u64)
         requires
             i < self.len(),
             i <= u32::MAX,
@@ -607,7 +607,7 @@ proof fn a_page_has_its_values(
     page.is_encoded_as_page();
     let position = stored.pages()[i].first_row() + row;
     assert(has_position(*stored.pages()[i], position));
-    a_page_has_the_value(stored, i, position);
+    no_other_page_has(stored, i, position);
 }
 
 /// Whether `values` are what `stored` has in `rows`.
@@ -626,7 +626,7 @@ pub open spec fn has_stored_values(
 }
 
 /// No other page has the row.
-proof fn a_page_has_the_value(stored: StoredColumn<'_>, i: int, position: int)
+pub proof fn no_other_page_has(stored: StoredColumn<'_>, i: int, position: int)
     requires
         are_in_order(stored.pages()@),
         0 <= i < stored.pages().len(),

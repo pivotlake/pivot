@@ -33,6 +33,7 @@ fn write_document(row: usize) -> Option<String> {
         1 => r#"{"other": [1, {"name": "in a list"}]}"#.to_string(),
         2 => "null".to_string(),
         3 => format!("{row}"),
+        4 => "{}".to_string(),
         _ => format!(r#"{{"name": "user {}", "zip": {}}}"#, row % 900, row % 50),
     };
     match row % 41 {
@@ -41,6 +42,7 @@ fn write_document(row: usize) -> Option<String> {
         2 => Some(r#""only a text""#.to_string()),
         3 => Some("[1, 2, 3]".to_string()),
         4 => Some(r#"{"unknown": true}"#.to_string()),
+        5 => Some("{}".to_string()),
         _ => Some(format!(
             r#"{{"id": {}, "size": {}.5, "isNew": {}, "user": {nested}, "long": "{}", "é": "ü"}}"#,
             (row as i64 - 4_000) * 1_000_003,
@@ -82,13 +84,16 @@ fn write_column(column: &ArrayRef) -> ArrayRef {
 }
 
 /// Asserts that the operator reads the same at `paths` as pivot's scan, and that there are values
-/// at all of them.
+/// at all of them. It also reads the column itself, which is not the same as an empty path of it.
 fn assert_reads_paths(
     dispatch: &Dispatch,
     table: &Arc<ParquetTable>,
     paths: &[(&[&str], Option<Type>)],
 ) {
-    let (columns, types) = create_projection(paths);
+    let (mut columns, mut types) = create_projection(paths);
+    columns.column_indices.push(1);
+    columns.extracts.push(None);
+    types.push(Type::Variant);
 
     let read = read_selected_rows(dispatch, table, &columns, &types, &RowSelection::All);
     let scanned = scan_table(dispatch, table, &columns);
@@ -98,7 +103,7 @@ fn assert_reads_paths(
         write_columns(&scanned.unwrap()),
     );
     for (i, (read, scanned)) in read.iter().zip(&scanned).enumerate().skip(1) {
-        let path = &paths[i - 1];
+        let path = paths.get(i - 1);
         let different = (0..scanned.len()).find(|&row| read[row] != scanned[row]);
         if let Some(row) = different {
             panic!(
@@ -110,7 +115,7 @@ fn assert_reads_paths(
     }
 }
 
-/// Paths whose values can be read in all documents.
+/// Paths of fields, whose values can be read in all documents.
 const PATHS: &[(&[&str], Option<Type>)] = &[
     (&["id"], Some(Type::Int64)),
     (&["id"], Some(Type::Float64)),
@@ -129,8 +134,8 @@ const PATHS: &[(&[&str], Option<Type>)] = &[
     (&["unknown"], Some(Type::Boolean)),
 ];
 
-/// The same, and all paths whose fields are not stored apart.
-fn list_paths_of_whole_objects() -> Vec<(&'static [&'static str], Option<Type>)> {
+/// The same, and the paths of objects.
+fn list_paths_with_objects() -> Vec<(&'static [&'static str], Option<Type>)> {
     let objects: [(&[&str], Option<Type>); 4] = [
         (&[], None),
         (&[], Some(Type::Utf8)),
@@ -146,7 +151,7 @@ fn reads_documents_that_are_stored_whole() {
     let rows = create_documents((0..ROW_COUNT).map(write_document), None);
     let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
 
-    assert_reads_paths(&dispatch, &table, &list_paths_of_whole_objects());
+    assert_reads_paths(&dispatch, &table, &list_paths_with_objects());
 
     dispatch.exit();
 }
@@ -173,7 +178,7 @@ fn reads_fields_that_are_stored_apart() {
             let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
                 properties.set_dictionary_enabled(has_dictionary)
             });
-            assert_reads_paths(&dispatch, &table, PATHS);
+            assert_reads_paths(&dispatch, &table, &list_paths_with_objects());
         }
     }
     dispatch.exit();
@@ -195,7 +200,9 @@ fn reads_documents_that_pivot_wrote() {
         });
         let rows = create_documents(documents, None);
         let (_directory, table) = write_table_with_pivot(&dispatch, &rows);
-        let paths: [(&[&str], Option<Type>); 7] = [
+        let paths: [(&[&str], Option<Type>); 9] = [
+            (&[], None),
+            (&["user"], None),
             (&["id"], Some(Type::Int64)),
             (&["id"], Some(Type::Int32)),
             (&["id"], None),
@@ -367,10 +374,11 @@ fn create_values(data_type: &DataType) -> ArrayRef {
 #[test]
 fn reads_the_selected_rows_of_a_path() {
     let dispatch = Dispatch::spin_up(4, 512, None);
-    let layout = create_layout(vec![("id", DataType::Int64)]);
+    let user = create_layout(vec![("name", DataType::Utf8View)]);
+    let layout = create_layout(vec![("id", DataType::Int64), ("user", user)]);
     let rows = create_documents((0..ROW_COUNT).map(write_document), Some(layout));
     let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
-    let (columns, types) = create_projection(PATHS);
+    let (columns, types) = create_projection(&list_paths_with_objects());
     let every_seventh = Vec::from_iter((3..ROW_COUNT as u32).step_by(7));
     let indices = RowSelection::Indices(every_seventh.clone().into());
 
@@ -407,18 +415,4 @@ fn fails_where_pivot_fails() {
         assert!(read.is_err(), "{value}");
     }
     dispatch.exit();
-}
-
-#[test]
-fn fails_for_an_object_whose_fields_are_stored_apart() {
-    let dispatch = Dispatch::spin_up(4, 512, None);
-    let layout = create_layout(vec![("id", DataType::Int64)]);
-    let rows = create_documents((0..100).map(write_document), Some(layout));
-    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
-    let (columns, types) = create_projection(&[(&[], None)]);
-
-    let read = read_selected_rows(&dispatch, &table, &columns, &types, &RowSelection::All);
-    dispatch.exit();
-
-    assert!(read.is_err());
 }
