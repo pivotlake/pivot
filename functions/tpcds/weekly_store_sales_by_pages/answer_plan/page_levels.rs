@@ -216,6 +216,7 @@ impl<'a> LevelCursor<'a> {
     }
 
     /// Goes to the next run that has rows. Fails if the page has no more rows.
+    #[inline(always)]
     fn start_next_run(&mut self) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_right(),
@@ -751,6 +752,7 @@ impl<'a> LevelCursor<'a> {
     }
 
     /// Passes `count` rows. Fails if the page does not have as many more.
+    #[inline(always)]
     pub fn skip_rows(&mut self, count: usize) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_right(),

@@ -58,7 +58,7 @@ impl<'a> RunsLeft<'a> {
     }
 
     /// Reads the next run, if there is one. Fails if the bytes end before the run does.
-    #[inline]
+    #[inline(always)]
     pub fn read_run(&mut self) -> (result: Result<Option<Run<'a>>, UnaryError>)
         requires
             old(self).width <= MAX_WIDTH,

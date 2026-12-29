@@ -21,6 +21,7 @@ mod kit_scan;
 mod kit_share;
 mod kit_value;
 mod page_column_rows;
+mod page_differences;
 mod page_key_chains;
 mod page_key_rows;
 mod page_key_tables;

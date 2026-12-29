@@ -5,6 +5,7 @@ mod count_visits;
 mod key_counts;
 mod keys;
 mod page_column_rows;
+mod page_differences;
 mod page_key_rows;
 mod page_level_counts;
 mod page_levels;
