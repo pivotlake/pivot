@@ -55,6 +55,15 @@ impl NullRows {
     {
         trusted_body!(self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row as usize)))
     }
+
+    /// Whether at least one row is NULL.
+    #[verifier::external_body]
+    pub fn contains_any(&self) -> (is_any_null: bool)
+        ensures
+            is_any_null == exists|row: int| 0 <= row < self@.len() && #[trigger] self@[row],
+    {
+        trusted_body!(self.nulls.as_ref().is_some_and(|nulls| nulls.null_count() > 0))
+    }
 }
 
 /// The values of a field of the structs in a column. A field of a NULL struct is NULL.

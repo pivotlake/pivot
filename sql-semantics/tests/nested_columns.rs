@@ -111,7 +111,9 @@ fn finds_the_rows_that_are_null() {
     let null_lists = NullRows::new(&lists);
     let null_numbers = NullRows::new(&numbers);
 
+    let has_nulls = [&null_lists, &null_numbers].map(NullRows::contains_any);
     let null_lists = [0, 1, 2].map(|row| null_lists.contains(row));
+    assert_eq!(has_nulls, [true, false]);
     assert_eq!(null_lists, [true, false, false]);
     assert!(!null_numbers.contains(0) && !null_numbers.contains(1));
 }

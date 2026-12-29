@@ -19,8 +19,10 @@ use crate::pipeline::column_type::HasColumnType;
 use crate::pipeline::column_value::value_or_null;
 use crate::pipeline::column_value::{Bytes, ColumnValue};
 #[cfg(verus_only)]
-use crate::pipeline::extract::{cast_of, path_of, read_extract};
-use crate::pipeline::extract::{convert_to_variants, create_variants};
+use crate::pipeline::extract::{
+    cast_of, create_typed_variant, create_variant, path_of, read_extract,
+};
+use crate::pipeline::extract::{convert_to_variants, create_typed_variants, create_variants};
 use crate::pipeline::nested_column::NullRows;
 use crate::pipeline::new_column::ColumnBuilder;
 #[cfg(verus_only)]
@@ -178,6 +180,12 @@ impl<'a> VariantToRead<'a> {
             },
     {
         let (node, start) = find_node(&self.stored.node, self.stored.path);
+        if let (Type::Variant, Some(metadata)) = (self.column_type, self.stored.metadata) {
+            let has_columns = node.value.is_some() || node.typed_value.is_some();
+            if start == self.stored.path.len() && has_columns {
+                return self.read_variants_of(memory, kept, metadata, node);
+            }
+        }
         let metadata = self.read_bytes(memory, &mut kept.metadata, &self.stored.metadata)?;
         let encoded = self.read_bytes(memory, &mut kept.encoded, &node.value)?;
         let typed = self.read_typed_values(memory, &mut kept.typed, node, start)?;
@@ -205,6 +213,159 @@ impl<'a> VariantToRead<'a> {
                 }
                 Ok(found.encoded)
             },
+        }
+    }
+
+    /// Makes variants of the columns of `node`, which is at the end of the path.
+    fn read_variants_of(
+        &self,
+        memory: &mut DecoderMemory,
+        kept: &mut KeptVariant,
+        metadata: StoredColumn<'a>,
+        node: &VariantNode<'a>,
+    ) -> (result: Result<ArrayRef, UnaryError>)
+        requires
+            0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
+            old(kept).is_valid(),
+            *self.column_type is Variant,
+            self.stored.metadata == Some(metadata),
+            leads_to(self.stored.node, self.stored.path@, *node, self.stored.path@.len() as int),
+        ensures
+            result matches Ok(values) ==> {
+                &&& final(kept).is_valid()
+                &&& values.values().len() == self.rows.len()
+                &&& values.column_type() == *self.column_type
+                &&& forall|i: int|
+                    0 <= i < self.rows.len() ==> #[trigger] self.value(i) == Some(values.values()[i])
+            },
+    {
+        hide(leads_to);
+        hide(stored_at);
+        hide(variant_in_row);
+        let names = kept.metadata.read(memory, metadata, &Type::Binary, self.rows)?;
+        let without_names = NullRows::new(&names);
+        let ghost all_names = names.values();
+        // Both only have binary values, which is what a proof knows of a column after it is open.
+        let open_names: Column<'_, Bytes<'_>> = Column::new(&names);
+        let ghost open_names = open_names@;
+        let encoded = self.read_bytes(memory, &mut kept.encoded, &node.value)?;
+        let ghost all_encoded = encoded;
+        let open_encoded = open_bytes(&encoded);
+        let ghost open_encoded = if open_encoded is Some {
+            open_encoded->0@
+        } else {
+            Seq::empty()
+        };
+        let ghost mut all_typed: Option<ArrayRef> = None;
+        let variants = match (&node.typed_value, encoded) {
+            (None, Some(encoded)) => create_variants(names, encoded),
+            (Some(TypedValue::Scalar(stored, scalar_type)), encoded) => {
+                let typed = kept.typed.read(memory, *stored, scalar_type, self.rows)?;
+                proof {
+                    all_typed = Some(typed);
+                }
+                create_typed_variants(names, encoded, typed)?
+            },
+            (Some(TypedValue::Object(_)), _) => {
+                return Err(create_error("an object has fields that are stored apart"));
+            },
+            (None, None) => return Err(create_error("a variant has no column")),
+        };
+        if self.stored.path.is_empty() {
+            let without_value = NullRows::new(&variants);
+            check_values_of_documents(&without_names, &without_value, self.rows.count())?;
+            proof {
+                assert forall|i: int|
+                    0 <= i < self.rows.len() && #[trigger] variants.values()[i] is Null implies
+                    all_names[i] is Null by {
+                    assert(without_value@[i]);
+                    assert(without_names@[i]);
+                }
+            }
+        }
+        proof {
+            assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] self.value(i) == Some(
+                variants.values()[i],
+            ) by {
+                let encoded = match all_encoded {
+                    Some(encoded) => encoded.values()[i],
+                    None => Value::Null,
+                };
+                let typed = match all_typed {
+                    Some(typed) => typed.values()[i],
+                    None => Value::Null,
+                };
+                assert(all_names[i] == value_or_null(open_names[i]));
+                assert(all_encoded is Some ==> encoded == value_or_null(open_encoded[i]));
+                if self.stored.path@.len() == 0 && !(all_names[i] is Null) {
+                    assert(!(variants.values()[i] is Null));
+                    assert(!(encoded is Null) || !(typed is Null));
+                }
+                self.columns_have_the_variant(*node, all_names[i], encoded, typed, i);
+            }
+        }
+        Ok(variants)
+    }
+
+    /// The value of a row whose `names`, and values in the columns of `node`, are these.
+    proof fn columns_have_the_variant(
+        &self,
+        node: VariantNode<'_>,
+        names: Value,
+        encoded: Value,
+        typed: Value,
+        i: int,
+    )
+        requires
+            leads_to(self.stored.node, self.stored.path@, node, self.stored.path@.len() as int),
+            *self.column_type is Variant,
+            names is Null || names is Binary,
+            encoded is Null || encoded is Binary,
+            self.stored.metadata matches Some(metadata) && stored_at(
+                metadata,
+                Type::Binary,
+                self.rows.position(i),
+            ) == Some(names),
+            match node.value {
+                Some(value) => stored_at(value, Type::Binary, self.rows.position(i)) == Some(
+                    encoded,
+                ),
+                None => encoded is Null,
+            },
+            match node.typed_value {
+                Some(TypedValue::Scalar(column, scalar_type)) => stored_at(
+                    column,
+                    scalar_type,
+                    self.rows.position(i),
+                ) == Some(typed),
+                Some(TypedValue::Object(_)) => false,
+                None => typed is Null,
+            },
+            names is Null || !(encoded is Null) || !(typed is Null) || self.stored.path@.len() > 0,
+        ensures
+            self.value(i) == Some(
+                match node.typed_value {
+                    Some(TypedValue::Scalar(_, scalar_type)) => create_typed_variant(
+                        names,
+                        encoded,
+                        typed,
+                        scalar_type,
+                    ),
+                    _ => create_variant(names, encoded),
+                },
+            ),
+    {
+        hide(stored_at);
+        if let Value::Binary(metadata) = names {
+            let path = names_in_path(self.stored.path@);
+            let position = self.rows.position(i);
+            assert(part_in_node(self.stored.node, metadata, position, path) == part_in_node(
+                node,
+                metadata,
+                position,
+                path.skip(path.len() as int),
+            ));
         }
     }
 
@@ -646,6 +807,37 @@ impl<'a> VariantToRead<'a> {
         }
         Ok(values)
     }
+}
+
+/// Fails if a document has names but no value.
+fn check_values_of_documents(
+    without_names: &NullRows,
+    without_value: &NullRows,
+    row_count: usize,
+) -> (result: Result<(), UnaryError>)
+    requires
+        without_names@.len() == row_count,
+        without_value@.len() == row_count,
+        row_count <= MAX_NEW_ROWS,
+    ensures
+        result is Ok ==> forall|i: int|
+            0 <= i < row_count && #[trigger] without_value@[i] ==> without_names@[i],
+{
+    if !without_value.contains_any() {
+        return Ok(());
+    }
+    for row in 0..row_count
+        invariant
+            without_names@.len() == row_count,
+            without_value@.len() == row_count,
+            row_count <= MAX_NEW_ROWS,
+            forall|i: int| 0 <= i < row && #[trigger] without_value@[i] ==> without_names@[i],
+    {
+        if without_value.contains(row as u32) && !without_names.contains(row as u32) {
+            return Err(create_error("a variant has no value"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the first `used` names of `path` lead from `root` to `node`, and the next one does not

@@ -10,15 +10,15 @@ use crate::sql::function::FunctionEvaluator;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal64Type, Decimal128Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StructArray, make_array};
-use arrow_buffer::NullBuffer;
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_cast::{CastOptions, cast_with_options};
-use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use dispatch::arrays::take;
 use dispatch::arrays::variant::unify_variant_layouts;
 use dispatch::{UnaryError, VariantExtract};
 use parquet_variant::VariantPathElement;
-use parquet_variant_compute::cast_to_variant;
+use parquet_variant_compute::{VariantArray, cast_to_variant};
 use planner::expression::extract_variant_path;
 use planner::types::{Type, physical_arrow_type};
 use std::slice;
@@ -156,6 +156,49 @@ pub(crate) fn read_extract(
 pub(crate) fn create_variants(metadata: ArrayRef, values: ArrayRef) -> ArrayRef {
     let nulls = NullBuffer::union(metadata.nulls(), values.nulls());
     create_variant_array(vec![metadata, values], nulls)
+}
+
+pub(crate) fn create_typed_variants(
+    metadata: ArrayRef,
+    values: Option<ArrayRef>,
+    typed_values: ArrayRef,
+) -> Result<ArrayRef, UnaryError> {
+    // The structs of such a column would not be values, but some of the fields of objects.
+    if typed_values.data_type().is_nested() {
+        return Err(create_error("a variant cannot have a value of this type"));
+    }
+    let row_count = metadata.len();
+    let has_value = |column: &ArrayRef| match column.nulls() {
+        Some(nulls) => nulls.inner().clone(),
+        None => BooleanBuffer::new_set(row_count),
+    };
+    let mut is_there = has_value(&typed_values);
+    if let Some(values) = &values {
+        let has_other = has_value(values);
+        if (&is_there & &has_other).count_set_bits() > 0 {
+            return Err(create_error("a variant has two values"));
+        }
+        is_there = &is_there | &has_other;
+    }
+    let nulls = NullBuffer::union(metadata.nulls(), Some(&NullBuffer::new(is_there)));
+
+    let columns = [
+        ("metadata", Some(metadata), false),
+        ("value", values, true),
+        ("typed_value", Some(typed_values), true),
+    ];
+    let columns = columns.into_iter();
+    let (fields, columns): (Vec<_>, Vec<_>) = columns
+        .filter_map(|(name, column, can_be_null)| {
+            let column = column?;
+            let field = Field::new(name, column.data_type().clone(), can_be_null);
+            Some((field, column))
+        })
+        .unzip();
+    StructArray::try_new(fields.into(), columns, nulls)
+        .and_then(|variants| VariantArray::try_new(&variants))
+        .map(|variants| Arc::new(variants.into_inner()) as ArrayRef)
+        .map_err(|error| UnaryError::Operator(error.into()))
 }
 
 pub(crate) fn convert_to_variants(values: &ArrayRef) -> Result<ArrayRef, UnaryError> {
