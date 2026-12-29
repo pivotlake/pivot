@@ -570,6 +570,24 @@ impl HeldNumber for i64 {
         let Type::Decimal { precision, .. } = column_type else {
             return true;
         };
+        let mut size = 0;
+        for i in 0..numbers.len()
+            invariant
+                forall|j: int| 0 <= j < i ==> is_long_within(#[trigger] numbers[j], size),
+        {
+            size = add_long_to_size(numbers[i], size);
+        }
+        if Self::do_sizes_fit(size, column_type) {
+            proof {
+                assert forall|i: int| 0 <= i < numbers.len() implies fits(
+                    (#[trigger] numbers[i]).held(),
+                    *column_type,
+                ) by {
+                    assert(numbers[i].is_within(size));
+                }
+            }
+            return true;
+        }
         let limit = find_power_of_ten(*precision as u32) as i64;
         let (mut smallest, mut largest) = (0i64, 0i64);
         for i in 0..numbers.len()

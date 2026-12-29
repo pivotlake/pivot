@@ -22,6 +22,9 @@ pub const BLOCK_LEN: usize = 1024;
 /// How many rows are picked at once.
 const GROUP_LEN: usize = 8;
 
+/// So many bits are copied at once if their rows follow each other.
+const LONG_GROUP_LEN: usize = 64;
+
 /// Writes the values that `read` has for the rows at `picked`, where its first one is that of the
 /// first row.
 #[inline(never)]
@@ -97,39 +100,33 @@ pub fn pick_values<T: Copy, F: Fn(usize) -> T>(read: F, picked: &[u32], places: 
             positions_are_apart(rows, done + GROUP_LEN - 1, len - 1);
         }
         let start = (picked[done] - first) as usize;
+        if LONG_GROUP_LEN <= len - done {
+            proof {
+                positions_are_apart(rows, done as int, done + LONG_GROUP_LEN - 1);
+                positions_are_apart(rows, done + LONG_GROUP_LEN - 1, len - 1);
+            }
+            if (picked[done + (LONG_GROUP_LEN - 1)] - first) as usize == start + (LONG_GROUP_LEN
+                - 1) {
+                proof {
+                    rows_are_neighbors(rows, done as int, done + LONG_GROUP_LEN - 1);
+                }
+                let ghost before = places@;
+                read_neighbors(&read, start, places, done, LONG_GROUP_LEN);
+                proof {
+                    neighbors_are_picked(read, rows, before, places@, done as int, LONG_GROUP_LEN);
+                }
+                done += LONG_GROUP_LEN;
+                continue ;
+            }
+        }
         if (picked[done + (GROUP_LEN - 1)] - first) as usize == start + (GROUP_LEN - 1) {
             proof {
                 rows_are_neighbors(rows, done as int, done + GROUP_LEN - 1);
             }
-            // The compiler can read all of these at once.
-            for i in 0..GROUP_LEN
-                invariant
-                    done + GROUP_LEN <= len == places.len(),
-                    len == rows.len(),
-                    is_ascending(rows),
-                    start == rows[done as int] - rows[0],
-                    start + (GROUP_LEN - 1) <= rows[len - 1] - rows[0],
-                    forall|k: int|
-                        done <= k < done + GROUP_LEN ==> #[trigger] rows[k] == rows[done as int]
-                            + (k - done),
-                    forall|row: usize|
-                        row <= rows[len - 1] - rows[0] ==> #[trigger] read.requires((row,)),
-                    forall|i: int|
-                        0 <= i < done ==> read.ensures(
-                            (row_in_block(rows, i),),
-                            #[trigger] places[i],
-                        ),
-                    forall|k: int|
-                        done <= k < done + i ==> read.ensures(
-                            (row_in_block(rows, k),),
-                            #[trigger] places[k],
-                        ),
-            {
-                proof {
-                    assert(rows[done + i] == rows[done as int] + i);
-                    assert(row_in_block(rows, done + i) == start + i);
-                }
-                places[done + i] = read(start + i);
+            let ghost before = places@;
+            read_neighbors(&read, start, places, done, GROUP_LEN);
+            proof {
+                neighbors_are_picked(read, rows, before, places@, done as int, GROUP_LEN);
             }
         } else {
             for i in 0..GROUP_LEN
@@ -178,6 +175,94 @@ pub fn pick_values<T: Copy, F: Fn(usize) -> T>(read: F, picked: &[u32], places: 
         }
         places[done] = read((picked[done] - first) as usize);
         done += 1;
+    }
+}
+
+/// Writes what `read` returns for `count` rows that follow each other to the places from `done` on.
+/// The compiler can read all of them at once.
+#[inline(always)]
+fn read_neighbors<T: Copy, F: Fn(usize) -> T>(
+    read: &F,
+    start: usize,
+    places: &mut [T],
+    done: usize,
+    count: usize,
+)
+    requires
+        done + count <= old(places).len(),
+        start + count <= usize::MAX,
+        forall|row: usize| start <= row < start + count ==> #[trigger] read.requires((row,)),
+    ensures
+        final(places).len() == old(places).len(),
+        forall|i: int|
+            0 <= i < final(places).len() ==> if done <= i < done + count {
+                read.ensures(((start + (i - done)) as usize,), #[trigger] final(places)[i])
+            } else {
+                final(places)[i] == old(places)[i]
+            },
+{
+    for i in 0..count
+        invariant
+            done + count <= places.len() == old(places).len(),
+            start + count <= usize::MAX,
+            forall|row: usize| start <= row < start + count ==> #[trigger] read.requires((row,)),
+            forall|k: int|
+                0 <= k < places.len() ==> if done <= k < done + i {
+                    read.ensures(((start + (k - done)) as usize,), #[trigger] places[k])
+                } else {
+                    places[k] == old(places)[k]
+                },
+    {
+        places[done + i] = read(start + i);
+    }
+}
+
+/// The places are those of the rows at `picked` if `count` of these follow each other.
+proof fn neighbors_are_picked<T, F: Fn(usize) -> T>(
+    read: F,
+    picked: Seq<u32>,
+    before: Seq<T>,
+    places: Seq<T>,
+    done: int,
+    count: usize,
+)
+    requires
+        0 <= done,
+        0 < count,
+        done + count <= places.len() == before.len() == picked.len(),
+        is_ascending(picked),
+        forall|k: int|
+            done <= k < done + count ==> #[trigger] picked[k] == picked[done] + (k - done),
+        forall|i: int|
+            0 <= i < done ==> read.ensures((row_in_block(picked, i),), #[trigger] before[i]),
+        forall|i: int|
+            0 <= i < places.len() ==> if done <= i < done + count {
+                read.ensures(
+                    ((row_in_block(picked, done) + (i - done)) as usize,),
+                    #[trigger] places[i],
+                )
+            } else {
+                places[i] == before[i]
+            },
+    ensures
+        forall|i: int|
+            0 <= i < done + count ==> read.ensures(
+                (row_in_block(picked, i),),
+                #[trigger] places[i],
+            ),
+{
+    assert forall|i: int| 0 <= i < done + count implies read.ensures(
+        (row_in_block(picked, i),),
+        #[trigger] places[i],
+    ) by {
+        positions_are_apart(picked, 0, i);
+        if i < done {
+            assert(places[i] == before[i]);
+        } else {
+            positions_are_apart(picked, 0, done);
+            assert(picked[i] == picked[done] + (i - done));
+            assert(row_in_block(picked, i) == (row_in_block(picked, done) + (i - done)) as usize);
+        }
     }
 }
 
@@ -231,6 +316,23 @@ pub fn append_picked_bits(
                 ),
         decreases len - done,
     {
+        if LONG_GROUP_LEN <= len - done {
+            let last = done + (LONG_GROUP_LEN - 1);
+            proof {
+                positions_are_apart(rows, 0, done as int);
+                positions_are_apart(rows, done as int, last as int);
+                positions_are_apart(rows, last as int, len - 1);
+            }
+            let start = (picked[done] - first) as usize;
+            if (picked[last] - first) as usize == start + (LONG_GROUP_LEN - 1) {
+                proof {
+                    rows_are_neighbors(rows, done as int, last as int);
+                }
+                copy_long_group(bytes, first_bit + start, &mut packed, done / 8);
+                done += LONG_GROUP_LEN;
+                continue ;
+            }
+        }
         let count = if len - done < GROUP_LEN {
             len - done
         } else {
@@ -274,6 +376,55 @@ pub fn append_picked_bits(
     bits.append_bits(&packed, 0, len);
     proof {
         assert(bits.values() =~= expected);
+    }
+}
+
+/// Copies 64 bits from the one at `bit` on to the 8 bytes at `place`.
+#[inline(always)]
+fn copy_long_group(bytes: &[u8], bit: usize, packed: &mut [u8; BLOCK_LEN / 8], place: usize)
+    requires
+        bit + 63 < 8 * bytes.len(),
+        bit + 63 <= usize::MAX,
+        place + 8 <= BLOCK_LEN / 8,
+    ensures
+        forall|i: int|
+            0 <= i < BLOCK_LEN ==> #[trigger] is_bit_set(final(packed)@, i) == if 8 * place <= i < 8
+                * place + 64 {
+                is_bit_set(bytes@, bit + (i - 8 * place))
+            } else {
+                is_bit_set(old(packed)@, i)
+            },
+{
+    for k in 0..8usize
+        invariant
+            bit + 63 < 8 * bytes.len(),
+            bit + 63 <= usize::MAX,
+            place + 8 <= BLOCK_LEN / 8,
+            forall|i: int|
+                0 <= i < BLOCK_LEN ==> #[trigger] is_bit_set(packed@, i) == if 8 * place <= i < 8
+                    * place + 8 * k {
+                    is_bit_set(bytes@, bit + (i - 8 * place))
+                } else {
+                    is_bit_set(old(packed)@, i)
+                },
+    {
+        let ghost before = packed@;
+        let byte = read_eight_bits(bytes, bit + 8 * k);
+        packed[place + k] = byte;
+        proof {
+            assert forall|i: int| 0 <= i < BLOCK_LEN implies #[trigger] is_bit_set(packed@, i)
+                == if 8 * place <= i < 8 * place + 8 * (k + 1) {
+                is_bit_set(bytes@, bit + (i - 8 * place))
+            } else {
+                is_bit_set(old(packed)@, i)
+            } by {
+                if i / 8 == place + k {
+                    assert(is_marked(byte, i % 8) == is_bit_set(bytes@, bit + 8 * k + i % 8));
+                } else {
+                    assert(is_bit_set(packed@, i) == is_bit_set(before, i));
+                }
+            }
+        }
     }
 }
 
