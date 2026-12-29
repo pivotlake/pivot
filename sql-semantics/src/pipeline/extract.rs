@@ -92,6 +92,55 @@ pub fn create_variants(metadata: ArrayRef, values: ArrayRef) -> (variants: Array
     trusted_body!(arrow_batch::create_variants(metadata, values))
 }
 
+/// The same for variants some of which have their value in `typed_values`, without the binary
+/// encoding. Fails if a row has a value in both, or if there is no variant for the type.
+#[verifier::external_body]
+pub fn create_typed_variants(
+    metadata: ArrayRef,
+    values: Option<ArrayRef>,
+    typed_values: ArrayRef,
+) -> (variants: Result<ArrayRef, UnaryError>)
+    requires
+        metadata.column_type() is Binary,
+        metadata.values().len() == typed_values.values().len(),
+        values matches Some(values) ==> {
+            &&& values.column_type() is Binary
+            &&& values.values().len() == typed_values.values().len()
+        },
+    ensures
+        variants matches Ok(variants) ==> {
+            &&& variants.column_type() is Variant
+            &&& variants.values().len() == typed_values.values().len()
+            &&& forall|i: int|
+                0 <= i < variants.values().len() ==> #[trigger] variants.values()[i]
+                    == create_typed_variant(
+                    metadata.values()[i],
+                    match values {
+                        Some(values) => values.values()[i],
+                        None => Value::Null,
+                    },
+                    typed_values.values()[i],
+                    typed_values.column_type(),
+                )
+        },
+{
+    trusted_body!(arrow_batch::create_typed_variants(metadata, values, typed_values))
+}
+
+/// The variant with `typed_value`, or with `value` if that is NULL.
+pub open spec fn create_typed_variant(
+    metadata: Value,
+    value: Value,
+    typed_value: Value,
+    typed_as: Type,
+) -> Value {
+    if metadata is Null || typed_value is Null {
+        create_variant(metadata, value)
+    } else {
+        Value::Variant(variant_of_value(typed_value, typed_as))
+    }
+}
+
 /// The variant with these bytes, or NULL.
 pub open spec fn create_variant(metadata: Value, value: Value) -> Value {
     match (metadata, value) {
