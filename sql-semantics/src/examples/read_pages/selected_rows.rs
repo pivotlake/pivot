@@ -462,7 +462,7 @@ pub fn write_selected_rows<W: ColumnWriter>(
         proof {
             assert(first.has_same_page(page));
         }
-        let end = pick_next_rows(open, rows, start, picked, writer)?;
+        let end = pick_next_rows(allocator, open, rows, start, picked, writer)?;
         proof {
             assert(page.page() == first.page());
             assert(forall|column_type: Type, row: int| #[trigger]
@@ -614,6 +614,7 @@ fn go_to_row(open: &mut OpenPage, row: usize) -> (result: Result<(), UnaryError>
 /// Writes the selected rows from the one at `start` of them on that are at `picked`, without
 /// reading those between them. `open` is at the first of them, and has all of them.
 fn pick_next_rows<W: ColumnWriter>(
+    allocator: &mut SlabAllocator,
     open: &mut OpenPage,
     rows: SelectedRows<'_>,
     start: usize,
@@ -647,7 +648,7 @@ fn pick_next_rows<W: ColumnWriter>(
 {
     let ghost page = *open;
     let ghost before = *writer;
-    writer.pick_rows(open, picked)?;
+    writer.pick_rows(allocator, open, picked)?;
     proof {
         picked_rows_are_selected(*writer, before, *open, page, rows, start as int, picked@);
     }

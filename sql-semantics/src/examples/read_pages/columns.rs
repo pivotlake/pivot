@@ -136,13 +136,19 @@ pub trait ColumnWriter {
     fn can_pick_rows(&self, page: &OpenPage, picked: &[u32]) -> bool
         requires
             self.is_valid(),
+            page.is_valid(),
             0 < picked.len(),
             is_ascending(picked@),
     ;
 
-    /// Writes the rows of `page` that are at `picked` in the row group, without reading those
-    /// between them. The next row is the first of these. Fails if `can_pick_rows` is false.
-    fn pick_rows(&mut self, page: &mut OpenPage, picked: &[u32]) -> (result: Result<(), UnaryError>)
+    /// Writes the rows of `page` that are at `picked` in the row group, without going through blocks
+    /// of rows. The next row is the first of these. Fails if `can_pick_rows` is false.
+    fn pick_rows(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        page: &mut OpenPage,
+        picked: &[u32],
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_valid(),
             old(page).is_valid(),

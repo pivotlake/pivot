@@ -467,8 +467,74 @@ proof fn neighbors_are_picked<T, F: Fn(usize) -> T>(
 
 /// Adds the bits that `bytes` have for the rows at `picked`, where that of the first one is at
 /// `first_bit`.
-#[inline(never)]
 pub fn append_picked_bits(
+    bits: &mut BitmapBuilder,
+    bytes: &[u8],
+    first_bit: usize,
+    picked: &[u32],
+)
+    requires
+        0 < picked.len(),
+        is_ascending(picked@),
+        first_bit + (picked[picked.len() - 1] - picked[0]) < 8 * bytes.len(),
+        first_bit + (picked[picked.len() - 1] - picked[0]) <= usize::MAX,
+        old(bits).values().len() + picked.len() <= old(bits).capacity(),
+    ensures
+        final(bits).capacity() == old(bits).capacity(),
+        final(bits).values() == old(bits).values() + Seq::new(
+            picked.len() as nat,
+            |i: int| is_bit_set(bytes@, first_bit + (picked[i] - picked[0])),
+        ),
+{
+    let ghost before = bits.values();
+    let ghost wanted = |i: int| is_bit_set(bytes@, first_bit + (picked[i] - picked[0]));
+    let mut done = 0;
+    proof {
+        assert(before =~= before + Seq::new(0, wanted));
+    }
+    while done < picked.len()
+        invariant
+            done <= picked.len(),
+            is_ascending(picked@),
+            first_bit + (picked[picked.len() - 1] - picked[0]) < 8 * bytes.len(),
+            first_bit + (picked[picked.len() - 1] - picked[0]) <= usize::MAX,
+            bits.capacity() == old(bits).capacity(),
+            before.len() + picked.len() <= bits.capacity(),
+            wanted == |i: int| is_bit_set(bytes@, first_bit + (picked[i] - picked[0])),
+            bits.values() == before + Seq::new(done as nat, wanted),
+        decreases picked.len() - done,
+    {
+        let left = picked.len() - done;
+        let count = if left < BLOCK_LEN {
+            left
+        } else {
+            BLOCK_LEN
+        };
+        let next = slice_subrange(picked, done, done + count);
+        proof {
+            positions_are_apart(picked@, 0, done as int);
+            positions_are_apart(picked@, done as int, done + count - 1);
+            positions_are_apart(picked@, done + count - 1, picked.len() - 1);
+            assert(next[count - 1] == picked[done + count - 1]);
+        }
+        let start = first_bit + (picked[done] - picked[0]) as usize;
+        append_block_of_bits(bits, bytes, start, next);
+        proof {
+            assert forall|i: int| 0 <= i < count implies #[trigger] is_bit_set(
+                bytes@,
+                start + (next[i] - next[0]),
+            ) == wanted(done + i) by {
+                assert(next[i] == picked[done + i]);
+            }
+            assert(bits.values() =~= before + Seq::new((done + count) as nat, wanted));
+        }
+        done += count;
+    }
+}
+
+/// Does the same for at most `BLOCK_LEN` rows.
+#[inline(never)]
+fn append_block_of_bits(
     bits: &mut BitmapBuilder,
     bytes: &[u8],
     first_bit: usize,
@@ -478,8 +544,7 @@ pub fn append_picked_bits(
         0 < picked.len() <= BLOCK_LEN,
         is_ascending(picked@),
         first_bit + (picked[picked.len() - 1] - picked[0]) < 8 * bytes.len(),
-        first_bit + BLOCK_LEN <= usize::MAX,
-        picked[picked.len() - 1] - picked[0] < BLOCK_LEN,
+        first_bit + (picked[picked.len() - 1] - picked[0]) <= usize::MAX,
         old(bits).values().len() + picked.len() <= old(bits).capacity(),
     ensures
         final(bits).capacity() == old(bits).capacity(),
@@ -505,9 +570,8 @@ pub fn append_picked_bits(
             picked@ == rows,
             first == rows[0],
             is_ascending(rows),
-            rows[len - 1] - rows[0] < BLOCK_LEN,
             first_bit + (rows[len - 1] - rows[0]) < 8 * bytes.len(),
-            first_bit + BLOCK_LEN <= usize::MAX,
+            first_bit + (rows[len - 1] - rows[0]) <= usize::MAX,
             forall|i: int|
                 0 <= i < done ==> #[trigger] is_bit_set(packed@, i) == is_bit_set(
                     bytes@,
