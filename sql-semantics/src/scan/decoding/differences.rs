@@ -13,6 +13,8 @@ use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+#[cfg(verus_only)]
+use crate::scan::decoding::packed_numbers::numbers_without_bits_are_zeros;
 use crate::scan::decoding::packed_numbers::{GROUP_LEN, read_long_group, read_long_packed_number};
 use crate::scan::decoding::varints::{read_signed_varint, read_varint, skip_bytes};
 use crate::scan::delta_encoding::DeltaHeader;
@@ -1365,6 +1367,63 @@ fn read_groups<const WIDTH: u32, T: Copy, F: Fn(u64) -> T>(
     last
 }
 
+/// Does what `read_groups` does if all differences of the part are the same. The compiler can then
+/// find several numbers at once.
+fn read_equal_differences<T: Copy, F: Fn(u64) -> T>(
+    smallest: i64,
+    last: u64,
+    count: usize,
+    places: &mut [T],
+    convert: &F,
+    first_number: Ghost<int>,
+    all: Ghost<Seq<int>>,
+    start: Ghost<nat>,
+) -> (new_last: u64)
+    requires
+        count <= old(places).len(),
+        start@ + count <= all@.len(),
+        last == number_after(first_number@, all@, start@),
+        forall|i: int| 0 <= i < count ==> #[trigger] all@[start@ + i] == smallest,
+        forall|number: u64| #[trigger] convert.requires((number,)),
+    ensures
+        final(places).len() == old(places).len(),
+        new_last == number_after(first_number@, all@, (start@ + count) as nat),
+        forall|i: int|
+            0 <= i < count ==> convert.ensures(
+                (number_after(first_number@, all@, (start@ + i + 1) as nat),),
+                #[trigger] final(places)[i],
+            ),
+{
+    let smallest_bits = smallest as u64;
+    proof {
+        bits_of_signed(smallest);
+    }
+    let mut last = last;
+    let (places, _) = places.split_at_mut(count);
+    for i in 0..count
+        invariant
+            count == places.len(),
+            start@ + count <= all@.len(),
+            smallest_bits == bits_of(smallest as int),
+            last == number_after(first_number@, all@, (start@ + i) as nat),
+            forall|i: int| 0 <= i < count ==> #[trigger] all@[start@ + i] == smallest,
+            forall|number: u64| #[trigger] convert.requires((number,)),
+            forall|earlier: int|
+                0 <= earlier < i ==> convert.ensures(
+                    (number_after(first_number@, all@, (start@ + earlier + 1) as nat),),
+                    #[trigger] places[earlier],
+                ),
+    {
+        proof {
+            assert(all@[start@ + i] == smallest);
+            add_difference(first_number@, all@, (start@ + i) as nat, smallest, 0);
+        }
+        last = last.wrapping_add(smallest_bits);
+        places[i] = convert(last);
+    }
+    last
+}
+
 } // verus!
 
 macro_rules! read_groups_with_constant_width {
@@ -1409,6 +1468,21 @@ macro_rules! read_groups_with_constant_width {
                         #[trigger] final(places)[i],
                     ),
         {
+            if width == 0 {
+                proof {
+                    numbers_without_bits_are_zeros(part@);
+                }
+                return read_equal_differences(
+                    smallest,
+                    last,
+                    GROUP_LEN * group_count,
+                    places,
+                    convert,
+                    first_number,
+                    all,
+                    start,
+                );
+            }
             match width {
                 $($width => read_groups::<$width, T, F>(
                     part,
@@ -1442,6 +1516,6 @@ macro_rules! read_groups_with_constant_width {
 }
 
 read_groups_with_constant_width! {
-    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+    1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
     33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
 }

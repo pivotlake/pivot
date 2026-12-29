@@ -448,7 +448,7 @@ pub fn unpack_numbers(bytes: &[u8], width: u32, first: usize, numbers: &mut [u32
     }
 }
 
-proof fn numbers_without_bits_are_zeros(bytes: Seq<u8>)
+pub proof fn numbers_without_bits_are_zeros(bytes: Seq<u8>)
     ensures
         forall|i: int| #[trigger] packed_number(bytes, 0, i) == 0,
 {
