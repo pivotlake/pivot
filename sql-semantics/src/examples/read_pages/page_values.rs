@@ -34,6 +34,8 @@ use crate::scan::decoding::marks::append_booleans;
 use crate::scan::decoding::page_parts::find_boolean_runs;
 use crate::scan::decoding::pieces::{BytesToRead, Piece};
 use crate::scan::decoding::runs::RunReader;
+#[cfg(verus_only)]
+use crate::scan::decoding::signed_numbers::is_long_within;
 use crate::scan::decoding::signed_numbers::read_signed_number_at;
 use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
@@ -623,7 +625,7 @@ fn read_next_numbers<T: HeldNumber>(
                             stored@.1,
                         ),
                     { T::of_short(number as u32, stored) };
-                reader.read(BytesToRead::Split(values), places, convert, first)?;
+                let _size = reader.read(BytesToRead::Split(values), places, convert, first)?;
                 proof {
                     assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
                         value_of_page(values.bytes(), place.encoding(), stored_as, first@ + i),
@@ -631,7 +633,7 @@ fn read_next_numbers<T: HeldNumber>(
                         *column_type,
                     ) by {
                         let bytes = values.bytes();
-                        assert(is_converted(bytes, (first@ + i) as nat, places[i], convert));
+                        assert(is_converted(bytes, (first@ + i) as nat, places[i], _size, convert));
                     }
                 }
             } else if is_long && matches!(physical_type, PhysicalType::Int64) {
@@ -644,18 +646,24 @@ fn read_next_numbers<T: HeldNumber>(
                             held.held(),
                             stored@.1,
                         ),
+                        forall|size: u64| #[trigger]
+                            is_long_within(number as i64, size) ==> held.is_within(size),
                     { T::of_long(number, stored) };
-                reader.read(BytesToRead::Split(values), places, convert, first)?;
+                let size = reader.read(BytesToRead::Split(values), places, convert, first)?;
                 proof {
-                    assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
-                        value_of_page(values.bytes(), place.encoding(), stored_as, first@ + i),
-                        (#[trigger] places[i]).held(),
-                        *column_type,
-                    ) by {
+                    assert forall|i: int| 0 <= i < places.len() implies {
+                        &&& is_stored_as(
+                            value_of_page(values.bytes(), place.encoding(), stored_as, first@ + i),
+                            (#[trigger] places[i]).held(),
+                            *column_type,
+                        )
+                        &&& places[i].is_within(size)
+                    } by {
                         let bytes = values.bytes();
-                        assert(is_converted(bytes, (first@ + i) as nat, places[i], convert));
+                        assert(is_converted(bytes, (first@ + i) as nat, places[i], size, convert));
                     }
                 }
+                return Ok(size);
             } else {
                 return Err(create_error("a column has integers but another type"));
             }

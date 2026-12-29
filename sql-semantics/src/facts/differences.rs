@@ -76,6 +76,54 @@ pub proof fn bits_of_product(number: i64, count: u64)
     lemma_mul_mod_noop(number as u64 as int, count as int, modulus);
 }
 
+/// If each of `count` differences is `most` at the most, the number after them is not further away
+/// from the one before them than that.
+pub proof fn number_stays_close(
+    first_number: int,
+    all: Seq<int>,
+    start: nat,
+    count: nat,
+    near: int,
+    most: int,
+)
+    requires
+        start + count <= all.len(),
+        0 <= near,
+        0 <= most,
+        near + count * most <= i64::MAX,
+        -near - 1 <= number_after(first_number, all, start) as i64 <= near,
+        forall|i: int| 0 <= i < count ==> -most <= #[trigger] all[start + i] <= most,
+    ensures
+        ({
+            let limit = near + count * most;
+            -limit - 1 <= number_after(first_number, all, start + count) as i64 <= limit
+        }),
+    decreases count,
+{
+    if count > 0 {
+        let earlier = (count - 1) as nat;
+        assert(count * most == earlier * most + most) by (nonlinear_arith)
+            requires
+                count == earlier + 1,
+        ;
+        number_stays_close(first_number, all, start, earlier, near, most);
+        let before = number_after(first_number, all, start + earlier);
+        let difference = all[(start + earlier) as int];
+        let after = (before as i64 + difference) as i64;
+        add_to_bits(first_number + sum_of_first(all, start + earlier), difference);
+        bits_of_signed(before as i64);
+        add_to_bits(before as i64 as int, difference);
+        bits_of_signed(after);
+        assert((before as i64) as u64 == before) by (bit_vector);
+        assert((after as u64) as i64 == after) by (bit_vector);
+    } else {
+        assert(count * most == 0) by (nonlinear_arith)
+            requires
+                count == 0,
+        ;
+    }
+}
+
 /// The first `count` differences from the start of a part on, and where these end. `widths` are
 /// those of the parts that are left in the block.
 pub open spec fn differences_from_part(

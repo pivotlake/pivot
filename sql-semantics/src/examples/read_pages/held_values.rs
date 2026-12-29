@@ -19,6 +19,9 @@ use crate::pipeline::new_column::{has_mark, most_digits, values_or_nulls};
 use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
 use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret};
+use crate::scan::decoding::signed_numbers::add_long_to_size;
+#[cfg(verus_only)]
+use crate::scan::decoding::signed_numbers::is_long_within;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{value_of_32_bits, value_of_64_bits, value_of_digits};
 #[cfg(verus_only)]
@@ -148,6 +151,8 @@ pub trait HeldNumber: Copy + Sized {
             Self::is_long_in(stored@.0, stored@.1),
         ensures
             is_stored_as(value_of_long(bits, stored@.0, stored@.1), value.held(), stored@.1),
+            forall|size: u64|
+                is_long_within(bits as i64, size) ==> #[trigger] value.is_within(size),
     ;
 
     /// Whether a column of `column_type` is read as this type, and its values can be stored as the
@@ -433,6 +438,9 @@ impl HeldNumber for u64 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> u64 {
+        proof {
+            assert forall|size: u64| #[trigger] bits.is_within(size) by {}
+        }
         bits
     }
 
@@ -525,7 +533,12 @@ impl HeldNumber for i64 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> i64 {
-        bits as i64
+        let number = bits as i64;
+        proof {
+            assert forall|size: u64| is_long_within(number, size) implies #[trigger]
+                number.is_within(size) by {}
+        }
+        number
     }
 
     open spec fn are_digits_in(column_type: Type) -> bool {
@@ -628,36 +641,6 @@ impl HeldNumber for i64 {
     }
 }
 
-pub open spec fn is_long_within(number: i64, size: u64) -> bool {
-    -size - 1 <= number <= size
-}
-
-#[inline(always)]
-fn add_long_to_size(number: i64, size: u64) -> (larger: u64)
-    ensures
-        size <= larger,
-        is_long_within(number, larger),
-{
-    // This is the number itself, or how far it is below -1.
-    let own_size = (number ^ (number >> 63)) as u64;
-    let larger = size | own_size;
-    proof {
-        assert(size <= larger && own_size <= larger) by (bit_vector)
-            requires
-                larger == size | own_size,
-        ;
-        assert(number >= 0 ==> own_size == number) by (bit_vector)
-            requires
-                own_size == (number ^ (number >> 63)) as u64,
-        ;
-        assert(number < 0 ==> own_size == -1 - number) by (bit_vector)
-            requires
-                own_size == (number ^ (number >> 63)) as u64,
-        ;
-    }
-    larger
-}
-
 /// All values of a wide decimal are closer to zero than this. `None` if it has more digits than any
 /// can have.
 fn find_wide_limit(column_type: &Type) -> (limit: Option<i128>)
@@ -736,7 +719,17 @@ impl HeldNumber for i128 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> i128 {
-        bits as i64 as i128
+        let bits = bits as i64;
+        let number = bits as i128;
+        proof {
+            assert((bits as i128 >> 64) as i64 == if bits < 0 {
+                -1i64
+            } else {
+                0
+            }) by (bit_vector);
+            assert forall|size: u64| #[trigger] number.is_within(size) by {}
+        }
+        number
     }
 
     open spec fn are_digits_in(column_type: Type) -> bool {
@@ -936,7 +929,11 @@ impl HeldNumber for f64 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> f64 {
-        f64::from_bits(bits)
+        let number = f64::from_bits(bits);
+        proof {
+            assert forall|size: u64| #[trigger] number.is_within(size) by {}
+        }
+        number
     }
 
     open spec fn are_digits_in(column_type: Type) -> bool {
