@@ -31,6 +31,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | --- | --- | --- | --- | --- |
 | `evening_store_visits` | q96 | 0.85 s | 0.66 s | the same row; also for other arguments (0.78 s → 0.69 s) |
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
+| `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -59,3 +60,8 @@ Notes:
   sums, sorts the stores with a proved merge sort and sends the rows that the limit and offset
   leave. About 38% of its samples are in the function's loop over rows and about 62% in pivot's
   scan.
+- `catalog_shipping_delays` reads the four small tables into dense lookups first and publishes
+  the first and last ship date of the twelve months, so that the scan of the sales skips the row
+  groups of other dates. Each worker counts into six counters per group; one worker merges them,
+  and pivot's own operator sorts and limits. About 48% of its samples are in the function's loop
+  over rows and about 41% in pivot's scan.
