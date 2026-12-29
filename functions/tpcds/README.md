@@ -38,7 +38,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `weekly_store_sales_growth` | q59 | 12.16 s | 0.41 s | the same 100 rows in the same order; also for another month (12.10 s → 0.41 s), and for the first and the last year of sales |
 | `customers_growing_online` | q74 | 7.65 s | 0.15 s | the same 100 rows in the same order; also for another year (7.67 s → 0.15 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 3.61 s → 4.40 s |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.38 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
-| `customers_growing_on_web` | q11 | 14.65 s | 0.76 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
+| `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 0.73 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
@@ -132,6 +132,13 @@ Notes:
   base 16, lowest digit first, in the letters A to P); only the time depends on that, the answer
   is proved for any ids. The function before this one added up every sale of the two years in
   dense arrays and took 0.54 s.
+- `customers_growing_on_web` answers from the customers with the first ids in the same way.
+  Its plan adds up the sales of every year and only then keeps the two years of the query, so
+  the function also needs `answer_plan/two_years.rs`: the totals of the two years alone are the
+  totals that the plan keeps (`year_rows.rs` proves it for any customers, for the constants of
+  the query, which the function checks when it starts and fails on otherwise). The scans then
+  read only the sales of the first customers on the days of the two years. The function before
+  this one took 0.76 s.
 - `items_selling_below_average` reads the dates first and publishes the first and last date key
   of the twelve months, so that the scans of the sales skip the other row groups. The scanning
   workers split the rows by store into chunks of (item, price) entries of 8 bytes and send them to

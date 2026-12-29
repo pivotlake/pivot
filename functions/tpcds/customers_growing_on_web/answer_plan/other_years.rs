@@ -2,7 +2,7 @@
 //! it reads is the same when only the sales on the dates of those two years are added up, and
 //! the other proofs are about those sales.
 
-use super::growing_customers::{
+use super::customer_totals::{
     Sources, are_plan_constants, constants_fit, second_year, second_year_is_a_year_or_null,
     store_needed, store_needed_is, web_needed, web_needed_is, year_rows, year_rows_of_kinds,
 };
@@ -15,7 +15,7 @@ use super::year_rows::{
     all_seven_columns, has_type, is_year_row, rows_of_type, rows_of_type_for_both,
     total_becomes_year_row, type_last_columns, typed_columns,
 };
-use super::year_totals::{
+use super::totals_by_year::{
     by_customer_and_year, customer_sale_is_read, customer_sale_columns, customer_sale_values,
     grouped_values, has_customer_key, paid_sums, year_totals,
 };

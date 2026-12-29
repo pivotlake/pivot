@@ -14,7 +14,7 @@ use super::keyed_rows::{
 };
 use sql_semantics::facts::joined_rows::join;
 use super::row_facts::filter_both;
-use super::year_totals::{
+use super::totals_by_year::{
     are_customers, are_sales, customer_of, grouped_values, has_year_total, key_count, sales_of,
     total_of, year_total_of, year_totals, year_totals_by_key,
 };

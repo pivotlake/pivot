@@ -10,7 +10,7 @@ use super::conditions::{
 };
 use super::date_bounds::is_on_one_of;
 use super::row_facts::find_rows_of_pair;
-use super::year_totals::are_sales;
+use super::totals_by_year::are_sales;
 use sql_semantics::facts::joined_rows::{
     have_a_match, join, join_both_left, join_two_rows, nothing_matches, product_with_nothing,
 };

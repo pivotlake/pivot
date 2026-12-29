@@ -16,7 +16,7 @@ use super::year_rows::{
     rows_of_type_by_key, second_year_conditions_are, seven_columns_are_the_row, starts_with_code,
     year_row_of,
 };
-use super::year_totals::{
+use super::totals_by_year::{
     are_customers, are_sales, customer_is_alone, customer_of, has_customer, has_year_total,
     key_count, sales_of, total_of, year_totals,
 };

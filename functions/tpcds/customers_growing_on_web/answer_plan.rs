@@ -1,350 +1,775 @@
-//! The chain that runs in place of the plan. The plan adds up the sales of every year and then
-//! reads the totals of two years; here only the sales of those two years are read. Once all dates
-//! are read, every worker reads the sales of both kinds in the row groups that can have a date of
-//! the two years, and sends those of the two years to the worker that has their customer. Once
-//! all customers are read, each worker sums up the list prices less the discounts of its
-//! customers in each year, and sends the customers that the plan returns. A sort then keeps the
-//! first of them. The plan reads the customers once for each kind of sale; they are one table,
-//! which is read once here.
+//! The chain that runs in place of the plan. The query returns the first hundred growing
+//! customers by id, so the plan is first run for the customers with the first ids alone: its
+//! scans of the sales only send the sales to the customers that they are given. If enough of
+//! these customers are growing, they are the answer. If not, the plan runs for all customers.
 
-mod chain_facts;
-mod checked_customers;
+mod kit_bound;
+mod kit_compute;
+mod kit_conditions;
+mod kit_distinct_keys;
+mod kit_expression;
+mod kit_fail;
+mod kit_filter;
+mod kit_group;
+mod kit_group_columns;
+mod kit_group_keys;
+mod kit_join;
+mod kit_join_conditions;
+mod kit_join_order;
+mod kit_join_sides;
+mod kit_joined_keys;
+mod kit_lost_rows;
+mod kit_order;
+mod kit_pick;
+mod kit_rows;
+mod kit_scalar;
+mod kit_scan;
+mod kit_share;
+mod kit_union;
+mod kit_value;
+mod page_column_rows;
+mod page_differences;
+mod page_key_chains;
+mod page_key_rows;
+mod page_key_tables;
+mod page_level_counts;
+mod page_levels;
+mod page_prune_row_groups;
+mod page_ranges;
+mod page_requested_ranges;
+mod page_runs;
+mod page_select_for_plan;
+mod page_select_requested;
+mod page_select_rows;
+mod page_sparse_keys;
+mod plan_parts;
 mod conditions;
 mod customer_codes;
-mod date_bounds;
-mod growing_customers;
-mod keyed_rows;
-mod known_customers;
-mod other_years;
-mod pick_customers;
-mod picked_keys;
-mod picked_rows;
-mod plan_shape;
-mod plan_values;
-mod routed_sales;
 mod row_facts;
+mod keyed_rows;
+mod date_bounds;
+mod totals_by_year;
 mod sale_rows;
-mod sales_chunks;
-mod scan_sales;
-mod scanned_rows;
-mod send_sales;
-mod sent_sales;
-mod worker_keys;
-mod year_lookup;
 mod year_rows;
-mod year_sums;
-mod year_totals;
+mod customer_totals;
+mod other_years;
+mod two_years;
+mod sale_totals;
+mod growing;
+mod group_lost_rows;
+mod column_values;
+mod lost_by_column;
+mod later_ids;
+mod first_rows;
+mod fallback_gate;
+mod found_answer;
 
-use crate::answer_plan::chain_facts::items_of_two_chains_are_alike;
-use crate::answer_plan::date_bounds::{DateBounds, is_at_least_all, is_at_most_all};
-use crate::answer_plan::checked_customers::key_and_code;
-use crate::answer_plan::growing_customers::{are_plan_constants, constants_fit};
-use crate::answer_plan::pick_customers::{
-    PickCustomers, are_customers_of, name_types, pick_customers_is_proved, picks_customers,
-    plan_years, store_customer_types,
+use self::column_values::{all_are_wide, all_have, projected_are_wide, projected_have};
+use self::fallback_gate::{
+    count_first_rows, count_of, create_gate, gate_for, has_mark_of_gate, let_through_gate,
+    mark_types, rows_through_gate, with_mark,
 };
-use crate::answer_plan::known_customers::customers_of_width;
-use crate::answer_plan::other_years::year_rows_need_two_years;
-use crate::answer_plan::picked_rows::{
-    chunks_of_both_kinds_are_all_sales, picking, workers_pick_the_growing_customers,
+use self::found_answer::{
+    customers_to_read_again, eight_columns, growing_among, have_text_names, rows_to_sort,
+    sorted_answers_are_right,
 };
-use crate::answer_plan::plan_shape::{
-    by_names, code_columns, customer_columns, customers_of_tables, date_columns,
-    first_rows_are_an_answer, plan_returns_the_growing_customers, plan_sources,
-    sources_of_tables, store_sale_columns, web_sale_columns,
+use self::growing::{name_types, pick_growing_customers};
+use self::customer_totals::{are_plan_constants, constants_fit};
+use self::two_years::{are_read_rows_typed, check_constants_fit, two_years_are_enough};
+use self::kit_filter::keep_rows;
+use self::kit_share::{run_with_source, share_rows};
+use self::kit_value::ExecValue;
+use self::later_ids::{first_customers, is_text_or_null, is_within};
+use self::kit_expression::{
+    ExecExpression, and, column, compare, constant, expression_views, or, read_constant, text,
 };
-use crate::answer_plan::plan_values::{
-    PlanValues, accepted_constants_are_plan_constants, find_years,
+use self::kit_fail::fail_plan;
+use self::kit_order::{sort_and_limit_rows, sort_keys};
+use self::kit_pick::pick_columns_of;
+use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
+use self::kit_scan::scan_rows;
+use self::kit_union::unite_rows;
+use self::kit_value::{read_count_constant, read_int32_constant};
+use self::plan_parts::{
+    all_customers, by_names, customer_columns, first_by_names, first_growing_customers,
+    four_columns, growing_customers, key_and_year, seven_columns, store_kind, web_kind,
+    year_totals, year_totals_of_two_years,
 };
-use crate::answer_plan::row_facts::project_twice;
-use crate::answer_plan::sale_rows::{
-    are_date_rows, are_sale_rows, date_types, dates_in_years, is_date_row, is_sale_row,
-    sale_types, sales_in_years, sales_of_two_years_are_sales, sales_on_other_dates_do_not_matter,
-};
-use crate::answer_plan::scan_sales::scan_sales_on_dates;
-use crate::answer_plan::sales_chunks::SalesChunk;
-use crate::answer_plan::scanned_rows::{has_rows_of, scanned_rows_are_read_rows};
-use crate::answer_plan::send_sales::{SendSales, send_sales_is_proved, sends_sales, year_values};
-use crate::answer_plan::sent_sales::{
-    are_chunks_of_kind, is_chunk_of, sending, sent_chunks_are_right, sent_chunks_are_the_sales,
-};
-use crate::answer_plan::year_lookup::{are_dates_of, are_years_of};
+use self::sale_totals::{add_to_first_year, customer_types, kind_of, read_year_totals, total_types};
 use crate::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_answers, table_count,
 };
-use sql_semantics::examples::partial_results::received_rows_were_scanned;
-use sql_semantics::examples::scan_table::{a_scan_is_a_projection, rows_with_columns, scan_table};
-use sql_semantics::facts::arrivals::{
-    a_list_is_part_of_all, each_item_is_in_a_list, received_batches_have_types, rows_in,
-};
-use sql_semantics::facts::row_bags::{
-    fewer_items_have_fewer_rows, rows_of_items, same_rows_of_each,
-};
-use sql_semantics::pipeline::batch::{Batch, pick_columns};
-use sql_semantics::pipeline::chain::{
-    BoxedChain, Chain, can_send_each, chains_of, have_types, operator_can_send,
-    operators_can_send, sends_types, worker_count,
-};
-use sql_semantics::pipeline::chain_after::{
-    AllSent, can_be_all_sent, chain_after, creates_after, is_before_start,
-};
-use sql_semantics::pipeline::channels::{
-    Channels, WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker,
-};
-use sql_semantics::pipeline::column_value::{ColumnValue, value_or_null};
-use sql_semantics::pipeline::slots::create_boundary_slot;
-use sql_semantics::pipeline::operator::{OperatorDefinition, Taken, UnarySpec};
-use sql_semantics::pipeline::sort::{can_be_sorted, sort_all, sort_key};
-use sql_semantics::query::{
-    arrive_in_order, is_an_answer, rows_of_tables, rows_of_workers, table_rows,
-};
-use sql_semantics::scan::parquet_table::Table;
-use sql_semantics::sql::expression::Expression;
-use sql_semantics::sql::function::PivotFunction;
-use sql_semantics::sql::operator::{evaluate_each, project, read_columns};
-use sql_semantics::sql::order::limit;
-use sql_semantics::sql::value::{Row, Rows, Value};
 use arrow_array::RecordBatch;
-use dispatch::{
-    DataFlowDispatcher, OrderBy, RecordBatchOperatorSpec, return_to_worker_mpsc, stealable_fifo,
-};
+use dispatch::{DataFlowDispatcher, OrderBy, RecordBatchOperatorSpec, UnaryError};
 use parquet_engine::ParquetTable;
 use planner::types::Type;
+use sql_semantics::facts::projected_rows::projected_row_has_a_source;
+use sql_semantics::pipeline::batch::{Batch, pick_columns};
+use sql_semantics::pipeline::chain::{BoxedChain, Chain, worker_count};
+use sql_semantics::facts::table_rows::each_row_is_in_a_row_group;
+use sql_semantics::query::{arrive_in_order, is_an_answer, rows_of_tables, table_rows};
+use sql_semantics::scan::parquet_table::Table;
+use sql_semantics::sql::expression::CompareType;
+use sql_semantics::sql::function::PivotFunction;
+use sql_semantics::sql::join::product;
+use sql_semantics::sql::operator::{evaluate_each, filter, project, read_columns, union_all};
+use self::sale_rows::{is_date_row, is_sale_row};
+use sql_semantics::sql::order::{limit, project_in_order, sort};
+use sql_semantics::sql::value::{Row, Rows, Value};
 use std::sync::Arc;
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
 
-broadcast use {
-    vstd::multiset::group_multiset_axioms,
-    vstd::seq_lib::group_to_multiset_ensures,
-    sql_semantics::pipeline::sources::an_array_has_its_items,
-};
-
-/// Creates the operator that sends the sales of one kind, once the dates are there.
-fn send_sales_with_dates(
-    years: Option<(i32, i32)>,
-    kind: usize,
-    worker_count: usize,
-    bounds: DateBounds,
-    all_dates: Ghost<Rows>,
-    first_year: Ghost<Value>,
-    step: Ghost<Value>,
-) -> (create: impl FnOnce(AllSent<RecordBatch>) -> SendSales)
-    requires
-        worker_count > 0,
-        are_years_of(years, first_year@, step@),
-        bounds.are_of(dates_in_years(all_dates@, first_year@, step@)),
-    ensures
-        forall|date_batches: AllSent<RecordBatch>|
-            are_dates_of(date_batches@, all_dates@) ==> #[trigger] creates_after(
-                create,
-                date_batches,
-                sends_sales(
-                    dates_in_years(all_dates@, first_year@, step@),
-                    year_values(first_year@, step@),
-                    kind as int,
-                    worker_count as int,
-                ),
-            ),
-{
-    move |date_batches: AllSent<RecordBatch>| -> (operator: SendSales)
-        requires
-            worker_count > 0,
-            are_dates_of(date_batches@, all_dates@),
-            are_years_of(years, first_year@, step@),
-            bounds.are_of(dates_in_years(all_dates@, first_year@, step@)),
-        ensures
-            operator.invariant(),
-            operator.definition() == sends_sales(
-                dates_in_years(all_dates@, first_year@, step@),
-                year_values(first_year@, step@),
-                kind as int,
-                worker_count as int,
-            ),
-            operator.history() == Seq::<Taken<RecordBatch, SalesChunk>>::empty(),
-        {
-            SendSales::create(
-                date_batches,
-                years,
-                kind,
-                worker_count,
-                bounds,
-                all_dates,
-                first_year,
-                step,
-            )
-        }
-}
-
-/// Creates the operator that picks the customers of a worker, once all customers are there.
-fn pick_customers_of_worker(
-    values: PlanValues,
-    worker: usize,
-    worker_count: usize,
-    store_customers: Ghost<Rows>,
-    web_customers: Ghost<Rows>,
-    constants: Ghost<Row>,
-) -> (create: impl FnOnce(AllSent<RecordBatch>) -> PickCustomers)
-    requires
-        worker < worker_count,
-        values.is_right(constants@),
-        are_plan_constants(constants@),
-    ensures
-        forall|customer_batches: AllSent<RecordBatch>|
-            are_customers_of(customer_batches@, store_customers@, web_customers@)
-                ==> #[trigger] creates_after(
-                create,
-                customer_batches,
-                picks_customers(
-                    store_customers@,
-                    web_customers@,
-                    constants@,
-                    worker as int,
-                    worker_count as int,
-                ),
-            ),
-{
-    move |customer_batches: AllSent<RecordBatch>| -> (operator: PickCustomers)
-        requires
-            worker < worker_count,
-            values.is_right(constants@),
-            are_plan_constants(constants@),
-            are_customers_of(customer_batches@, store_customers@, web_customers@),
-        ensures
-            operator.invariant(),
-            operator.definition() == picks_customers(
-                store_customers@,
-                web_customers@,
-                constants@,
-                worker as int,
-                worker_count as int,
-            ),
-            operator.history() == Seq::<Taken<SalesChunk, RecordBatch>>::empty(),
-        {
-            PickCustomers::create(
-                customer_batches,
-                values,
-                worker,
-                worker_count,
-                store_customers,
-                web_customers,
-                constants,
-            )
-        }
-}
-
-/// Everything that the scan of the dates sent is all dates.
-proof fn all_dates_are_sent(
-    scan: BoxedChain<RecordBatch>,
-    date_batches: Seq<RecordBatch>,
-    dates: Rows,
+/// The plan is the first growing customers.
+proof fn plan_is_first_growing_customers(
+    tables: Seq<Rows>,
+    constants: Row,
+    functions: Seq<PivotFunction>,
 )
-    requires
-        can_be_all_sent(scan, date_batches),
-        sends_types(scan, date_types()),
-        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            scan.can_send(sent, true) ==> rows_of_items(sent.flatten_alt(), rows_in()) == dates,
-        are_date_rows(dates),
     ensures
-        are_dates_of(date_batches, dates),
+        plan_answers(tables, constants, functions) == first_growing_customers(tables, constants),
 {
-    let sent = choose|sent: Seq<Seq<RecordBatch>>|
-        {
-            &&& sent.len() == scan.worker_count()
-            &&& #[trigger] scan.can_send(sent, true)
-            &&& date_batches.to_multiset() == sent.flatten_alt().to_multiset()
-        };
-    let all = sent.flatten_alt();
-    assert(have_types(sent, date_types()));
-    assert forall|b: int| 0 <= b < date_batches.len() implies (
-    #[trigger] date_batches[b]).column_types() == date_types() by {
-        let batch = date_batches[b];
-        assert(date_batches.to_multiset().contains(batch));
-        assert(all.to_multiset().contains(batch));
-        each_item_is_in_a_list(sent, all.index_of(batch));
-    }
-    fewer_items_have_fewer_rows(date_batches, all, rows_in());
-    fewer_items_have_fewer_rows(all, date_batches, rows_in());
-    assert(rows_of_items(date_batches, rows_in()) =~= rows_of_items(all, rows_in()));
 }
 
-/// Everything that the scan of the customers sent is all customers with all that is read of
-/// them, and the customers of the other kind of sale are what is read of their key and code.
-proof fn all_customers_are_sent(
-    scan: BoxedChain<RecordBatch>,
-    batches: Seq<RecordBatch>,
-    store_customers: Rows,
-    web_customers: Rows,
-)
+/// Which year totals of the sales in stores are needed at all.
+fn want_store_totals(constants: &RecordBatch) -> (result: Result<ExecExpression, UnaryError>)
     requires
-        can_be_all_sent(scan, batches),
-        sends_types(scan, store_customer_types()),
-        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            scan.can_send(sent, true) ==> rows_of_items(sent.flatten_alt(), rows_in())
-                == store_customers,
-        web_customers == project(store_customers, key_and_code()),
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
     ensures
-        are_customers_of(batches, store_customers, web_customers),
+        result matches Ok(wanted) ==> wanted@ == store_kind(constants.rows()[0]).wanted,
 {
-    let sent = choose|sent: Seq<Seq<RecordBatch>>|
-        {
-            &&& sent.len() == scan.worker_count()
-            &&& #[trigger] scan.can_send(sent, true)
-            &&& batches.to_multiset() == sent.flatten_alt().to_multiset()
-        };
-    let all = sent.flatten_alt();
-    assert(have_types(sent, store_customer_types()));
-    assert forall|b: int| 0 <= b < batches.len() implies (#[trigger] batches[b]).column_types()
-        == store_customer_types() by {
-        let batch = batches[b];
-        assert(batches.to_multiset().contains(batch));
-        assert(all.to_multiset().contains(batch));
-        each_item_is_in_a_list(sent, all.index_of(batch));
-    }
-    fewer_items_have_fewer_rows(batches, all, rows_in());
-    fewer_items_have_fewer_rows(all, batches, rows_in());
-    assert(rows_of_items(batches, rows_in()) =~= rows_of_items(all, rows_in()));
-    assert(store_customer_types().len() == 8);
-    same_rows_of_each(batches, customers_of_width(8), batches, rows_in());
+    let ghost plan = store_kind(constants.rows()[0]).wanted->Or_0;
+    let decimal = Type::Decimal { precision: 38, scale: 2 };
+    let first = vec![
+        compare(column(4), CompareType::Equal, constant(read_int32_constant(constants, 0))),
+        compare(column(5), CompareType::Greater, read_constant(constants, 3, &decimal)?),
+        compare(column(6), CompareType::Equal, read_constant(constants, 4, &Type::Utf8)?),
+    ];
+    assert(expression_views(first@) =~= plan[0]->And_0);
+    let second = vec![
+        compare(column(4), CompareType::Equal, add_to_first_year(constants, 5)),
+        compare(column(6), CompareType::Equal, read_constant(constants, 6, &Type::Utf8)?),
+    ];
+    assert(expression_views(second@) =~= plan[1]->And_0);
+    let third = vec![
+        compare(column(4), CompareType::Equal, constant(read_int32_constant(constants, 0))),
+        compare(column(5), CompareType::Greater, read_constant(constants, 7, &decimal)?),
+        compare(column(6), CompareType::Equal, read_constant(constants, 8, &Type::Utf8)?),
+    ];
+    assert(expression_views(third@) =~= plan[2]->And_0);
+    let fourth = vec![
+        compare(column(4), CompareType::Equal, add_to_first_year(constants, 9)),
+        compare(column(6), CompareType::Equal, read_constant(constants, 10, &Type::Utf8)?),
+    ];
+    assert(expression_views(fourth@) =~= plan[3]->And_0);
+    let any = vec![and(first), and(second), and(third), and(fourth)];
+    assert(expression_views(any@) =~= plan);
+    Ok(or(any))
 }
 
-/// The key and the code of the customers are what is read of them with more columns.
-proof fn codes_are_read_of_customers(table: Seq<Seq<Row>>)
+/// Which year totals of the sales on the web are needed at all.
+fn want_web_totals(constants: &RecordBatch) -> (result: Result<ExecExpression, UnaryError>)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
     ensures
-        rows_with_columns(table, code_columns()) == project(
-            rows_with_columns(table, customer_columns()),
-            key_and_code(),
+        result matches Ok(wanted) ==> wanted@ == web_kind(constants.rows()[0]).wanted,
+{
+    let ghost plan = web_kind(constants.rows()[0]).wanted->Or_0;
+    let decimal = Type::Decimal { precision: 38, scale: 2 };
+    let first = vec![
+        compare(column(4), CompareType::Equal, add_to_first_year(constants, 13)),
+        compare(column(6), CompareType::Equal, read_constant(constants, 14, &Type::Utf8)?),
+    ];
+    assert(expression_views(first@) =~= plan[0]->And_0);
+    let second = vec![
+        compare(column(4), CompareType::Equal, constant(read_int32_constant(constants, 0))),
+        compare(column(5), CompareType::Greater, read_constant(constants, 15, &decimal)?),
+        compare(column(6), CompareType::Equal, read_constant(constants, 16, &Type::Utf8)?),
+    ];
+    assert(expression_views(second@) =~= plan[1]->And_0);
+    let third = vec![
+        compare(column(4), CompareType::Equal, add_to_first_year(constants, 17)),
+        compare(column(6), CompareType::Equal, read_constant(constants, 18, &Type::Utf8)?),
+    ];
+    assert(expression_views(third@) =~= plan[2]->And_0);
+    let any = vec![and(first), and(second), and(third)];
+    assert(expression_views(any@) =~= plan);
+    Ok(or(any))
+}
+
+/// The key, the id, the names and four more columns of all customers of the table with number
+/// `table`.
+fn read_customers(dispatcher: &DataFlowDispatcher, tables: &[Arc<ParquetTable>], table: usize) -> (customers:
+    RecordBatchOperatorSpec)
+    requires
+        tables.len() == table_count(),
+        table == 0 || table == 3,
+        accepts_table_types(table as int, tables[table as int].column_types()),
+    ensures
+        customers.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            customers,
+            all_customers(rows_of_tables(tables@), table as int),
+            customer_types(),
         ),
 {
-    let all = table_rows(table);
-    let (wide, narrow) = (read_columns(customer_columns()), read_columns(code_columns()));
-    a_scan_is_a_projection(table, code_columns());
-    a_scan_is_a_projection(table, customer_columns());
-    assert(narrow =~= seq![Expression::Column(0), Expression::Column(1)]);
-    assert(wide =~= seq![
-        Expression::Column(0),
-        Expression::Column(1),
-        Expression::Column(8),
-        Expression::Column(9),
-        Expression::Column(10),
-        Expression::Column(14),
-        Expression::Column(15),
-        Expression::Column(16),
-    ]);
-    assert forall|row: Row| #[trigger] all.count(row) > 0 implies evaluate_each(
-        key_and_code(),
-        evaluate_each(wide, row),
-    ) == evaluate_each(narrow, row) by {
-        let read = evaluate_each(wide, row);
-        assert(read[0] == row[0] && read[1] == row[1]);
-        assert(evaluate_each(key_and_code(), read) =~= evaluate_each(narrow, row));
+    let ghost all_tables = rows_of_tables(tables@);
+    assert(all_tables[table as int] == table_rows(tables[table as int].rows_by_row_group()));
+    let columns = vec![0, 1, 8, 9, 10, 14, 15, 16];
+    proof {
+        assert(read_columns(columns@) =~= customer_columns());
+        assert(pick_columns(tables[table as int].column_types(), columns@) =~= customer_types());
     }
-    project_twice(all, wide, key_and_code(), narrow);
+    scan_rows(dispatcher, &tables[table], columns)
 }
 
-/// Returns rows that the plan may return, in an order that it may return them in.
+/// The customers whose web total grew more, from customers that are given as chains.
+fn find_growing_customers(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    tables: &[Arc<ParquetTable>],
+    store_customers: RecordBatchOperatorSpec,
+    web_customers: RecordBatchOperatorSpec,
+    Ghost(store_rows): Ghost<Rows>,
+    Ghost(web_rows): Ghost<Rows>,
+) -> (result: Result<RecordBatchOperatorSpec, UnaryError>)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        tables.len() == table_count(),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
+        store_customers.worker_count() == worker_count(*dispatcher),
+        web_customers.worker_count() == worker_count(*dispatcher),
+        sends_exactly(store_customers, store_rows, customer_types()),
+        sends_exactly(web_customers, web_rows, customer_types()),
+        forall|customer: Row| #[trigger] store_rows.count(customer) > 0 ==> customer.len() == 8,
+        forall|customer: Row| #[trigger] web_rows.count(customer) > 0 ==> customer.len() == 8,
+        are_plan_constants(constants.rows()[0]),
+        constants_fit(constants.rows()[0]),
+        are_read_rows_typed(rows_of_tables(tables@), constants.rows()[0]),
+    ensures
+        result matches Ok(growing) ==> {
+            &&& growing.worker_count() == worker_count(*dispatcher)
+            &&& sends_exactly(
+                growing,
+                growing_customers(
+                    year_totals(
+                        store_rows,
+                        web_rows,
+                        rows_of_tables(tables@),
+                        constants.rows()[0],
+                    ),
+                    constants.rows()[0],
+                ),
+                name_types(),
+            )
+        },
+{
+    let ghost all_tables = rows_of_tables(tables@);
+    let ghost given = constants.rows()[0];
+    let wanted = want_store_totals(constants)?;
+    let store_totals = read_year_totals(
+        dispatcher,
+        constants,
+        tables,
+        0,
+        store_customers,
+        wanted,
+        Ghost(store_rows),
+    )?;
+    let wanted = want_web_totals(constants)?;
+    let web_totals = read_year_totals(
+        dispatcher,
+        constants,
+        tables,
+        1,
+        web_customers,
+        wanted,
+        Ghost(web_rows),
+    )?;
+    let types = vec![
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Int32,
+        Type::Decimal { precision: 38, scale: 2 },
+        Type::Utf8,
+    ];
+    assert(types@ =~= total_types());
+    assert(kind_of(0, given) == store_kind(given) && kind_of(1, given) == web_kind(given));
+    let both = unite_rows(store_totals, web_totals, &types);
+    let columns = vec![0, 1, 2, 3, 4, 5, 6];
+    proof {
+        assert(read_columns(columns@) =~= seven_columns());
+        assert(pick_columns(types@, columns@) =~= types@);
+    }
+    let once = pick_columns_of(both, columns, Ghost(types@));
+    let columns = vec![0, 1, 2, 3, 4, 5, 6];
+    proof {
+        assert(read_columns(columns@) =~= seven_columns());
+    }
+    let totals = pick_columns_of(once, columns, Ghost(types@));
+    let ghost total_rows = year_totals(store_rows, web_rows, all_tables, given);
+    assert(sends_exactly(
+        totals,
+        year_totals_of_two_years(store_rows, web_rows, all_tables, given),
+        total_types(),
+    ));
+    proof {
+        two_years_are_enough(store_rows, web_rows, all_tables, given);
+    }
+    assert(sends_exactly(totals, total_rows, total_types()));
+    pick_growing_customers(constants, totals, Ghost(total_rows))
+}
+
+/// The customers have eight columns, and their ids, names and flags are texts or NULL.
+proof fn customers_have_text_names(tables: &[Arc<ParquetTable>])
+    requires
+        tables.len() == table_count(),
+        forall|table: int, row_group: int, row: int|
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
+                table,
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
+            ),
+    ensures
+        have_text_names(all_customers(rows_of_tables(tables@), 0)),
+        all_are_wide(all_customers(rows_of_tables(tables@), 0), 8),
+{
+    let table = tables[0].rows_by_row_group();
+    let rows = rows_of_tables(tables@)[0];
+    assert(rows == table_rows(table));
+    let read = seq![1int, 8, 9, 10];
+    assert forall|column: int| 0 <= column < 4 implies #[trigger] all_have(
+        all_customers(rows_of_tables(tables@), 0),
+        column + 1,
+        is_text_or_null(),
+    ) by {
+        let source = read[column];
+        let holds = |row: Row| source < row.len() && is_text_or_null()(row[source]);
+        assert forall|row_group: int, i: int|
+            0 <= row_group < table.len() && 0 <= i < table[row_group].len() implies holds(
+            #[trigger] table[row_group][i],
+        ) by {
+            assert(accepts_row(0, tables[0].rows_by_row_group()[row_group][i]));
+        }
+        each_row_is_in_a_row_group(table, holds);
+        assert(all_have(rows, source, is_text_or_null()));
+        assert(customer_columns()[column + 1] == self::plan_parts::c(source));
+        projected_have(rows, customer_columns(), source, column + 1, is_text_or_null());
+    }
+    projected_are_wide(rows, customer_columns());
+}
+
+/// The sales and the days that the plan reads have the values of their types.
+proof fn read_rows_are_typed(tables: &[Arc<ParquetTable>], constants: Row)
+    requires
+        tables.len() == table_count(),
+        forall|table: int, row_group: int, row: int|
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
+                table,
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
+            ),
+    ensures
+        are_read_rows_typed(rows_of_tables(tables@), constants),
+{
+    let all_tables = rows_of_tables(tables@);
+    assert forall|table: int, row: Row|
+        0 <= table < 6 && #[trigger] all_tables[table].count(row) > 0 implies accepts_row(
+        table,
+        row,
+    ) by {
+        let row_groups = tables[table].rows_by_row_group();
+        let holds = |row: Row| accepts_row(table, row);
+        assert forall|row_group: int, i: int|
+            0 <= row_group < row_groups.len() && 0 <= i < row_groups[row_group].len() implies holds(
+            #[trigger] row_groups[row_group][i],
+        ) by {
+            assert(accepts_row(table, tables[table].rows_by_row_group()[row_group][i]));
+        }
+        each_row_is_in_a_row_group(row_groups, holds);
+        assert(all_tables[table] == table_rows(row_groups));
+    }
+    let (store, web) = (store_kind(constants), web_kind(constants));
+    assert forall|row: Row| #[trigger]
+        project(all_tables[1], store.sale_columns).count(row) > 0 implies is_sale_row(row) by {
+        projected_row_has_a_source(all_tables[1], store.sale_columns, row);
+        let source = choose|source: Row| #[trigger]
+            all_tables[1].count(source) > 0 && evaluate_each(store.sale_columns, source) == row;
+        assert(accepts_row(1, source));
+        assert(row[0] == source[3] && row[1] == source[0] && row[2] == source[17] && row[3]
+            == source[14]);
+    }
+    assert forall|row: Row| #[trigger]
+        project(all_tables[4], web.sale_columns).count(row) > 0 implies is_sale_row(row) by {
+        projected_row_has_a_source(all_tables[4], web.sale_columns, row);
+        let source = choose|source: Row| #[trigger]
+            all_tables[4].count(source) > 0 && evaluate_each(web.sale_columns, source) == row;
+        assert(accepts_row(4, source));
+        assert(row[0] == source[4] && row[1] == source[0] && row[2] == source[25] && row[3]
+            == source[22]);
+    }
+    assert forall|row: Row| #[trigger]
+        project(all_tables[2], key_and_year()).count(row) > 0 implies is_date_row(row) by {
+        projected_row_has_a_source(all_tables[2], key_and_year(), row);
+        let source = choose|source: Row| #[trigger]
+            all_tables[2].count(source) > 0 && evaluate_each(key_and_year(), source) == row;
+        assert(accepts_row(2, source));
+        assert(row[0] == source[0] && row[1] == source[6]);
+    }
+    assert forall|row: Row| #[trigger]
+        project(all_tables[5], key_and_year()).count(row) > 0 implies is_date_row(row) by {
+        projected_row_has_a_source(all_tables[5], key_and_year(), row);
+        let source = choose|source: Row| #[trigger]
+            all_tables[5].count(source) > 0 && evaluate_each(key_and_year(), source) == row;
+        assert(accepts_row(5, source));
+        assert(row[0] == source[0] && row[1] == source[6]);
+    }
+}
+
+/// The customers that pass a filter still have eight columns, and so have those that went
+/// through a gate.
+proof fn fewer_customers_are_wide(customers: Rows, bound: Seq<u8>, gate: Rows)
+    requires
+        all_are_wide(customers, 8),
+    ensures
+        all_are_wide(first_customers(customers, bound), 8),
+        all_are_wide(rows_through_gate(customers, eight_columns(), gate), 8),
+{
+    broadcast use vstd::multiset::group_multiset_axioms;
+
+    assert forall|row: Row| #[trigger]
+        first_customers(customers, bound).count(row) > 0 implies row.len() == 8 by {
+        assert(customers.count(row) > 0);
+    }
+    projected_are_wide(
+        filter(
+            product(project(customers, with_mark(eight_columns())), gate),
+            has_mark_of_gate(8),
+        ),
+        eight_columns(),
+    );
+}
+
+/// A copy of some bytes.
+fn copy_bytes(bytes: &Vec<u8>) -> (copy: Vec<u8>)
+    ensures
+        copy@ == bytes@,
+{
+    let mut copy: Vec<u8> = Vec::new();
+    for i in 0..bytes.len()
+        invariant
+            copy@ == bytes@.take(i as int),
+    {
+        copy.push(bytes[i]);
+        assert(bytes@.take(i + 1) =~= bytes@.take(i as int).push(bytes@[i as int]));
+    }
+    assert(bytes@.take(bytes.len() as int) =~= bytes@);
+    copy
+}
+
+/// The id that the plan is first run up to, for a table of customers with this many row
+/// groups. Any text is right here: the choice only decides how much is read.
+///
+/// The ids of the data that this function was written for are eight `A`s and then the key of
+/// the customer in base 16, with the letters `A` to `P` as digits and the lowest digit first.
+/// So the customers with the first ids are those whose keys end in the most zeros, and the bound
+/// is chosen for about two thousand of them: several times as many as have to grow more on the
+/// web for the query to return its hundred rows.
+fn pick_bound(row_group_count: usize) -> (bound: Vec<u8>) {
+    let groups: u64 = if row_group_count > 1_000_000 {
+        1_000_000
+    } else {
+        row_group_count as u64
+    };
+    let mut with_zeros: u64 = groups * 131_072;
+    let mut zeros: usize = 0;
+    while zeros < 7 && with_zeros / 16 >= 2000
+        invariant
+            zeros <= 7,
+        decreases 7 - zeros,
+    {
+        with_zeros = with_zeros / 16;
+        zeros += 1;
+    }
+    let digit: u64 = if with_zeros == 0 || 32_000 / with_zeros > 15 {
+        15
+    } else {
+        32_000 / with_zeros
+    };
+    let mut bound: Vec<u8> = Vec::new();
+    while bound.len() < 8 + zeros
+        invariant
+            zeros <= 7,
+        decreases 8 + zeros - bound.len(),
+    {
+        bound.push(65);
+    }
+    bound.push(65 + digit as u8);
+    while bound.len() < 16
+        decreases 16 - bound.len(),
+    {
+        bound.push(80);
+    }
+    bound
+}
+
+/// The first growing customers by id, names and flag, in order, with all four columns: from the customers
+/// with the first ids if enough of them are growing, and else from all customers.
+fn find_first_growing_customers(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    tables: &[Arc<ParquetTable>],
+    row_count: usize,
+    offset: usize,
+) -> (result: Result<(RecordBatchOperatorSpec, Ghost<Seq<u8>>), UnaryError>)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        tables.len() == table_count(),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
+        row_count + offset <= i64::MAX,
+        are_plan_constants(constants.rows()[0]),
+        constants_fit(constants.rows()[0]),
+        are_read_rows_typed(rows_of_tables(tables@), constants.rows()[0]),
+    ensures
+        result matches Ok((sorted, bound)) ==> sends_in_order(
+            sorted,
+            limit(
+                sort(
+                    rows_to_sort(
+                        all_customers(rows_of_tables(tables@), 0),
+                        rows_of_tables(tables@),
+                        constants.rows()[0],
+                        bound@,
+                        row_count + offset,
+                    ),
+                    by_names(),
+                ),
+                Value::Integer(row_count as int),
+                Value::Integer(offset as int),
+            ),
+            name_types(),
+        ),
+{
+    let ghost all_tables = rows_of_tables(tables@);
+    let ghost given = constants.rows()[0];
+    let ghost all_rows = all_customers(all_tables, 0);
+    let least = row_count + offset;
+    assert(accepts_table_types(0, tables[0].column_types()));
+    let bound = pick_bound(tables[0].row_groups().len());
+    let ghost limit_id = bound@;
+    let types_of_names = vec![Type::Utf8, Type::Utf8, Type::Utf8, Type::Utf8];
+    let types_of_customers = vec![
+        Type::Int32,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+    ];
+    proof {
+        assert(types_of_names@ =~= name_types());
+        assert(types_of_customers@ =~= customer_types());
+        assert(!types_of_names@.contains(Type::Variant));
+        assert(!types_of_customers@.contains(Type::Variant));
+        projected_are_wide(all_tables[0], customer_columns());
+    }
+
+    // The customers with the first ids, and the growing customers among them.
+    let customers = read_customers(dispatcher, tables, 0);
+    let conditions = vec![compare(column(1), CompareType::LessEqual, text(copy_bytes(&bound)))];
+    assert(expression_views(conditions@) =~= is_within(1, limit_id));
+    let first = keep_rows(customers, conditions, &types_of_customers);
+    let ghost first_rows = first_customers(all_rows, limit_id);
+    assert(sends_exactly(first, first_rows, customer_types()));
+    let (mut readers, shared_first) = share_rows(first, 2);
+    let ghost both_readers = readers@;
+    let web_first = readers.pop().unwrap();
+    let store_first = readers.pop().unwrap();
+    assert(web_first == both_readers[1] && store_first == both_readers[0]);
+    proof {
+        fewer_customers_are_wide(all_rows, limit_id, Multiset::empty());
+    }
+    let found = find_growing_customers(
+        dispatcher,
+        constants,
+        tables,
+        store_first,
+        web_first,
+        Ghost(first_rows),
+        Ghost(first_rows),
+    )?;
+    let ghost found_rows = growing_among(first_rows, all_tables, given);
+    assert(sends_exactly(found, found_rows, name_types()));
+
+    // Whether enough of them have an id up to the bound: one gate for yes, and one for no.
+    let (mut readers, shared_found) = share_rows(found, 2);
+    let ghost both_readers = readers@;
+    let found_to_pass = readers.pop().unwrap();
+    let found_to_count = readers.pop().unwrap();
+    assert(found_to_pass == both_readers[1] && found_to_count == both_readers[0]);
+    let counted = count_first_rows(
+        found_to_count,
+        copy_bytes(&bound),
+        &types_of_names,
+        Ghost(found_rows),
+    );
+    let ghost count_rows = count_of(filter(found_rows, is_within(0, limit_id)));
+    let (mut readers, shared_count) = share_rows(counted, 2);
+    let ghost both_readers = readers@;
+    let count_for_too_few = readers.pop().unwrap();
+    let count_for_enough = readers.pop().unwrap();
+    assert(count_for_too_few == both_readers[1] && count_for_enough == both_readers[0]);
+    let enough = create_gate(count_for_enough, least, true, Ghost(count_rows));
+    let too_few = create_gate(count_for_too_few, least, false, Ghost(count_rows));
+    let ghost enough_rows = gate_for(found_rows, limit_id, least as int, true);
+    let ghost too_few_rows = gate_for(found_rows, limit_id, least as int, false);
+    assert(sends_exactly(enough, enough_rows, mark_types()));
+    assert(sends_exactly(too_few, too_few_rows, mark_types()));
+    let (mut readers, shared_gate) = share_rows(too_few, 2);
+    let ghost both_readers = readers@;
+    let gate_of_rows = readers.pop().unwrap();
+    let gate_of_customers = readers.pop().unwrap();
+    assert(gate_of_rows == both_readers[1] && gate_of_customers == both_readers[0]);
+
+    // The rows that were found, if they are enough.
+    let outputs = vec![
+        column(0),
+        column(1),
+        column(2),
+        column(3),
+        constant(ExecValue::Integer(0)),
+    ];
+    let kept = vec![0, 1, 2, 3];
+    proof {
+        assert(read_columns(kept@) =~= four_columns());
+        assert(expression_views(outputs@) =~= with_mark(four_columns()));
+    }
+    let passed = let_through_gate(
+        found_to_pass,
+        enough,
+        &types_of_names,
+        outputs,
+        kept,
+        Ghost(found_rows),
+        Ghost(enough_rows),
+    );
+
+    // The plan for all customers, if they are too few. It reads no sale otherwise.
+    let all_customers = read_customers(dispatcher, tables, 0);
+    let outputs = vec![
+        column(0),
+        column(1),
+        column(2),
+        column(3),
+        column(4),
+        column(5),
+        column(6),
+        column(7),
+        constant(ExecValue::Integer(0)),
+    ];
+    let kept = vec![0, 1, 2, 3, 4, 5, 6, 7];
+    proof {
+        assert(read_columns(kept@) =~= eight_columns());
+        assert(expression_views(outputs@) =~= with_mark(eight_columns()));
+    }
+    let again = let_through_gate(
+        all_customers,
+        gate_of_customers,
+        &types_of_customers,
+        outputs,
+        kept,
+        Ghost(all_rows),
+        Ghost(too_few_rows),
+    );
+    let ghost again_rows = customers_to_read_again(
+        all_rows,
+        all_tables,
+        given,
+        limit_id,
+        least as int,
+    );
+    assert(sends_exactly(again, again_rows, customer_types()));
+    proof {
+        fewer_customers_are_wide(all_rows, limit_id, too_few_rows);
+    }
+    let (mut readers, shared_again) = share_rows(again, 2);
+    let ghost both_readers = readers@;
+    let web_again = readers.pop().unwrap();
+    let store_again = readers.pop().unwrap();
+    assert(web_again == both_readers[1] && store_again == both_readers[0]);
+    let found_again = find_growing_customers(
+        dispatcher,
+        constants,
+        tables,
+        store_again,
+        web_again,
+        Ghost(again_rows),
+        Ghost(again_rows),
+    )?;
+    let outputs = vec![
+        column(0),
+        column(1),
+        column(2),
+        column(3),
+        constant(ExecValue::Integer(0)),
+    ];
+    let kept = vec![0, 1, 2, 3];
+    proof {
+        assert(read_columns(kept@) =~= four_columns());
+        assert(expression_views(outputs@) =~= with_mark(four_columns()));
+    }
+    let passed_again = let_through_gate(
+        found_again,
+        gate_of_rows,
+        &types_of_names,
+        outputs,
+        kept,
+        Ghost(growing_among(again_rows, all_tables, given)),
+        Ghost(too_few_rows),
+    );
+
+    // Both together are the rows to sort: one of the two has no rows.
+    let both = unite_rows(passed, passed_again, &types_of_names);
+    assert(sends_exactly(
+        both,
+        rows_to_sort(all_rows, all_tables, given, limit_id, least as int),
+        name_types(),
+    ));
+    let order = vec![
+        OrderBy::new(0, false, true),
+        OrderBy::new(1, false, true),
+        OrderBy::new(2, false, true),
+        OrderBy::new(3, false, true),
+    ];
+    assert(sort_keys(order@) =~= by_names());
+    let sorted = sort_and_limit_rows(both, order, row_count, offset, Ghost(name_types()));
+    let with_again = run_with_source(shared_again, sorted);
+    let with_gate = run_with_source(shared_gate, with_again);
+    let with_count = run_with_source(shared_count, with_gate);
+    let with_found = run_with_source(shared_found, with_count);
+    Ok((run_with_source(shared_first, with_found), Ghost(limit_id)))
+}
+
+/// Returns the rows that the plan returns.
 pub fn answer_plan(
     dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
@@ -377,654 +802,71 @@ pub fn answer_plan(
                 plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
             ),
 {
-    let ghost query = constants.rows()[0];
-    let ghost row_groups = Seq::new(6, |table: int| tables[table].rows_by_row_group());
-    let ghost sources = sources_of_tables(row_groups, query);
-    let ghost store_customers = rows_with_columns(row_groups[0], customer_columns());
-    let ghost web_codes = rows_with_columns(row_groups[3], code_columns());
-    let ghost store_sale_rows = rows_with_columns(row_groups[1], store_sale_columns());
-    let ghost web_sale_rows = rows_with_columns(row_groups[4], web_sale_columns());
-    let ghost store_dates = rows_with_columns(row_groups[2], date_columns());
-    let ghost web_dates = rows_with_columns(row_groups[5], date_columns());
-    let ghost store_year_dates = dates_in_years(store_dates, query[0], Value::Integer(1));
-    let ghost web_year_dates = dates_in_years(web_dates, query[0], Value::Integer(1));
-    let ghost store_years = year_values(query[0], Value::Integer(1));
-    let ghost web_years = year_values(query[0], Value::Integer(1));
+    let ghost all_tables = rows_of_tables(tables@);
+    let ghost given = constants.rows()[0];
+    let ghost all_rows = all_customers(all_tables, 0);
+    let ghost plan = plan_answers(all_tables, given, functions@);
     proof {
-        accepted_constants_are_plan_constants(query);
-        assert(accepts_table_types(0, tables[0].column_types()));
-        assert(accepts_table_types(1, tables[1].column_types()));
-        assert(accepts_table_types(2, tables[2].column_types()));
-        assert(accepts_table_types(3, tables[3].column_types()));
-        assert(accepts_table_types(4, tables[4].column_types()));
-        assert(accepts_table_types(5, tables[5].column_types()));
-        assert(pick_columns(tables[0].column_types(), customer_columns())
-            =~= store_customer_types());
-        assert(pick_columns(tables[1].column_types(), store_sale_columns()) =~= sale_types());
-        assert(pick_columns(tables[4].column_types(), web_sale_columns()) =~= sale_types());
-        assert(pick_columns(tables[2].column_types(), date_columns()) =~= date_types());
-        assert(pick_columns(tables[5].column_types(), date_columns()) =~= date_types());
-        let is_date = |row: Row| is_date_row(row);
-        let is_sale = |row: Row| is_sale_row(row);
-        let is_wide = |row: Row| row.len() == 8;
-        assert(has_rows_of(row_groups[2], date_columns(), is_date)) by {
-            assert forall|row_group: int, i: int|
-                0 <= row_group < row_groups[2].len() && 0 <= i
-                    < row_groups[2][row_group].len() implies is_date(
-                pick_columns(#[trigger] row_groups[2][row_group][i], date_columns()),
-            ) by {
-                assert(accepts_row(2, tables[2].rows_by_row_group()[row_group][i]));
-            }
-        }
-        assert(has_rows_of(row_groups[5], date_columns(), is_date)) by {
-            assert forall|row_group: int, i: int|
-                0 <= row_group < row_groups[5].len() && 0 <= i
-                    < row_groups[5][row_group].len() implies is_date(
-                pick_columns(#[trigger] row_groups[5][row_group][i], date_columns()),
-            ) by {
-                assert(accepts_row(5, tables[5].rows_by_row_group()[row_group][i]));
-            }
-        }
-        assert(has_rows_of(row_groups[1], store_sale_columns(), is_sale)) by {
-            assert forall|row_group: int, i: int|
-                0 <= row_group < row_groups[1].len() && 0 <= i
-                    < row_groups[1][row_group].len() implies is_sale(
-                pick_columns(#[trigger] row_groups[1][row_group][i], store_sale_columns()),
-            ) by {
-                assert(accepts_row(1, tables[1].rows_by_row_group()[row_group][i]));
-            }
-        }
-        assert(has_rows_of(row_groups[4], web_sale_columns(), is_sale)) by {
-            assert forall|row_group: int, i: int|
-                0 <= row_group < row_groups[4].len() && 0 <= i
-                    < row_groups[4][row_group].len() implies is_sale(
-                pick_columns(#[trigger] row_groups[4][row_group][i], web_sale_columns()),
-            ) by {
-                assert(accepts_row(4, tables[4].rows_by_row_group()[row_group][i]));
-            }
-        }
-        assert(has_rows_of(row_groups[0], customer_columns(), is_wide));
-        assert(has_rows_of(row_groups[3], customer_columns(), is_wide));
-        scanned_rows_are_read_rows(row_groups[2], date_columns(), is_date);
-        scanned_rows_are_read_rows(row_groups[5], date_columns(), is_date);
-        scanned_rows_are_read_rows(row_groups[1], store_sale_columns(), is_sale);
-        scanned_rows_are_read_rows(row_groups[4], web_sale_columns(), is_sale);
-        scanned_rows_are_read_rows(row_groups[0], customer_columns(), is_wide);
-        scanned_rows_are_read_rows(row_groups[3], customer_columns(), is_wide);
-        assert(are_date_rows(store_dates));
-        assert(are_date_rows(web_dates));
-        assert(are_sale_rows(store_sale_rows));
-        assert(are_sale_rows(web_sale_rows));
-        codes_are_read_of_customers(row_groups[3]);
-        assert(row_groups[3] == row_groups[0]);
-        assert(web_codes == project(store_customers, key_and_code()));
+        plan_is_first_growing_customers(all_tables, given, functions@);
+        customers_have_text_names(tables);
+        assert(all_tables[3] == all_tables[0]);
     }
-    let values = PlanValues::read(constants);
-    let row_count = constants.read_column::<i64>(33).read(0).unwrap();
-    let offset = constants.read_column::<i64>(34).read(0).unwrap();
-    assert(query[33] == Value::Integer(row_count as int));
-    assert(query[34] == Value::Integer(offset as int));
-    let (row_count, offset) = (row_count as usize, offset as usize);
-    let store_year_pair = find_years(values.first_year, 1);
-    let web_year_pair = find_years(values.first_year, 1);
-
-    let columns = vec![0, 1, 8, 9, 10, 14, 15, 16];
-    assert(columns@ =~= customer_columns());
-    let customers = scan_table(dispatcher, &tables[0], columns);
-    let columns = vec![0, 6];
-    assert(columns@ =~= date_columns());
-    let store_date_batches = scan_table(dispatcher, &tables[2], columns);
-    let columns = vec![0, 6];
-    assert(columns@ =~= date_columns());
-    let web_date_batches = scan_table(dispatcher, &tables[5], columns);
-    let store_bounds = DateBounds {
-        first: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_most_all(store_year_dates))),
-        last: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_least_all(store_year_dates))),
-    };
-    let web_bounds = DateBounds {
-        first: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_most_all(web_year_dates))),
-        last: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_least_all(web_year_dates))),
-    };
-    let columns = vec![3, 0, 17, 14];
-    assert(columns@ =~= store_sale_columns());
-    let store_sale_batches = scan_sales_on_dates(
+    let row_count = read_count_constant(constants, 33);
+    let offset = read_count_constant(constants, 34);
+    if offset > i64::MAX as usize - row_count {
+        return fail_plan(dispatcher, "the limit and the offset are too large together");
+    }
+    if !check_constants_fit(constants) {
+        return fail_plan(dispatcher, "the constants are not those of the query");
+    }
+    proof {
+        read_rows_are_typed(tables, given);
+    }
+    let (sorted, bound) = match find_first_growing_customers(
         dispatcher,
-        &tables[1],
-        columns,
-        &store_bounds,
-        Ghost(store_year_dates),
-    );
-    let columns = vec![4, 0, 25, 22];
-    assert(columns@ =~= web_sale_columns());
-    let web_sale_batches = scan_sales_on_dates(
-        dispatcher,
-        &tables[4],
-        columns,
-        &web_bounds,
-        Ghost(web_year_dates),
-    );
-
-    let worker_count = dispatcher.worker_count();
-    let ghost store_definitions = sending(store_year_dates, store_years, 0, worker_count as nat);
-    let ghost web_definitions = sending(web_year_dates, web_years, 1, worker_count as nat);
-    let ghost pick_definitions = picking(store_customers, web_codes, query, worker_count as nat);
-    let ghost store_definitions_after = |all: Seq<RecordBatch>| store_definitions;
-    let ghost web_definitions_after = |all: Seq<RecordBatch>| web_definitions;
-    let ghost pick_definitions_after = |all: Seq<RecordBatch>| pick_definitions;
-    let mut store_senders = Vec::new();
-    let mut web_senders = Vec::new();
-    let mut pickers = Vec::new();
-    for worker in 0..worker_count
-        invariant
-            worker_count > 0,
-            constants.rows().len() == 1,
-            accepts_constants(constants.rows()[0]),
-            accepts_constant_types(constants.column_types()),
-            query == constants.rows()[0],
-            are_plan_constants(query),
-            are_years_of(store_year_pair, query[0], Value::Integer(1)),
-            are_years_of(web_year_pair, query[0], Value::Integer(1)),
-            store_bounds.are_of(dates_in_years(store_dates, query[0], Value::Integer(1))),
-            web_bounds.are_of(dates_in_years(web_dates, query[0], Value::Integer(1))),
-            store_senders.len() == worker,
-            web_senders.len() == worker,
-            pickers.len() == worker,
-            forall|all_dates: AllSent<RecordBatch>, w: int|
-                are_dates_of(all_dates@, store_dates) && 0 <= w < store_senders.len()
-                    ==> #[trigger] creates_after(
-                    store_senders[w],
-                    all_dates,
-                    sends_sales(
-                        dates_in_years(store_dates, query[0], Value::Integer(1)),
-                        year_values(query[0], Value::Integer(1)),
-                        0,
-                        worker_count as int,
-                    ),
-                ),
-            forall|all_dates: AllSent<RecordBatch>, w: int|
-                are_dates_of(all_dates@, web_dates) && 0 <= w < web_senders.len()
-                    ==> #[trigger] creates_after(
-                    web_senders[w],
-                    all_dates,
-                    sends_sales(
-                        dates_in_years(web_dates, query[0], Value::Integer(1)),
-                        year_values(query[0], Value::Integer(1)),
-                        1,
-                        worker_count as int,
-                    ),
-                ),
-            forall|all_customers: AllSent<RecordBatch>, w: int|
-                are_customers_of(all_customers@, store_customers, web_codes) && 0 <= w
-                    < pickers.len() ==> #[trigger] creates_after(
-                    pickers[w],
-                    all_customers,
-                    picks_customers(store_customers, web_codes, query, w, worker_count as int),
-                ),
-    {
-        store_senders.push(
-            send_sales_with_dates(
-                store_year_pair,
-                0,
-                worker_count,
-                store_bounds.share(),
-                Ghost(store_dates),
-                Ghost(query[0]),
-                Ghost(Value::Integer(1)),
-            ),
-        );
-        web_senders.push(
-            send_sales_with_dates(
-                web_year_pair,
-                1,
-                worker_count,
-                web_bounds.share(),
-                Ghost(web_dates),
-                Ghost(query[0]),
-                Ghost(Value::Integer(1)),
-            ),
-        );
-        let values = PlanValues::read(constants);
-        pickers.push(
-            pick_customers_of_worker(
-                values,
-                worker,
-                worker_count,
-                Ghost(store_customers),
-                Ghost(web_codes),
-                Ghost(query),
-            ),
-        );
-    }
-
-    let store_sale_channels = stealable_fifo(store_sale_batches.dispatcher().topology());
+        constants,
+        tables,
+        row_count,
+        offset,
+    ) {
+        Ok(found) => found,
+        Err(_) => {
+            return fail_plan(dispatcher, "a constant of the query cannot be read");
+        },
+    };
+    let columns = vec![0, 1, 2, 3];
     proof {
-        assert forall|all_dates: AllSent<RecordBatch>, w: int|
-            can_be_all_sent(store_date_batches, all_dates@) && 0 <= w
-                < store_senders.len() implies #[trigger] creates_after(
-            store_senders[w],
-            all_dates,
-            store_definitions_after(all_dates@)[w],
-        ) by {
-            all_dates_are_sent(store_date_batches, all_dates@, store_dates);
-        }
-        assert forall|
-            all: Seq<RecordBatch>,
-            sent: Seq<Seq<RecordBatch>>,
-            received: Seq<Seq<RecordBatch>>,
-            w: int,
-            i: int,
-        |
-            #[trigger] can_be_all_sent(store_date_batches, all) && sent.len() == worker_count
-                && store_sale_batches.can_send(sent, false)
-                && #[trigger] store_sale_channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies (
-        store_definitions_after(all)[w].accepts)(received[w].take(i), #[trigger] received[w][i]) by {
-            assert(arrives_at_any_worker(sent, received, false));
-            received_rows_were_scanned(sent, received, store_sale_rows, w, i);
-            received_batches_have_types(sent, received, sale_types());
-        }
-        send_sales_is_proved();
+        assert(read_columns(columns@) =~= four_columns());
+        assert(pick_columns(name_types(), columns@) =~= name_types());
     }
-    let store_chunks = chain_after(
-        store_sale_batches,
-        store_date_batches,
-        store_sale_channels,
-        store_senders,
-        Ghost(store_definitions_after),
+    let picked = pick_columns_of(sorted, columns, Ghost(name_types()));
+    let ghost found_answers = project_in_order(
+        limit(
+            sort(rows_to_sort(all_rows, all_tables, given, bound@, row_count + offset), by_names()),
+            Value::Integer(row_count as int),
+            Value::Integer(offset as int),
+        ),
+        four_columns(),
     );
-    let web_sale_channels = stealable_fifo(web_sale_batches.dispatcher().topology());
-    proof {
-        assert forall|all_dates: AllSent<RecordBatch>, w: int|
-            can_be_all_sent(web_date_batches, all_dates@) && 0 <= w
-                < web_senders.len() implies #[trigger] creates_after(
-            web_senders[w],
-            all_dates,
-            web_definitions_after(all_dates@)[w],
-        ) by {
-            all_dates_are_sent(web_date_batches, all_dates@, web_dates);
-        }
-        assert forall|
-            all: Seq<RecordBatch>,
-            sent: Seq<Seq<RecordBatch>>,
-            received: Seq<Seq<RecordBatch>>,
-            w: int,
-            i: int,
-        |
-            #[trigger] can_be_all_sent(web_date_batches, all) && sent.len() == worker_count
-                && web_sale_batches.can_send(sent, false)
-                && #[trigger] web_sale_channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies (
-        web_definitions_after(all)[w].accepts)(received[w].take(i), #[trigger] received[w][i]) by {
-            assert(arrives_at_any_worker(sent, received, false));
-            received_rows_were_scanned(sent, received, web_sale_rows, w, i);
-            received_batches_have_types(sent, received, sale_types());
-        }
-    }
-    let web_chunks = chain_after(
-        web_sale_batches,
-        web_date_batches,
-        web_sale_channels,
-        web_senders,
-        Ghost(web_definitions_after),
-    );
-    proof {
-        assert forall|sent: Seq<Seq<SalesChunk>>, is_finished: bool| #[trigger]
-            store_chunks.can_send(sent, is_finished) && sent.len()
-                == worker_count implies are_chunks_of_kind(sent, 0, worker_count as int) by {
-            if is_before_start(sent, is_finished) {
-                assert forall|w: int, i: int|
-                    0 <= w < sent.len() && 0 <= i < sent[w].len() implies is_chunk_of(
-                    #[trigger] sent[w][i],
-                    0,
-                    worker_count as int,
-                ) by {
-                    a_list_is_part_of_all(sent, w, i);
-                }
-            } else {
-                let (all, scanned, received) = choose|
-                    all: Seq<RecordBatch>,
-                    scanned: Seq<Seq<RecordBatch>>,
-                    received: Seq<Seq<RecordBatch>>,
-                |
-                    {
-                        &&& #[trigger] can_be_all_sent(store_date_batches, all)
-                        &&& scanned.len() == worker_count
-                        &&& #[trigger] store_sale_batches.can_send(scanned, is_finished)
-                        &&& #[trigger] store_sale_channels.can_deliver(
-                            scanned,
-                            received,
-                            is_finished,
-                        )
-                        &&& operators_can_send(
-                            store_definitions_after(all),
-                            received,
-                            sent,
-                            is_finished,
-                        )
-                    };
-                sent_chunks_are_right(
-                    store_year_dates,
-                    store_years,
-                    0,
-                    received,
-                    sent,
-                    is_finished,
-                );
-            }
-        }
-        assert forall|sent: Seq<Seq<SalesChunk>>, is_finished: bool| #[trigger]
-            web_chunks.can_send(sent, is_finished) && sent.len()
-                == worker_count implies are_chunks_of_kind(sent, 1, worker_count as int) by {
-            if is_before_start(sent, is_finished) {
-                assert forall|w: int, i: int|
-                    0 <= w < sent.len() && 0 <= i < sent[w].len() implies is_chunk_of(
-                    #[trigger] sent[w][i],
-                    1,
-                    worker_count as int,
-                ) by {
-                    a_list_is_part_of_all(sent, w, i);
-                }
-            } else {
-                let (all, scanned, received) = choose|
-                    all: Seq<RecordBatch>,
-                    scanned: Seq<Seq<RecordBatch>>,
-                    received: Seq<Seq<RecordBatch>>,
-                |
-                    {
-                        &&& #[trigger] can_be_all_sent(web_date_batches, all)
-                        &&& scanned.len() == worker_count
-                        &&& #[trigger] web_sale_batches.can_send(scanned, is_finished)
-                        &&& #[trigger] web_sale_channels.can_deliver(scanned, received, is_finished)
-                        &&& operators_can_send(
-                            web_definitions_after(all),
-                            received,
-                            sent,
-                            is_finished,
-                        )
-                    };
-                sent_chunks_are_right(web_year_dates, web_years, 1, received, sent, is_finished);
-            }
-        }
-    }
-
-    let ghost chunk_chains = seq![store_chunks, web_chunks];
-    let other_chunks = [web_chunks];
-    let chunks = store_chunks.union_all(other_chunks).boxed();
-    let pick_channels = return_to_worker_mpsc(chunks.dispatcher().worker_count());
-    let ghost is_known_chunk = |chunk: SalesChunk|
-        chunk.is_right(worker_count as int) && chunk.kind < 2;
-    proof {
-        assert(chains_of(store_chunks, other_chunks) =~= chunk_chains);
-        assert forall|sent: Seq<Seq<SalesChunk>>, is_finished: bool, w: int, i: int|
-            #![trigger chunks.can_send(sent, is_finished), sent[w][i]]
-            chunks.can_send(sent, is_finished) && 0 <= w < sent.len() && 0 <= i
-                < sent[w].len() implies is_known_chunk(sent[w][i]) by {
-            let by_kind = choose|by_kind: Seq<Seq<Seq<SalesChunk>>>|
-                {
-                    let from_chains = by_kind.flatten_alt().flatten_alt().to_multiset();
-                    &&& #[trigger] can_send_each(chunk_chains, by_kind, is_finished)
-                    &&& sent.flatten_alt().to_multiset().subset_of(from_chains)
-                };
-            assert forall|c: int, v: int, j: int|
-                0 <= c < 2 && 0 <= v < by_kind[c].len() && 0 <= j
-                    < by_kind[c][v].len() implies is_known_chunk(#[trigger] by_kind[c][v][j]) by {
-                assert(chunk_chains[c].can_send(by_kind[c], is_finished));
-                if c == 0 {
-                    assert(store_chunks.can_send(by_kind[0], is_finished));
-                    assert(is_chunk_of(by_kind[0][v][j], 0, worker_count as int));
-                } else {
-                    assert(web_chunks.can_send(by_kind[1], is_finished));
-                    assert(is_chunk_of(by_kind[1][v][j], 1, worker_count as int));
-                }
-            }
-            items_of_two_chains_are_alike(sent, by_kind, is_known_chunk);
-        }
-        assert forall|all_customers: AllSent<RecordBatch>, w: int|
-            can_be_all_sent(customers, all_customers@) && 0 <= w
-                < pickers.len() implies #[trigger] creates_after(
-            pickers[w],
-            all_customers,
-            pick_definitions_after(all_customers@)[w],
-        ) by {
-            all_customers_are_sent(customers, all_customers@, store_customers, web_codes);
-            assert(pick_definitions[w] == picks_customers(
-                store_customers,
-                web_codes,
-                query,
-                w,
-                worker_count as int,
-            ));
-        }
-        assert forall|sent: Seq<Seq<SalesChunk>>, w: int, i: int|
-            sent.len() == worker_count && chunks.can_send(sent, false) && 0 <= w < sent.len() && 0
-                <= i < sent[w].len() implies pick_channels.can_carry(#[trigger] sent[w][i]) by {
-            assert(is_known_chunk(sent[w][i]));
-            assert(sent[w][i].worker() == sent[w][i].owner);
-        }
-        assert forall|
-            all: Seq<RecordBatch>,
-            sent: Seq<Seq<SalesChunk>>,
-            received: Seq<Seq<SalesChunk>>,
-            w: int,
-            i: int,
-        |
-            #[trigger] can_be_all_sent(customers, all) && sent.len() == worker_count
-                && chunks.can_send(sent, false) && #[trigger] pick_channels.can_deliver(
-                sent,
-                received,
-                false,
-            ) && 0 <= w < received.len() && 0 <= i < received[w].len() implies (
-        pick_definitions_after(all)[w].accepts)(received[w].take(i), #[trigger] received[w][i]) by {
-            assert(arrives_at_its_worker(sent, received, false));
-            let chunk = received[w][i];
-            assert(received[w].to_multiset().contains(chunk));
-            let all_chunks = sent.flatten_alt();
-            assert(all_chunks.to_multiset().contains(chunk));
-            assert(chunk.worker() == w);
-            each_item_is_in_a_list(sent, all_chunks.index_of(chunk));
-            let (v, j) = choose|v: int, j: int|
-                0 <= v < sent.len() && 0 <= j < sent[v].len() && #[trigger] sent[v][j] == chunk;
-            assert(is_known_chunk(sent[v][j]));
-        }
-        pick_customers_is_proved();
-    }
-    let picked = chain_after(
-        chunks,
-        customers,
-        pick_channels,
-        pickers,
-        Ghost(pick_definitions_after),
-    );
-    let names = RecordBatchOperatorSpec::from_spec(picked);
-    let order_by = vec![
-        OrderBy::new(0, false, true),
-        OrderBy::new(1, false, true),
-        OrderBy::new(2, false, true),
-        OrderBy::new(3, false, true),
-    ];
-    proof {
-        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            names.can_send(sent, is_finished) implies have_types(sent, name_types()) by {
-            assert(picked.can_send(sent, is_finished));
-            assert forall|w: int, i: int|
-                0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
-            #[trigger] sent[w][i]).column_types() == name_types() by {
-                if is_before_start(sent, is_finished) {
-                    a_list_is_part_of_all(sent, w, i);
-                } else {
-                    let (all, chunks_sent, received) = choose|
-                        all: Seq<RecordBatch>,
-                        chunks_sent: Seq<Seq<SalesChunk>>,
-                        received: Seq<Seq<SalesChunk>>,
-                    |
-                        {
-                            &&& #[trigger] can_be_all_sent(customers, all)
-                            &&& chunks_sent.len() == worker_count
-                            &&& #[trigger] chunks.can_send(chunks_sent, is_finished)
-                            &&& #[trigger] pick_channels.can_deliver(
-                                chunks_sent,
-                                received,
-                                is_finished,
-                            )
-                            &&& operators_can_send(
-                                pick_definitions_after(all),
-                                received,
-                                sent,
-                                is_finished,
-                            )
-                        };
-                    assert(operator_can_send(
-                        pick_definitions[w],
-                        received[w],
-                        sent[w],
-                        is_finished,
-                    ));
-                }
-            }
-        }
-        assert(sends_types(names, name_types()));
-        assert(can_be_sorted(name_types(), order_by@));
-        assert(order_by@.map_values(|column: OrderBy| sort_key(column)) =~= by_names());
-    }
-    let answer = names.order_by_limit_offset(order_by, row_count, offset, None);
+    assert(sends_in_order(picked, found_answers, name_types()));
+    let answer = return_in_order(picked, Ghost(found_answers), Ghost(name_types()));
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            answer.can_send(sent, true) implies is_an_answer(
-            sent,
-            plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
-        ) by {
-            let (taken, output) = choose|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
-                {
-                    &&& #[trigger] names.can_send(taken, true)
-                    &&& limit(
-                        sort_all(taken, order_by@),
-                        Value::Integer(row_count as int),
-                        Value::Integer(offset as int),
-                    )(output)
-                    &&& #[trigger] arrive_in_order(sent, output)
-                };
-            assert(picked.can_send(taken, true));
-            let (all, chunks_sent, received) = choose|
-                all: Seq<RecordBatch>,
-                chunks_sent: Seq<Seq<SalesChunk>>,
-                received: Seq<Seq<SalesChunk>>,
-            |
-                {
-                    &&& #[trigger] can_be_all_sent(customers, all)
-                    &&& chunks_sent.len() == worker_count
-                    &&& #[trigger] chunks.can_send(chunks_sent, true)
-                    &&& #[trigger] pick_channels.can_deliver(chunks_sent, received, true)
-                    &&& operators_can_send(pick_definitions_after(all), received, taken, true)
-                };
-            assert(arrives_at_its_worker(chunks_sent, received, true));
-            let by_kind = choose|by_kind: Seq<Seq<Seq<SalesChunk>>>|
-                {
-                    let from_chains = by_kind.flatten_alt().flatten_alt().to_multiset();
-                    &&& #[trigger] can_send_each(chunk_chains, by_kind, true)
-                    &&& chunks_sent.flatten_alt().to_multiset() == from_chains
-                };
-            assert(chunk_chains[0].can_send(by_kind[0], true));
-            assert(chunk_chains[1].can_send(by_kind[1], true));
-            assert(store_chunks.can_send(by_kind[0], true));
-            assert(web_chunks.can_send(by_kind[1], true));
-            let (store_all, store_scanned, store_received) = choose|
-                all: Seq<RecordBatch>,
-                scanned: Seq<Seq<RecordBatch>>,
-                received: Seq<Seq<RecordBatch>>,
-            |
-                {
-                    &&& #[trigger] can_be_all_sent(store_date_batches, all)
-                    &&& scanned.len() == worker_count
-                    &&& #[trigger] store_sale_batches.can_send(scanned, true)
-                    &&& #[trigger] store_sale_channels.can_deliver(scanned, received, true)
-                    &&& operators_can_send(
-                        store_definitions_after(all),
-                        received,
-                        by_kind[0],
-                        true,
-                    )
-                };
-            let (web_all, web_scanned, web_received) = choose|
-                all: Seq<RecordBatch>,
-                scanned: Seq<Seq<RecordBatch>>,
-                received: Seq<Seq<RecordBatch>>,
-            |
-                {
-                    &&& #[trigger] can_be_all_sent(web_date_batches, all)
-                    &&& scanned.len() == worker_count
-                    &&& #[trigger] web_sale_batches.can_send(scanned, true)
-                    &&& #[trigger] web_sale_channels.can_deliver(scanned, received, true)
-                    &&& operators_can_send(web_definitions_after(all), received, by_kind[1], true)
-                };
-            assert(arrives_at_any_worker(store_scanned, store_received, true));
-            assert(arrives_at_any_worker(web_scanned, web_received, true));
-            sent_chunks_are_the_sales(
-                store_year_dates,
-                store_years,
-                0,
-                store_scanned,
-                store_received,
-                by_kind[0],
-            );
-            sent_chunks_are_the_sales(
-                web_year_dates,
-                web_years,
-                1,
-                web_scanned,
-                web_received,
-                by_kind[1],
-            );
-            sales_on_other_dates_do_not_matter(
-                rows_of_items(store_scanned.flatten_alt(), rows_in()),
-                store_sale_rows,
-                store_year_dates,
-            );
-            sales_on_other_dates_do_not_matter(
-                rows_of_items(web_scanned.flatten_alt(), rows_in()),
-                web_sale_rows,
-                web_year_dates,
-            );
-            if constants_fit(query) {
-                assert(store_years =~= plan_years(query));
-                assert(web_years =~= plan_years(query));
-                chunks_of_both_kinds_are_all_sales(sources, query, chunks_sent, by_kind);
-                sales_of_two_years_are_sales(store_sale_rows, store_dates, query[0]);
-                sales_of_two_years_are_sales(web_sale_rows, web_dates, query[0]);
-            }
-            workers_pick_the_growing_customers(
-                sources,
-                web_codes,
-                query,
-                chunks_sent,
-                received,
-                taken,
-            );
-            year_rows_need_two_years(
-                plan_sources(row_groups),
-                sources,
-                query,
-                store_sale_rows,
-                store_dates,
-                web_sale_rows,
-                web_dates,
-            );
-            plan_returns_the_growing_customers(
-                row_groups,
-                rows_of_tables(tables@),
-                query,
-                functions@,
-            );
-            first_rows_are_an_answer(
-                customers_of_tables(row_groups, query),
-                query,
-                row_count as int,
-                offset as int,
-                sent,
+            answer.can_send(sent, true) implies is_an_answer(sent, plan) by {
+            let output = choose|output: Seq<Row>| #[trigger]
+                arrive_in_order(sent, output) && found_answers(output);
+            sorted_answers_are_right(
+                all_rows,
+                all_tables,
+                given,
+                bound@,
+                (row_count as int, offset as int),
                 output,
             );
+            assert(plan(output));
         }
     }
-    answer.into_spec()
+    answer
 }
 
 } // verus!
