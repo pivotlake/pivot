@@ -59,6 +59,8 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.245 s | the same row; also for other arguments |
 | `catalog_sales_by_zip` | q15 | 0.45 s | 0.12 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.12 s) |
 | `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
+| `items_in_stock_sold_in_stores` | q82 | 0.25 s | 0.042 s | the same 24 rows in the same order; also for other arguments (0.29 s → 0.036 s), with a NULL maker and with makers that have no items |
+| `items_in_stock_sold_by_catalog` | q37 | 0.17 s | 0.036 s | the same 4 rows in the same order; also for other arguments (0.14 s → 0.041 s), with a NULL maker and with makers that have no items |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 
@@ -311,4 +313,13 @@ Notes:
   the day is now looked up only for a row that has an owner. The sender went from 15.7 to 8.9
   core-seconds of 60 (1.66 s to 1.37 s). The owners keep the direct table: by rank their
   take-in was slower. A bit in front of the direct table was no gain in the sender.
+- `items_in_stock_sold_in_stores` and `items_in_stock_sold_by_catalog` join all sales of a
+  channel only to know which of a few items in stock were ever sold, and group by the item's
+  columns without a function. The function reads the items in stock with the selective scan
+  of inventory, and then only the item column of the sales, until every wanted item has been
+  seen (`see_wanted_keys.rs`): each worker reads its row groups in rounds spread over the whole
+  table, because an item is only sold while its revision is valid, and stops when it has seen
+  them all — some 500 row groups of 21,974. An item that is never sold makes it read the whole
+  column, which is what the query costs today. That the groups of the join with the sales are
+  the groups of the semi join with the items seen is `repeated_rows.rs`.
 
