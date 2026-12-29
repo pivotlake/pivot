@@ -83,9 +83,10 @@ use self::kit_scan::scan_rows;
 use self::kit_share::{run_with_source, share_rows};
 use self::kit_value::read_int32_constant;
 use self::left_out_rows::{
-    addresses_near_stores, customers_near_stores, has_zip_of_store, have_widths,
-    returns_of_neighbors, rows_that_matter, rows_that_matter_make_the_same, sales_to_neighbors,
-    store_sales_to_neighbors,
+    addresses_near_stores, customers_near_stores, has_zip_of_store, have_widths, is_buyer,
+    is_home_at_zip, returns_of_neighbors, rows_that_matter, rows_that_matter_make_the_same,
+    sales_to_neighbors, store_sales_to_neighbors, ticket_alone, ticket_zip_and_address,
+    tickets_near_home, tickets_of_neighbors,
 };
 use self::page_select_for_plan::select_rows_with_keys;
 use self::plan_parts::{
@@ -242,17 +243,86 @@ fn select_sales_to_neighbors(
     )
 }
 
-/// The returns of these sales: of all returns, those with the ticket of one of the sales.
+/// The type of a ticket alone.
+spec fn ticket_types() -> Seq<Type> {
+    seq![Type::Int32]
+}
+
+/// The tickets of the sales to customers whose address has the zip of the store: the sales to
+/// the neighbors are joined with their customers, and then with the address of the customer
+/// that has the zip of the store.
+fn find_tickets_near_home(
+    sales: RecordBatchOperatorSpec,
+    customers: RecordBatchOperatorSpec,
+    addresses: RecordBatchOperatorSpec,
+    Ghost(all): Ghost<JoinedRows>,
+) -> (tickets: RecordBatchOperatorSpec)
+    requires
+        sales.worker_count() == customers.worker_count() == addresses.worker_count(),
+        sends_exactly(sales, store_sales_to_neighbors(all), store_sale_types()),
+        sends_exactly(customers, customers_near_stores(all), customer_types()),
+        sends_exactly(addresses, addresses_near_stores(all), address_types()),
+    ensures
+        tickets.worker_count() == sales.worker_count(),
+        sends_exactly(tickets, tickets_near_home(all), ticket_types()),
+{
+    let sale_types = create_store_sale_types();
+    let customer_types = create_customer_types();
+    let address_types = create_address_types();
+    let (keys, keys_of_customers) = (vec![5], vec![0]);
+    let (kept, kept_of_customers) = (vec![3, 0], vec![1]);
+    let with_address_types = vec![Type::Int32, Type::Utf8, Type::Int32];
+    proof {
+        assert(equal_columns(keys@, 7, keys_of_customers@) =~= is_buyer());
+        assert(joined_columns(kept@, 7, kept_of_customers@) =~= ticket_zip_and_address());
+        assert(pick_columns(sale_types@, kept@) + pick_columns(
+            customer_types@,
+            kept_of_customers@,
+        ) =~= with_address_types@);
+    }
+    let with_addresses = join_on_equal_columns(
+        sales,
+        customers,
+        (&sale_types, &customer_types),
+        (keys, keys_of_customers),
+        (kept, kept_of_customers),
+    );
+    proof {
+        assert(sends_exactly(with_addresses, tickets_of_neighbors(all), with_address_types@));
+    }
+    let (keys, keys_of_addresses) = (vec![2, 1], vec![0, 2]);
+    let kept = vec![0];
+    let kept_of_addresses: Vec<usize> = Vec::new();
+    proof {
+        assert(equal_columns(keys@, 3, keys_of_addresses@) =~= is_home_at_zip());
+        assert(kept_of_addresses@ =~= Seq::<usize>::empty());
+        assert(joined_columns(kept@, 3, kept_of_addresses@) =~= ticket_alone());
+        assert(pick_columns(address_types@, kept_of_addresses@) =~= Seq::<Type>::empty());
+        assert(pick_columns(with_address_types@, kept@) + pick_columns(
+            address_types@,
+            kept_of_addresses@,
+        ) =~= ticket_types());
+    }
+    join_on_equal_columns(
+        with_addresses,
+        addresses,
+        (&with_address_types, &address_types),
+        (keys, keys_of_addresses),
+        (kept, kept_of_addresses),
+    )
+}
+
+/// The returns that matter: of all returns, those with one of these tickets.
 fn select_returns_of_neighbors(
     dispatcher: &DataFlowDispatcher,
     tables: &[Arc<ParquetTable>],
-    sales: RecordBatchOperatorSpec,
+    tickets: RecordBatchOperatorSpec,
     Ghost(all): Ghost<JoinedRows>,
 ) -> (returns_of_sales: RecordBatchOperatorSpec)
     requires
         are_tables_of_plan(tables@),
-        sales.worker_count() == worker_count(*dispatcher),
-        sends_exactly(sales, store_sales_to_neighbors(all), store_sale_types()),
+        tickets.worker_count() == worker_count(*dispatcher),
+        sends_exactly(tickets, tickets_near_home(all), ticket_types()),
         all.returns == project(rows_of_tables(tables@)[3], return_columns()),
     ensures
         returns_of_sales.worker_count() == worker_count(*dispatcher),
@@ -264,15 +334,15 @@ fn select_returns_of_neighbors(
     }
     let columns = vec![9, 2];
     let types = create_return_types();
-    let key_chains = vec![sales];
-    let key_columns = vec![3];
+    let key_chains = vec![tickets];
+    let key_columns = vec![0];
     let filter_columns = vec![0];
-    let ghost key_rows = seq![store_sales_to_neighbors(all)];
-    let ghost key_types = seq![store_sale_types()];
+    let ghost key_rows = seq![tickets_near_home(all)];
+    let ghost key_types = seq![ticket_types()];
     proof {
         assert(read_columns(columns@) =~= return_columns());
         assert(pick_columns(tables[3].column_types(), columns@) =~= types@);
-        assert(key_columns@ =~= seq![3usize]);
+        assert(key_columns@ =~= seq![0usize]);
         assert(filter_columns@ =~= seq![0usize]);
     }
     select_rows_with_keys(
@@ -918,13 +988,16 @@ pub fn answer_plan(
         stores_with_zips,
         Ghost(all),
     );
-    let (mut address_readers, shared_addresses) = share_rows(near_addresses, 2);
+    let (mut address_readers, shared_addresses) = share_rows(near_addresses, 3);
     let ghost all_address_readers = address_readers@;
+    let addresses_of_tickets = address_readers.pop().unwrap();
     let addresses_of_sales = address_readers.pop().unwrap();
     let addresses_with_keys = address_readers.pop().unwrap();
     proof {
+        assert(addresses_of_tickets == all_address_readers[2]);
         assert(addresses_of_sales == all_address_readers[1]);
         assert(addresses_with_keys == all_address_readers[0]);
+        assert(sends_exactly(addresses_of_tickets, kept.addresses, address_types()));
         assert(sends_exactly(addresses_of_sales, kept.addresses, address_types()));
         assert(sends_exactly(addresses_with_keys, kept.addresses, address_types()));
     }
@@ -937,13 +1010,16 @@ pub fn answer_plan(
         addresses_with_keys,
         Ghost(all),
     );
-    let (mut customer_readers, shared_customers) = share_rows(near_customers, 2);
+    let (mut customer_readers, shared_customers) = share_rows(near_customers, 3);
     let ghost all_customer_readers = customer_readers@;
+    let customers_of_tickets = customer_readers.pop().unwrap();
     let customers_of_sales = customer_readers.pop().unwrap();
     let customers_with_keys = customer_readers.pop().unwrap();
     proof {
+        assert(customers_of_tickets == all_customer_readers[2]);
         assert(customers_of_sales == all_customer_readers[1]);
         assert(customers_with_keys == all_customer_readers[0]);
+        assert(sends_exactly(customers_of_tickets, kept.customers, customer_types()));
         assert(sends_exactly(customers_of_sales, kept.customers, customer_types()));
         assert(sends_exactly(customers_with_keys, kept.customers, customer_types()));
     }
@@ -975,13 +1051,15 @@ pub fn answer_plan(
         assert(sends_exactly(sales_with_tickets, market_rows, store_sale_types()));
     }
 
-    // Those that were returned, with their items and customers.
-    let returns_of_sales = select_returns_of_neighbors(
-        dispatcher,
-        tables,
+    // Those that were returned, with their items and customers. Only the returns of the
+    // sales to customers who live where the store is are read.
+    let tickets = find_tickets_near_home(
         sales_with_tickets,
+        customers_of_tickets,
+        addresses_of_tickets,
         Ghost(all),
     );
+    let returns_of_sales = select_returns_of_neighbors(dispatcher, tables, tickets, Ghost(all));
     let returned = join_sales_with_returns(
         sales_with_returns,
         returns_of_sales,

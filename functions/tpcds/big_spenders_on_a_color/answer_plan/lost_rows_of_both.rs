@@ -20,6 +20,7 @@ use super::kit_join_order::{
 use super::kit_join_sides::for_each_row_creates_both;
 use super::kit_lost_rows::{has_all_but, is_never_lost};
 use super::page_select_for_plan::{has_key_of_no_row, rows_with_keys};
+use sql_semantics::facts::properties::for_each_row_adds_a_row;
 use sql_semantics::sql::expression::Expression;
 use sql_semantics::sql::join::product;
 use sql_semantics::sql::operator::{evaluate_each, filter, for_each_row, passes_all, project};
@@ -163,6 +164,73 @@ pub proof fn find_pair_of_joined_row(
     let row = find_source_of_created(rows, matches_of(others, conditions, outputs), joined);
     let other = find_source_of_created(others, match_of(conditions, outputs, row), joined);
     (row, other)
+}
+
+/// A row that is created for one of the rows of an input is among those created for all of
+/// them.
+proof fn row_created_for_one_is_created(
+    input: Rows,
+    create: spec_fn(Row) -> Rows,
+    source: Row,
+    created: Row,
+)
+    requires
+        input.count(source) > 0,
+        create(source).count(created) > 0,
+    ensures
+        for_each_row(input, create).count(created) > 0,
+{
+    let rest = input.remove(source);
+    for_each_row_adds_a_row(rest, create, source);
+    assert(rest.insert(source) =~= input);
+}
+
+/// A join returns the row that it makes of a row of each input, if the pair passes its
+/// conditions.
+pub proof fn pair_is_joined(
+    rows: Rows,
+    others: Rows,
+    conditions: Seq<Expression>,
+    outputs: Seq<Expression>,
+    row: Row,
+    other: Row,
+)
+    requires
+        rows.count(row) > 0,
+        others.count(other) > 0,
+        passes_all(conditions, row + other),
+    ensures
+        project(filter(product(rows, others), conditions), outputs).count(
+            evaluate_each(outputs, row + other),
+        ) > 0,
+{
+    let joined = evaluate_each(outputs, row + other);
+    let of_row = match_of(conditions, outputs, row);
+    rows_are_joined_one_by_one(rows, others, conditions, outputs);
+    assert(of_row(other).count(joined) > 0);
+    row_created_for_one_is_created(others, of_row, other, joined);
+    row_created_for_one_is_created(rows, matches_of(others, conditions, outputs), row, joined);
+}
+
+/// Rows that are all but some lost rows are also all but rows of which more count as lost.
+pub proof fn more_rows_count_as_lost(
+    kept: Rows,
+    all: Rows,
+    is_lost: spec_fn(Row) -> bool,
+    is_lost_or_not: spec_fn(Row) -> bool,
+)
+    requires
+        has_all_but(kept, all, is_lost),
+        forall|row: Row| #[trigger] is_lost(row) ==> is_lost_or_not(row),
+    ensures
+        has_all_but(kept, all, is_lost_or_not),
+{
+    assert forall|row: Row|
+        #![trigger all.count(row)]
+        #![trigger is_lost_or_not(row)]
+        all.count(row) > kept.count(row) implies is_lost_or_not(row) by {
+        assert(is_lost(row));
+    }
 }
 
 /// The rows of a join whose first input has lost rows: all of the plan's, but for rows made of
