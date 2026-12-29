@@ -2,11 +2,9 @@
 //! query writes them.
 
 use super::six_families::{are_plan_constants, kinds_fit, steps_fit};
-use super::year_lookup::are_years_of;
 use crate::{accepts_constant_types, accepts_constants};
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::column_value::{ColumnValue, value_or_null};
-use sql_semantics::sql::number::wrap_around;
 use sql_semantics::sql::value::{Row, Value};
 use arrow_array::RecordBatch;
 use planner::types::Type;
@@ -253,38 +251,6 @@ pub proof fn accepted_constants_are_plan_constants(constants: Row)
     ensures
         are_plan_constants(constants),
 {
-}
-
-/// The two years, or `None` if the first one is NULL.
-pub fn find_years(first_year: Option<i32>, step: i32) -> (years: Option<(i32, i32)>)
-    ensures
-        are_years_of(years, value_or_null(first_year), Value::Integer(step as int)),
-{
-    let Some(first) = first_year else {
-        return None;
-    };
-    let exact = first as i64 + step as i64;
-    let second = if exact > i32::MAX as i64 {
-        exact - 0x1_0000_0000
-    } else if exact < i32::MIN as i64 {
-        exact + 0x1_0000_0000
-    } else {
-        exact
-    };
-    proof {
-        let (smallest, largest) = (i32::MIN as int, i32::MAX as int);
-        assert(largest - smallest + 1 == 0x1_0000_0000);
-        let distance = exact as int - smallest;
-        if exact > i32::MAX as i64 {
-            assert(distance % 0x1_0000_0000 == distance - 0x1_0000_0000);
-        } else if exact < i32::MIN as i64 {
-            assert(distance % 0x1_0000_0000 == distance + 0x1_0000_0000);
-        } else {
-            assert(distance % 0x1_0000_0000 == distance);
-        }
-        assert(wrap_around(exact as int, smallest, largest) == second as int);
-    }
-    Some((first, second as i32))
 }
 
 } // verus!

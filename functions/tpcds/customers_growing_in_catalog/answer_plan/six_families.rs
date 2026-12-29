@@ -540,7 +540,7 @@ proof fn web_needed_is(row: Row, constants: Row)
 }
 
 /// What the conditions on the sales of a kind are for a row of them.
-proof fn needed_is(row: Row, constants: Row, kind: int)
+pub proof fn needed_is(row: Row, constants: Row, kind: int)
     requires
         are_plan_constants(constants),
         constants_fit(constants),

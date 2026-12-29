@@ -183,7 +183,7 @@ pub proof fn date_is_in_years(date: Row, first_year: Value, step: Value)
 
 /// A sale and a date are joined if the sale has the key of the date, and what is read of the two
 /// is a sale with its year.
-proof fn same_date_is_the_same_key(sale: Row, date: Row)
+pub proof fn same_date_is_the_same_key(sale: Row, date: Row)
     requires
         is_sale_row(sale),
         is_date_row(date),

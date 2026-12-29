@@ -187,7 +187,7 @@ proof fn rows_of_type_for_both(
     );
 }
 
-proof fn total_gets_its_type(total: Row, sale_type: Value)
+pub proof fn total_gets_its_type(total: Row, sale_type: Value)
     requires
         total.len() == 9,
     ensures
@@ -212,7 +212,7 @@ proof fn total_gets_its_type(total: Row, sale_type: Value)
     ]);
 }
 
-proof fn type_goes_last(typed: Row)
+pub proof fn type_goes_last(typed: Row)
     requires
         typed.len() == 7,
     ensures

@@ -37,7 +37,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `weekly_remote_sales_growth` | q02 | 8.03 s | 0.118 s | the same 2,513 rows in the same order; also for the first and the last year of sales (8.1 s → 0.22 s, 8.2 s → 0.14 s) |
 | `weekly_store_sales_growth` | q59 | 12.16 s | 0.41 s | the same 100 rows in the same order; also for another month (12.10 s → 0.41 s), and for the first and the last year of sales |
 | `customers_growing_online` | q74 | 7.65 s | 0.15 s | the same 100 rows in the same order; also for another year (7.67 s → 0.15 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 3.61 s → 4.40 s |
-| `customers_growing_in_catalog` | q04 | 23.4 s | 1.38 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
+| `customers_growing_in_catalog` | q04 | 23.4 s | 0.30 s | the same 100 rows in the same order; also for another year (23.4 s → 0.40 s) and for a NULL year (no rows, 0.25 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 10.7 s → 16.5 s |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
@@ -175,11 +175,20 @@ Notes:
   two years are read. It decodes one more decimal column for each sale than
   `customers_growing_online`, which is most of the difference between the two.
 - `customers_growing_in_catalog` is the member of the family with three kinds of sale and a
-  six-way join. Its amounts are floats: the plan casts each sale's amount to a float before it
-  halves and adds it, and a sum of floats has several right values, one for each order of the
-  additions. The function adds in its own order (consecutive sales of one customer and year
-  first), which the definition allows; on this data it returns the same rows as pivot's plan.
-  `answer_plan/possible_totals.rs` has the facts about such sums.
+  six-way join, and answers from the customers with the first ids like the other two. Its
+  amounts are floats: the plan casts each sale's amount to a float before it halves and adds it,
+  and a sum of floats has several right values, one for each order of the additions. So no
+  chain sends "the" totals. Pivot's own `GROUP BY` adds up the sales of the two years to the
+  first customers (`answer_plan/float_groups.rs`), and `settle_rows` there runs that chain once
+  and has the rest read what it sent, whichever right totals those are.
+  `answer_plan/more_totals.rs` proves that right totals of these sales stay right next to any
+  right totals of the other years and the other customers, which are other groups, so they
+  are part of right totals of the plan's `GROUP BY`; and that the plan, which only reads the
+  two years, then makes the same year rows but for rows of the other customers. `lost_ids.rs`
+  takes that through the six-way join, and `found_answer.rs` to the first rows of the query.
+  `answer_plan/possible_totals.rs` has the facts about such sums, and `plan_shape.rs` the proof
+  that the plan returns the growing customers for any right totals. The function before this
+  one added up every sale of the two years in dense arrays and took 1.38 s.
 - `brand_sales_in_month_by_selection` is `brand_sales_in_month` with the selective scan under the
   same mirrored plan (`answer_plan/page_select_for_plan.rs`: the keys of the wanted days and of
   the wanted items are read first, and the scan of the sales sends only the rows that hold both).

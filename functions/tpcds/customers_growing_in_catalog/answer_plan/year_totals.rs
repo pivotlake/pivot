@@ -385,7 +385,7 @@ proof fn customer_sale_is_read(customer: Row, sale: Row)
 }
 
 /// The half amount of a sale is the same when it is read with its customer.
-proof fn half_amount_is_read(customer: Row, sale: Row, divisor: Value)
+pub proof fn half_amount_is_read(customer: Row, sale: Row, divisor: Value)
     requires
         customer.len() == 8,
         is_sale(sale),
@@ -494,7 +494,7 @@ proof fn find_sale_of_row(sales: Rows, customer: Row, row: Row) -> (sale: Row)
 }
 
 /// The customer and the sale that a row of the sales with their customers was made from.
-proof fn find_customer_and_sale_of_row(customers: Rows, sales: Rows, row: Row) -> (found: (Row, Row))
+pub proof fn find_customer_and_sale_of_row(customers: Rows, sales: Rows, row: Row) -> (found: (Row, Row))
     requires
         customer_sales(customers, sales).count(row) > 0,
         forall|customer: Row| #[trigger] customers.count(customer) > 0 ==> customer.len() == 8,
