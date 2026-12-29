@@ -54,6 +54,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.32 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.18 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.22 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
+| `customers_returning_most_to_stores` | q01 | 0.29 s | 0.10 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -214,4 +215,8 @@ Notes:
   the scan of the sales leaves out the row groups before the first and after the last of them.
   A sum of another week is dropped by the plan's join whatever its value
   (`group_lost_rows.rs`, `lost_rows_of_join.rs`). It took 1.02 s when it summed all five years.
+- `customers_returning_most_to_stores` is a plan on the kit. The plan keeps only the sums of the
+  stores of the state and averages only such stores, so the returns are selected by those stores
+  (41 of 1,002) and by the days of the year while they are read; `other_stores.rs` shows that no
+  sum mixes returns of wanted and other stores and that the other sums join with nothing.
 
