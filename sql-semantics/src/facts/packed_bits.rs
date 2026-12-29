@@ -5,7 +5,7 @@ use crate::pipeline::bytes::number_of;
 use crate::scan::page_encoding::packed_number;
 use vstd::arithmetic::div_mod::{
     lemma_breakdown, lemma_div_denominator, lemma_div_multiples_vanish_fancy,
-    lemma_hoist_over_denominator, lemma_mod_multiples_vanish,
+    lemma_hoist_over_denominator, lemma_mod_multiples_vanish, lemma_small_mod,
 };
 use vstd::arithmetic::mul::{lemma_mul_is_associative, lemma_mul_is_commutative};
 use vstd::arithmetic::power2::{lemma_pow2_adds, lemma_pow2_pos, lemma2_to64, pow2};
@@ -86,6 +86,31 @@ pub open spec fn number_at_bit(bytes: Seq<u8>, first_bit: nat, width: nat) -> na
     number_of(bytes) / pow2(first_bit) % pow2(width)
 }
 
+/// Bits that are whole bytes are the number that those bytes are.
+pub proof fn number_of_whole_bytes(bytes: Seq<u8>, start: nat, count: nat)
+    requires
+        start + count <= bytes.len(),
+    ensures
+        number_at_bit(bytes, 8 * start, 8 * count) == number_of(
+            bytes.subrange(start as int, start as int + count),
+        ),
+{
+    let rest = bytes.skip(start as int);
+    let number = rest.take(count as int);
+    let unit = pow2(8 * count);
+    lemma_pow2_pos(8 * count);
+    number_after(bytes, start);
+    number_of_two_parts(rest, count);
+    number_is_bounded(number);
+    lemma_mod_multiples_vanish(
+        number_of(rest.skip(count as int)) as int,
+        number_of(number) as int,
+        unit as int,
+    );
+    lemma_small_mod(number_of(number), unit);
+    assert(number =~= bytes.subrange(start as int, start as int + count));
+}
+
 /// A number is a part with its lowest bits, and one with the others.
 pub proof fn number_has_two_parts(bytes: Seq<u8>, first_bit: nat, low_width: nat, high_width: nat)
     ensures
@@ -119,8 +144,8 @@ pub proof fn number_is_in_window(
     window: Seq<u8>,
 )
     requires
-        width <= 57,
-        start == first_bit / 8,
+        8 * start <= first_bit,
+        first_bit - 8 * start + width <= 64,
         start <= bytes.len(),
         window == bytes.subrange(
             start as int,
@@ -131,11 +156,11 @@ pub proof fn number_is_in_window(
             },
         ),
     ensures
-        number_at_bit(bytes, first_bit, width) == number_of(window) / pow2(first_bit % 8) % pow2(
-            width,
-        ),
+        number_at_bit(bytes, first_bit, width) == number_of(window) / pow2(
+            (first_bit - 8 * start) as nat,
+        ) % pow2(width),
 {
-    let skipped = first_bit % 8;
+    let skipped = (first_bit - 8 * start) as nat;
     let rest = bytes.skip(start as int);
     lemma_pow2_pos(8 * start);
     lemma_pow2_pos(skipped);
