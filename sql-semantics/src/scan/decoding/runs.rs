@@ -4,6 +4,12 @@
 //! `Run::Repeated`, so it only has to look at one of them.
 
 #[cfg(verus_only)]
+use crate::facts::differences::bytes_after_both;
+#[cfg(verus_only)]
+use crate::facts::first_bytes::{
+    packed_number_is_in_first_bytes, rest_starts_with_rest, starts_with, varint_is_in_first_bytes,
+};
+#[cfg(verus_only)]
 use crate::facts::packed_bits::{number_is_bounded, number_of_two_parts};
 use crate::pipeline::blocks::write_block;
 #[cfg(verus_only)]
@@ -74,19 +80,19 @@ pub open spec fn packed_from(bytes: Seq<u8>, width: u32, first: nat, count: nat)
     Seq::new(count, |i: int| packed_number(bytes, width as nat, first + i))
 }
 
-/// What is left of a run.
+/// A run, or what is left of one, without the bytes that it is in.
 #[derive(Clone, Copy)]
-enum OpenRun {
+pub enum RunPlace {
     Repeated { number: u32, count: usize },
     /// The bytes of the run start at `start`.
     Packed { start: usize, first: usize, count: usize },
 }
 
-impl OpenRun {
-    spec fn numbers(self, bytes: Seq<u8>, width: u32) -> Seq<nat> {
+impl RunPlace {
+    pub open spec fn numbers(self, bytes: Seq<u8>, width: u32) -> Seq<nat> {
         match self {
-            OpenRun::Repeated { number, count } => repeat(number as nat, count as nat),
-            OpenRun::Packed { start, first, count } => packed_from(
+            RunPlace::Repeated { number, count } => repeat(number as nat, count as nat),
+            RunPlace::Packed { start, first, count } => packed_from(
                 after(bytes, start as nat),
                 width,
                 first as nat,
@@ -95,8 +101,8 @@ impl OpenRun {
         }
     }
 
-    spec fn is_in(self, bytes: Seq<u8>, width: u32) -> bool {
-        self matches OpenRun::Packed { start, first, count } ==> {
+    pub open spec fn is_in(self, bytes: Seq<u8>, width: u32) -> bool {
+        self matches RunPlace::Packed { start, first, count } ==> {
             &&& start <= bytes.len()
             &&& first + count <= u32::MAX
             &&& (first + count) * width <= 8 * (bytes.len() - start)
@@ -104,14 +110,117 @@ impl OpenRun {
     }
 
     #[inline(always)]
-    fn count(&self) -> (count: usize)
+    pub fn count(&self) -> (count: usize)
         ensures
             forall|bytes: Seq<u8>, width: u32|
                 count == (#[trigger] self.numbers(bytes, width)).len(),
     {
         match self {
-            OpenRun::Repeated { count, .. } => *count,
-            OpenRun::Packed { count, .. } => *count,
+            RunPlace::Repeated { count, .. } => *count,
+            RunPlace::Packed { count, .. } => *count,
+        }
+    }
+
+    /// The run with the `bytes` that it is in.
+    #[inline(always)]
+    pub fn find_in<'a>(self, bytes: &'a [u8], width: Ghost<u32>) -> (run: Run<'a>)
+        requires
+            self.is_in(bytes@, width@),
+        ensures
+            run.numbers(width@) == self.numbers(bytes@, width@),
+            run.is_complete(width@),
+    {
+        match self {
+            RunPlace::Repeated { number, count } => Run::Repeated { number, count },
+            RunPlace::Packed { start, first, count } => Run::Packed {
+                bytes: skip_bytes(bytes, start),
+                first,
+                count,
+            },
+        }
+    }
+}
+
+/// Where the last run of `bytes` ends that is completely there.
+pub open spec fn end_of_runs(bytes: Seq<u8>, width: nat) -> nat
+    decreases bytes.len(),
+{
+    match varint(bytes) {
+        Some((header, header_len)) => {
+            let run = after(bytes, header_len);
+            let len = if header % 2 == 0 {
+                repeated_number_len(width)
+            } else {
+                header / 2 * width
+            };
+            if header_len == 0 || len > run.len() {
+                0
+            } else {
+                header_len + len + end_of_runs(after(run, len), width)
+            }
+        },
+        None => 0,
+    }
+}
+
+/// The runs in the `first` ones of these bytes are the first runs of all of them.
+pub proof fn runs_are_in_first_bytes(bytes: Seq<u8>, first: Seq<u8>, width: nat)
+    requires
+        starts_with(bytes, first),
+    ensures
+        end_of_runs(first, width) <= first.len(),
+        numbers_in_runs(bytes, width) == numbers_in_runs(first, width) + numbers_in_runs(
+            after(bytes, end_of_runs(first, width)),
+            width,
+        ),
+    decreases first.len(),
+{
+    let numbers = numbers_in_runs(bytes, width);
+    assert(after(bytes, 0) =~= bytes);
+    assert(Seq::<nat>::empty() + numbers =~= numbers);
+    if let Some((header, header_len)) = varint(first) {
+        let run = after(first, header_len);
+        let len = if header % 2 == 0 {
+            repeated_number_len(width)
+        } else {
+            header / 2 * width
+        };
+        varint_is_in_first_bytes(bytes, first);
+        if header_len != 0 && len <= run.len() {
+            let run_in_bytes = after(bytes, header_len);
+            rest_starts_with_rest(bytes, first, header_len);
+            rest_starts_with_rest(run_in_bytes, run, len);
+            let rest = after(run, len);
+            let rest_in_bytes = after(run_in_bytes, len);
+            runs_are_in_first_bytes(rest_in_bytes, rest, width);
+            let end = end_of_runs(rest, width);
+            bytes_after_both(bytes, header_len, len);
+            bytes_after_both(bytes, header_len + len, end);
+            let of_run = if header % 2 == 0 {
+                assert(run.take(len as int) =~= run_in_bytes.take(len as int));
+                repeat(number_of(run.take(len as int)), header / 2)
+            } else {
+                let count = header / 2 * 8;
+                assert(count * width == 8 * len) by (nonlinear_arith)
+                    requires
+                        count == header / 2 * 8,
+                        len == header / 2 * width,
+                ;
+                assert forall|i: int| 0 <= i < count implies packed_number(run, width, i)
+                    == packed_number(run_in_bytes, width, i) by {
+                    assert((i + 1) * width <= count * width) by (nonlinear_arith)
+                        requires
+                            i + 1 <= count,
+                    ;
+                    packed_number_is_in_first_bytes(run_in_bytes, run, width, i as nat);
+                }
+                assert(unpack(run, width, count) =~= unpack(run_in_bytes, width, count));
+                unpack(run, width, count)
+            };
+            let later = numbers_in_runs(rest, width);
+            let after_end = numbers_in_runs(after(rest_in_bytes, end), width);
+            assert(numbers == of_run + (later + after_end));
+            assert(of_run + (later + after_end) =~= (of_run + later) + after_end);
         }
     }
 }
@@ -120,7 +229,7 @@ impl OpenRun {
 /// operator can keep it until it gets to the later rows of the page.
 pub struct RunReader {
     width: u32,
-    run: OpenRun,
+    run: RunPlace,
     /// Where the run after that starts.
     next: usize,
 }
@@ -146,6 +255,16 @@ impl RunReader {
         self.width
     }
 
+    /// Where the last run ends that is completely in `bytes`.
+    pub closed spec fn end(&self, bytes: Seq<u8>) -> nat {
+        self.next as nat + end_of_runs(after(bytes, self.next as nat), self.width as nat)
+    }
+
+    /// Whether there are numbers left of the last run that it went to.
+    pub closed spec fn has_run(&self) -> bool {
+        self.run.numbers(Seq::empty(), self.width).len() > 0
+    }
+
     /// Starts with the first number in `bytes`, whose numbers have `width` bits.
     pub fn new(bytes: &[u8], width: u32) -> (reader: Self)
         requires
@@ -153,9 +272,10 @@ impl RunReader {
         ensures
             reader.is_in(bytes@),
             reader.numbers_left(bytes@) == numbers_in_runs(bytes@, width as nat),
+            reader.end(bytes@) == end_of_runs(bytes@, width as nat),
             reader.width() == width,
     {
-        let reader = RunReader { width, run: OpenRun::Repeated { number: 0, count: 0 }, next: 0 };
+        let reader = RunReader { width, run: RunPlace::Repeated { number: 0, count: 0 }, next: 0 };
         proof {
             assert(after(bytes@, 0) =~= bytes@);
             assert(reader.numbers_left(bytes@) =~= numbers_in_runs(bytes@, width as nat));
@@ -186,6 +306,7 @@ impl RunReader {
             final(self).width() == old(self).width(),
             result matches Ok(run) ==> {
                 &&& final(self).is_in(bytes@)
+                &&& final(self).end(bytes@) == old(self).end(bytes@)
                 &&& match run {
                     Some(run) => {
                         &&& 0 < run.numbers(old(self).width()).len() <= most
@@ -202,6 +323,7 @@ impl RunReader {
                 self.is_in(bytes@),
                 self.width == old(self).width,
                 self.numbers_left(bytes@) == old(self).numbers_left(bytes@),
+                self.end(bytes@) == old(self).end(bytes@),
             ensures
                 self.run.numbers(bytes@, self.width).len() > 0,
             decreases bytes.len() - self.next,
@@ -215,40 +337,98 @@ impl RunReader {
             }
             self.open_run(bytes)?;
         }
+        proof {
+            assert(self.run.numbers(bytes@, self.width).len() == self.run.numbers(
+                Seq::empty(),
+                self.width,
+            ).len());
+        }
+        let run = self.take_run(most, Ghost(bytes@));
+        Ok(Some(run.find_in(bytes, Ghost(self.width))))
+    }
+
+    /// Goes to the next run that has numbers, if nothing is left of the last one. Returns whether
+    /// there is one. It also returns false if `bytes` end before the run does.
+    #[inline(always)]
+    pub fn go_to_next_run(&mut self, bytes: &[u8]) -> (is_there: bool)
+        requires
+            old(self).is_in(bytes@),
+        ensures
+            final(self).width() == old(self).width(),
+            final(self).is_in(bytes@),
+            final(self).end(bytes@) == old(self).end(bytes@),
+            final(self).numbers_left(bytes@) == old(self).numbers_left(bytes@),
+            is_there == final(self).has_run(),
+    {
+        while self.run.count() == 0
+            invariant
+                self.is_in(bytes@),
+                self.width == old(self).width,
+                self.numbers_left(bytes@) == old(self).numbers_left(bytes@),
+                self.end(bytes@) == old(self).end(bytes@),
+            ensures
+                self.run.numbers(bytes@, self.width).len() > 0,
+            decreases bytes.len() - self.next,
+        {
+            if self.next == bytes.len() || self.open_run(bytes).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Takes numbers of the run that it went to, `most` at the most.
+    #[inline(always)]
+    pub fn take_run(&mut self, most: usize, bytes: Ghost<Seq<u8>>) -> (run: RunPlace)
+        requires
+            old(self).is_in(bytes@),
+            old(self).has_run(),
+            most > 0,
+        ensures
+            final(self).width() == old(self).width(),
+            final(self).is_in(bytes@),
+            final(self).end(bytes@) == old(self).end(bytes@),
+            run.is_in(bytes@, old(self).width()),
+            0 < run.numbers(bytes@, old(self).width()).len() <= most,
+            old(self).numbers_left(bytes@) == run.numbers(bytes@, old(self).width())
+                + final(self).numbers_left(bytes@),
+    {
         let ghost width = self.width;
         let ghost all = self.run.numbers(bytes@, width);
         let ghost later = numbers_in_runs(after(bytes@, self.next as nat), width as nat);
         let run = match self.run {
-            OpenRun::Repeated { number, count } => {
+            RunPlace::Repeated { number, count } => {
                 let taken = if count < most {
                     count
                 } else {
                     most
                 };
-                self.run = OpenRun::Repeated { number, count: count - taken };
-                Run::Repeated { number, count: taken }
+                self.run = RunPlace::Repeated { number, count: count - taken };
+                RunPlace::Repeated { number, count: taken }
             },
-            OpenRun::Packed { start, first, count } => {
+            RunPlace::Packed { start, first, count } => {
                 let taken = if count < most {
                     count
                 } else {
                     most
                 };
-                self.run = OpenRun::Packed { start, first: first + taken, count: count - taken };
+                self.run = RunPlace::Packed { start, first: first + taken, count: count - taken };
                 proof {
                     assert((first + taken) * width <= (first + count) * width) by (nonlinear_arith)
                         requires
                             taken <= count,
                     ;
                 }
-                Run::Packed { bytes: skip_bytes(bytes, start), first, count: taken }
+                RunPlace::Packed { start, first, count: taken }
             },
         };
         proof {
-            assert(all =~= run.numbers(width) + self.run.numbers(bytes@, width));
-            assert(all + later =~= run.numbers(width) + (self.run.numbers(bytes@, width) + later));
+            let taken = run.numbers(bytes@, width);
+            let left = self.run.numbers(bytes@, width);
+            assert(all =~= taken + left);
+            assert(all + later =~= taken + (left + later));
         }
-        Ok(Some(run))
+        run
     }
 
     /// Goes to the next run, when nothing is left of the last one.
@@ -260,10 +440,12 @@ impl RunReader {
             old(self).run.numbers(bytes@, old(self).width).len() == 0,
         ensures
             final(self).width == old(self).width,
+            result is Err ==> *final(self) == *old(self),
             result is Ok ==> {
                 &&& final(self).is_in(bytes@)
                 &&& old(self).next < final(self).next
                 &&& final(self).numbers_left(bytes@) == old(self).numbers_left(bytes@)
+                &&& final(self).end(bytes@) == old(self).end(bytes@)
             },
     {
         let width = self.width;
@@ -287,7 +469,7 @@ impl RunReader {
                 return Err(create_error("a run ends before its number does"));
             }
             let number = read_short_number(run, number_len);
-            self.run = OpenRun::Repeated { number, count };
+            self.run = RunPlace::Repeated { number, count };
             self.next = start + number_len;
             proof {
                 assert(after(run@, number_len as nat) =~= after(bytes@, self.next as nat));
@@ -308,7 +490,7 @@ impl RunReader {
         if run.len() < len || count > (u32::MAX / 8) as usize {
             return Err(create_error("a run ends before its numbers do"));
         }
-        self.run = OpenRun::Packed { start, first: 0, count: count * 8 };
+        self.run = RunPlace::Packed { start, first: 0, count: count * 8 };
         self.next = start + len;
         proof {
             assert(after(run@, len as nat) =~= after(bytes@, self.next as nat));
@@ -333,7 +515,12 @@ impl RunReader {
                         after(bytes, start as nat),
                         self.width() as nat,
                     )
+                    &&& self.end(bytes) == start + end_of_runs(
+                        after(bytes, start as nat),
+                        self.width() as nat,
+                    )
                 },
+            start is None ==> self.has_run(),
     {
         if self.run.count() > 0 {
             return None;
@@ -365,8 +552,12 @@ impl RunReader {
                 after(bytes@, start as nat),
                 old(self).width() as nat,
             ),
+            final(self).end(bytes@) == start + end_of_runs(
+                after(bytes@, start as nat),
+                old(self).width() as nat,
+            ),
     {
-        self.run = OpenRun::Repeated { number: 0, count: 0 };
+        self.run = RunPlace::Repeated { number: 0, count: 0 };
         self.next = start;
         proof {
             assert(self.numbers_left(bytes@) =~= numbers_in_runs(
@@ -514,6 +705,8 @@ pub fn find_short_run<'a>(bytes: &'a [u8], width: u32, start: usize) -> (found: 
             &&& 0 < run.numbers(width).len() <= MOST_IN_SHORT_RUN
             &&& numbers_in_runs(after(bytes@, start as nat), width as nat) == run.numbers(width)
                 + numbers_in_runs(after(bytes@, end as nat), width as nat)
+            &&& start + end_of_runs(after(bytes@, start as nat), width as nat) == end
+                + end_of_runs(after(bytes@, end as nat), width as nat)
         },
 {
     if bytes.len() - start <= size_of::<u64>() {

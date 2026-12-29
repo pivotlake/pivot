@@ -8,9 +8,15 @@ use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::packed_numbers::unpack_numbers;
 use crate::scan::decoding::runs::{Run, RunReader, fill_places, find_short_run};
 #[cfg(verus_only)]
-use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run, numbers_after_more};
+use crate::scan::decoding::runs::{
+    are_next_numbers, end_of_runs, next_numbers_of_run, numbers_after_more,
+};
+use crate::scan::decoding::split_bytes::SplitBytes;
+use crate::scan::decoding::split_runs::SplitRunReader;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{after, numbers_in_runs};
+#[cfg(verus_only)]
+use crate::scan::stored_pages::buffer_bytes;
 use dispatch::UnaryError;
 use dispatch::arrays::SlabColumn;
 use dispatch::memory::MultiSlabBuffer;
@@ -222,6 +228,7 @@ impl<T: Copy> ValueTable<T> {
                 let before = old(reader).numbers_left(bytes@);
                 &&& first <= end <= final(places).len()
                 &&& final(reader).is_in(bytes@)
+                &&& final(reader).end(bytes@) == old(reader).end(bytes@)
                 &&& are_next_numbers(
                     before,
                     final(reader).numbers_left(bytes@),
@@ -255,6 +262,7 @@ impl<T: Copy> ValueTable<T> {
                 width <= MAX_WIDTH,
                 has_all_positions ==> pow2(width as nat) <= self.values().len(),
                 next <= bytes.len(),
+                next + end_of_runs(after(bytes@, next as nat), width as nat) == reader.end(bytes@),
                 are_next_numbers(
                     all,
                     numbers_in_runs(after(bytes@, next as nat), width as nat),
@@ -308,31 +316,30 @@ impl<T: Copy> ValueTable<T> {
     /// less, or if the table does not have one of them.
     pub fn read_values(
         &self,
-        reader: &mut RunReader,
-        bytes: &[u8],
+        reader: &mut SplitRunReader,
+        bytes: &SplitBytes,
         places: &mut [T],
     ) -> (result: Result<(), UnaryError>)
         requires
             self.is_valid(),
-            old(reader).is_in(bytes@),
+            old(reader).is_in(bytes.bytes()),
         ensures
             final(places).len() == old(places).len(),
             result is Ok ==> {
-                &&& final(reader).is_in(bytes@)
+                &&& final(reader).is_in(bytes.bytes())
                 &&& are_next_numbers(
-                    old(reader).numbers_left(bytes@),
-                    final(reader).numbers_left(bytes@),
+                    old(reader).numbers_left(bytes.bytes()),
+                    final(reader).numbers_left(bytes.bytes()),
                     final(places).len(),
                 )
                 &&& forall|i: int|
                     0 <= i < final(places).len() ==> self.has_value(
-                        old(reader).numbers_left(bytes@)[i],
+                        old(reader).numbers_left(bytes.bytes())[i],
                         #[trigger] final(places)[i],
                     )
             },
     {
-        let ghost all = reader.numbers_left(bytes@);
-        let ghost width = reader.width();
+        let ghost all = reader.numbers_left(bytes.bytes());
         let len = places.len();
         let width = reader.get_width();
         let has_all_positions = self.has_all_positions(width);
@@ -345,28 +352,34 @@ impl<T: Copy> ValueTable<T> {
             invariant
                 self.is_valid(),
                 done <= len == places.len() == old(places).len(),
-                reader.is_in(bytes@),
+                reader.is_in(bytes.bytes()),
                 reader.width() == width <= MAX_WIDTH,
                 has_all_positions ==> pow2(width as nat) <= self.values().len(),
-                all == old(reader).numbers_left(bytes@),
-                are_next_numbers(all, reader.numbers_left(bytes@), done),
+                all == old(reader).numbers_left(bytes.bytes()),
+                are_next_numbers(all, reader.numbers_left(bytes.bytes()), done),
                 forall|i: int|
                     0 <= i < done ==> self.has_value(all[i], #[trigger] places[i]),
             ensures
                 done == len,
             decreases len - done,
         {
-            let ghost before = reader.numbers_left(bytes@);
+            let ghost before = reader.numbers_left(bytes.bytes());
+            let ghost in_piece = reader.reader.numbers_left(buffer_bytes(reader.piece));
             let ghost earlier = places@;
-            let end = self.read_short_runs(reader, bytes, &mut unpacked, places, done)?;
+            let end = self.read_short_runs(
+                &mut reader.reader,
+                &reader.piece,
+                &mut unpacked,
+                places,
+                done,
+            )?;
             proof {
-                numbers_after_more(
-                    all,
-                    before,
-                    reader.numbers_left(bytes@),
-                    done,
-                    (end - done) as usize,
-                );
+                let left = reader.numbers_left(bytes.bytes());
+                let count = (end - done) as usize;
+                assert(left =~= before.skip(count as int));
+                assert forall|i: int| 0 <= i < count implies
+                    before[i] == #[trigger] in_piece[i] by {}
+                numbers_after_more(all, before, left, done, count);
                 assert forall|i: int| 0 <= i < end implies self.has_value(
                     all[i],
                     #[trigger] places[i],
@@ -382,15 +395,15 @@ impl<T: Copy> ValueTable<T> {
             if done == len {
                 break ;
             }
-            let ghost before = reader.numbers_left(bytes@);
+            let ghost before = reader.numbers_left(bytes.bytes());
+            reader.go_to_next_run(bytes)?;
             let most = if len - done < POSITIONS_AT_ONCE {
                 len - done
             } else {
                 POSITIONS_AT_ONCE
             };
-            let Some(run) = reader.read_run(bytes, most)? else {
-                return Err(create_error("a page has less positions than values"));
-            };
+            let run = reader.take_run(most, Ghost(bytes.bytes()));
+            let run = run.find_in(&reader.piece, Ghost(width));
             let count = run.count();
             let ghost earlier = places@;
             let ghost of_run = run.numbers(width);
@@ -404,7 +417,7 @@ impl<T: Copy> ValueTable<T> {
                 places_of_run,
             )?;
             proof {
-                next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes@), done);
+                next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes.bytes()), done);
                 assert forall|i: int| 0 <= i < done + count implies self.has_value(
                     all[i],
                     #[trigger] places[i],

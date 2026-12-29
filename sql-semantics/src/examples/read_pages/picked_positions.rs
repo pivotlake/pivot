@@ -16,9 +16,11 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::packed_numbers::{GROUP_LEN, read_packed_number, unpack_numbers};
-use crate::scan::decoding::runs::{Run, RunReader, fill_places};
+use crate::scan::decoding::runs::{Run, fill_places};
 #[cfg(verus_only)]
 use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run};
+use crate::scan::decoding::split_bytes::SplitBytes;
+use crate::scan::decoding::split_runs::SplitRunReader;
 use crate::scan::decoding::value_tables::{ValueTable, are_less};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::packed_number;
@@ -46,25 +48,25 @@ const CLOSE_ROWS: u32 = 64;
 /// one of those that are picked.
 pub fn read_picked_positions<T: Copy>(
     table: &ValueTable<T>,
-    reader: &mut RunReader,
-    bytes: &[u8],
+    reader: &mut SplitRunReader,
+    bytes: &SplitBytes,
     picked: &[u32],
     places: &mut [T],
 ) -> (result: Result<(), UnaryError>)
     requires
         table.is_valid(),
-        old(reader).is_in(bytes@),
+        old(reader).is_in(bytes.bytes()),
         0 < picked.len() == old(places).len(),
         is_ascending(picked@),
         picked[picked.len() - 1] - picked[0] < usize::MAX,
     ensures
         final(places).len() == old(places).len(),
         result is Ok ==> {
-            let all = old(reader).numbers_left(bytes@);
-            &&& final(reader).is_in(bytes@)
+            let all = old(reader).numbers_left(bytes.bytes());
+            &&& final(reader).is_in(bytes.bytes())
             &&& are_next_numbers(
                 all,
-                final(reader).numbers_left(bytes@),
+                final(reader).numbers_left(bytes.bytes()),
                 (picked[picked.len() - 1] - picked[0] + 1) as usize,
             )
             &&& forall|i: int|
@@ -74,7 +76,7 @@ pub fn read_picked_positions<T: Copy>(
                 )
         },
 {
-    let ghost all = reader.numbers_left(bytes@);
+    let ghost all = reader.numbers_left(bytes.bytes());
     let width = reader.get_width();
     let has_all_positions = table.has_all_positions(width);
     let mut unpacked = [0u32;UNPACKED_AT_ONCE];
@@ -90,7 +92,7 @@ pub fn read_picked_positions<T: Copy>(
     while done < len
         invariant
             table.is_valid(),
-            reader.is_in(bytes@),
+            reader.is_in(bytes.bytes()),
             reader.width() == width <= MAX_WIDTH,
             has_all_positions ==> pow2(width as nat) <= table.values().len(),
             done <= len == picked.len() == places.len() == old(places).len(),
@@ -100,8 +102,8 @@ pub fn read_picked_positions<T: Copy>(
             passed <= row_count,
             done < len ==> passed <= picked[done as int] - first,
             done == len ==> passed == row_count,
-            all == old(reader).numbers_left(bytes@),
-            are_next_numbers(all, reader.numbers_left(bytes@), passed),
+            all == old(reader).numbers_left(bytes.bytes()),
+            are_next_numbers(all, reader.numbers_left(bytes.bytes()), passed),
             forall|i: int|
                 0 <= i < done ==> table.has_value(
                     all[picked[i] - first],
@@ -112,14 +114,14 @@ pub fn read_picked_positions<T: Copy>(
         proof {
             positions_are_apart(picked@, done as int, len - 1);
         }
-        let ghost before = reader.numbers_left(bytes@);
-        let Some(run) = reader.read_run(bytes, row_count - passed)? else {
-            return Err(create_error("a page has less positions than values"));
-        };
+        let ghost before = reader.numbers_left(bytes.bytes());
+        reader.go_to_next_run(bytes)?;
+        let run = reader.take_run(row_count - passed, Ghost(bytes.bytes()));
+        let run = run.find_in(&reader.piece, Ghost(width));
         let ghost of_run = run.numbers(width);
         let run_end = passed + run.count();
         proof {
-            next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes@), passed);
+            next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes.bytes()), passed);
         }
         let count = count_rows_before(picked, done, run_end);
         if count > 0 {
