@@ -25,10 +25,9 @@ pub(super) trait ClaimQueue<T> {
 ///
 /// A claim is one add to the index the next claim takes: no other claim
 /// defeats it, and it writes that index alone of what the queue's workers
-/// share. A
-/// scan whose filter prunes most of its row groups takes each of them off a
-/// queue, on every worker it prunes on, so what a claim costs here is most
-/// of what such a row group costs.
+/// share. A scan whose filter prunes most of its row groups takes each of
+/// them off a queue, on every worker it prunes on, so what a claim costs
+/// here is most of what such a row group costs.
 pub(super) struct PrefilledQueue<T> {
     items: Box<[T]>,
     next_index: NextItemIndex,
