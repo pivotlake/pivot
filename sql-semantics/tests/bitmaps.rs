@@ -165,6 +165,23 @@ fn a_builder_has_the_bits_that_were_added() {
 }
 
 #[test]
+fn a_buffer_has_the_bits_of_its_builder() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let source = create_bits(4);
+
+    for (first, count) in PARTS {
+        let mut builder = BitmapBuilder::with_capacity(&mut allocator, BIT_COUNT);
+        builder.append_bits(&source, first, count);
+
+        let buffer = builder.into_buffer();
+
+        let bits = list_bits(buffer.as_slice());
+        assert_eq!(bits[..count], list_bits(&source)[first..first + count]);
+    }
+}
+
+#[test]
 fn a_builder_moves_its_last_bits_to_their_rows() {
     init_test_free_pool(64);
     let mut allocator = SlabAllocator::new(false);
