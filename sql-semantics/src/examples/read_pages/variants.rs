@@ -4,7 +4,10 @@
 //! encoding. This reads the columns that the path leads to, and finds the rest of the path in the
 //! bytes of each variant. Pivot casts the values that are not simple to cast.
 
-use super::columns::{ColumnToRead, RowsToRead};
+use super::column_readers::KeptColumn;
+use super::columns::RowsToRead;
+#[cfg(verus_only)]
+use super::columns::has_stored_values;
 #[cfg(verus_only)]
 use crate::facts::arrivals::{rows_of_one, rows_of_two_lists};
 use crate::pipeline::batch::Batch;
@@ -57,6 +60,32 @@ pub struct VariantToRead<'a> {
     /// The type of the values: that of a variant, or what they are cast to.
     pub column_type: &'a Type,
     pub rows: RowsToRead<'a>,
+}
+
+/// What is kept of the columns that the last values of a variant came from.
+pub struct KeptVariant {
+    metadata: KeptColumn,
+    encoded: KeptColumn,
+    typed: KeptColumn,
+}
+
+impl KeptVariant {
+    pub closed spec fn is_valid(&self) -> bool {
+        &&& self.metadata.is_valid()
+        &&& self.encoded.is_valid()
+        &&& self.typed.is_valid()
+    }
+
+    pub fn create() -> (kept: Self)
+        ensures
+            kept.is_valid(),
+    {
+        KeptVariant {
+            metadata: KeptColumn::create(),
+            encoded: KeptColumn::create(),
+            typed: KeptColumn::create(),
+        }
+    }
 }
 
 /// Where the value of a row is.
@@ -131,11 +160,16 @@ impl<'a> VariantToRead<'a> {
 
     /// Decodes the values. Fails if one is an object some of whose fields are stored apart: nothing
     /// here puts those together.
-    pub fn read(&self, allocator: &mut SlabAllocator) -> (result: Result<ArrayRef, UnaryError>)
+    pub fn read(&self, allocator: &mut SlabAllocator, kept: &mut KeptVariant) -> (result: Result<
+        ArrayRef,
+        UnaryError,
+    >)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            old(kept).is_valid(),
         ensures
             result matches Ok(values) ==> {
+                &&& final(kept).is_valid()
                 &&& values.values().len() == self.rows.len()
                 &&& values.column_type() == *self.column_type
                 &&& forall|i: int|
@@ -143,9 +177,9 @@ impl<'a> VariantToRead<'a> {
             },
     {
         let (node, start) = find_node(&self.stored.node, self.stored.path);
-        let metadata = self.read_bytes(allocator, &self.stored.metadata)?;
-        let encoded = self.read_bytes(allocator, &node.value)?;
-        let typed = self.read_typed_values(allocator, node, start)?;
+        let metadata = self.read_bytes(allocator, &mut kept.metadata, &self.stored.metadata)?;
+        let encoded = self.read_bytes(allocator, &mut kept.encoded, &node.value)?;
+        let typed = self.read_typed_values(allocator, &mut kept.typed, node, start)?;
         let columns = ColumnsAtPath {
             node,
             start,
@@ -177,26 +211,26 @@ impl<'a> VariantToRead<'a> {
     fn read_typed_values<'b>(
         &self,
         allocator: &mut SlabAllocator,
+        kept: &mut KeptColumn,
         node: &'b VariantNode<'_>,
         start: usize,
     ) -> (result: Result<Option<TypedColumn<'b>>, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
             start <= self.stored.path@.len(),
+            old(kept).is_valid(),
         ensures
-            result matches Ok(typed) ==> self.has_typed(typed, *node, start as int),
+            result matches Ok(typed) ==> {
+                &&& final(kept).is_valid()
+                &&& self.has_typed(typed, *node, start as int)
+            },
     {
         if start < self.stored.path.len() {
             return Ok(None);
         }
         match &node.typed_value {
             Some(TypedValue::Scalar(stored, scalar_type)) => {
-                let column = ColumnToRead {
-                    stored: *stored,
-                    column_type: scalar_type,
-                    rows: self.rows,
-                };
-                let values = column.read(allocator)?;
+                let values = kept.read(allocator, *stored, scalar_type, self.rows)?;
                 Ok(Some(TypedColumn { null_rows: NullRows::new(&values), values, scalar_type }))
             },
             Some(TypedValue::Object(_)) => Err(
@@ -207,22 +241,23 @@ impl<'a> VariantToRead<'a> {
     }
 
     /// Reads a column with binary data, if there is one.
-    fn read_bytes(&self, allocator: &mut SlabAllocator, stored: &Option<StoredColumn<'a>>) -> (result:
-        Result<Option<ArrayRef>, UnaryError>)
+    fn read_bytes(
+        &self,
+        allocator: &mut SlabAllocator,
+        kept: &mut KeptColumn,
+        stored: &Option<StoredColumn<'a>>,
+    ) -> (result: Result<Option<ArrayRef>, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            old(kept).is_valid(),
         ensures
-            result matches Ok(values) ==> self.are_bytes_of(values, *stored),
+            result matches Ok(values) ==> {
+                &&& final(kept).is_valid()
+                &&& self.are_bytes_of(values, *stored)
+            },
     {
         match stored {
-            Some(stored) => {
-                let column = ColumnToRead {
-                    stored: *stored,
-                    column_type: &Type::Binary,
-                    rows: self.rows,
-                };
-                Ok(Some(column.read(allocator)?))
-            },
+            Some(stored) => Ok(Some(kept.read(allocator, *stored, &Type::Binary, self.rows)?)),
             None => Ok(None),
         }
     }

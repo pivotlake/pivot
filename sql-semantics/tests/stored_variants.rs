@@ -20,9 +20,11 @@ use parquet_variant_compute::{VariantArray, cast_to_variant};
 use parquet_variant_json::VariantToJson;
 use planner::types::Type;
 use serde_json::{Map, Value as Json};
-use sql_semantics::examples::read_pages::columns::{ColumnToRead, RowsToRead};
+use sql_semantics::examples::read_pages::column_readers::KeptColumn;
+use sql_semantics::examples::read_pages::columns::RowsToRead;
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
-use sql_semantics::scan::decoding::page_parts::{find_page_parts, read_levels};
+use sql_semantics::scan::decoding::page_parts::{count_bits, find_page_parts};
+use sql_semantics::scan::decoding::runs::RunReader;
 use std::collections::BTreeMap;
 
 /// What the columns of a node have in the rows of a range.
@@ -49,12 +51,10 @@ impl RangeReader {
             first_row: self.first_row,
             count: self.row_count,
         };
-        let column = ColumnToRead {
-            stored,
-            column_type,
-            rows,
-        };
-        column.read(&mut self.allocator).unwrap()
+        let mut column = KeptColumn::create();
+        column
+            .read(&mut self.allocator, stored, column_type, rows)
+            .unwrap()
     }
 
     fn read_node(&mut self, node: &VariantNode<'_>) -> NodeValues {
@@ -78,7 +78,7 @@ impl RangeReader {
     }
 
     /// Reads which rows have an object from the definition levels.
-    fn read_presence(&mut self, presence: &ObjectPresence<'_>) -> Vec<bool> {
+    fn read_presence(&self, presence: &ObjectPresence<'_>) -> Vec<bool> {
         let mut has_object = BTreeMap::new();
         for page in presence.column.pages() {
             let (PageBytes::Plain(buffers) | PageBytes::Dictionary(buffers)) = page.bytes() else {
@@ -87,16 +87,12 @@ impl RangeReader {
             let bytes = buffers.concat();
             let max_level = presence.column.max_definition_level();
             let parts = find_page_parts(&bytes, max_level).unwrap();
-            let levels = read_levels(
-                &mut self.allocator,
-                parts.levels,
-                max_level,
-                page.row_count() as usize,
-            );
-            let levels = levels.unwrap();
-            for i in 0..levels.len() {
-                let is_there = levels.as_slice()[i] >= presence.level as u32;
-                has_object.insert(page.first_row() + i as u32, is_there);
+            let mut levels = vec![0; page.row_count() as usize];
+            RunReader::new(parts.levels, count_bits(max_level))
+                .read_numbers(parts.levels, &mut levels)
+                .unwrap();
+            for (row, level) in (page.first_row()..).zip(levels) {
+                has_object.insert(row, level >= presence.level as u32);
             }
         }
         let rows = self.first_row..self.first_row + self.row_count as u32;

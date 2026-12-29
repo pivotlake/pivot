@@ -1,16 +1,22 @@
 //! An operator that decodes the pages of a scan itself. It takes the place of pivot's decoder in
 //! the chain.
 
+pub mod column_readers;
+pub mod column_writers;
 pub mod columns;
+pub mod dictionaries;
+pub mod held_values;
+pub mod open_page;
 pub mod page_values;
 pub mod ranges;
 pub mod row_groups;
 pub mod table;
+pub mod value_reader;
 pub mod variants;
 
-use self::ranges::read_rows;
+use self::ranges::{KeptParts, read_rows};
 #[cfg(verus_only)]
-use self::ranges::types_of;
+use self::ranges::{are_all_valid, types_of};
 #[cfg(verus_only)]
 use crate::facts::arrivals::rows_of_two_lists;
 #[cfg(verus_only)]
@@ -61,6 +67,8 @@ spec fn has_rows_of_range(taken: Taken<DecodeRange, RecordBatch>, types: Seq<Typ
 
 pub struct ReadPages {
     column_types: Vec<Type>,
+    /// What is kept of each column for the next range.
+    kept: Vec<KeptParts>,
     allocator: SlabAllocator,
     history: Ghost<Seq<Taken<DecodeRange, RecordBatch>>>,
 }
@@ -73,8 +81,17 @@ impl ReadPages {
             operator.definition() == decodes_ranges_with(column_types@),
             operator.history() == Seq::<Taken<DecodeRange, RecordBatch>>::empty(),
     {
+        let mut kept: Vec<KeptParts> = Vec::new();
+        for column in 0..column_types.len()
+            invariant
+                kept.len() == column,
+                are_all_valid(kept@),
+        {
+            kept.push(KeptParts::create());
+        }
         ReadPages {
             column_types,
+            kept,
             allocator: SlabAllocator::new(false),
             history: Ghost(Seq::empty()),
         }
@@ -88,7 +105,9 @@ impl operator::UnarySpecImpl<DecodeRange, RecordBatch> for ReadPages {
     }
 
     closed spec fn invariant(&self) -> bool {
-        forall|i: int|
+        &&& self.kept.len() == self.column_types.len()
+        &&& are_all_valid(self.kept@)
+        &&& forall|i: int|
             0 <= i < self.history@.len() ==> has_rows_of_range(
                 #[trigger] self.history@[i],
                 self.column_types@,
@@ -132,6 +151,8 @@ impl Unary<DecodeRange, RecordBatch> for ReadPages {
                 start <= row_count == range.requested_rows().len(),
                 has_rows_of_types(range, types),
                 self.column_types@ == types,
+                self.kept.len() == types.len(),
+                are_all_valid(self.kept@),
                 self.history@ == old(self).history@,
                 sender.sent() == sent_before + sent,
                 forall|i: int|
@@ -145,7 +166,14 @@ impl Unary<DecodeRange, RecordBatch> for ReadPages {
             } else {
                 MAX_NEW_ROWS
             };
-            let batch = read_rows(&mut self.allocator, &range, &self.column_types, start, count)?;
+            let batch = read_rows(
+                &mut self.allocator,
+                &mut self.kept,
+                &range,
+                &self.column_types,
+                start,
+                count,
+            )?;
             sender.send(batch)?;
             proof {
                 let one = seq![batch];

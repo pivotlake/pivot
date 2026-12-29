@@ -1,6 +1,8 @@
 //! Where the bits of a number are in the bytes of a page.
 
+use crate::pipeline::bitmaps::is_bit_set;
 use crate::pipeline::bytes::number_of;
+use crate::scan::page_encoding::packed_number;
 use vstd::arithmetic::div_mod::{
     lemma_breakdown, lemma_div_denominator, lemma_div_multiples_vanish_fancy,
     lemma_hoist_over_denominator, lemma_mod_multiples_vanish,
@@ -40,9 +42,12 @@ pub proof fn number_of_two_parts(bytes: Seq<u8>, count: nat)
     if count == 0 {
         assert(bytes.skip(0) =~= bytes);
         assert(number_of(bytes.take(0)) == 0);
-        assert(pow2(8 * count) * number_of(bytes) == number_of(bytes)) by {
-            assert(8 * count == 0);
-        }
+        let unit = pow2(8 * count);
+        assert(unit == 1);
+        assert(unit * number_of(bytes) == number_of(bytes)) by (nonlinear_arith)
+            requires
+                unit == 1,
+        ;
     } else {
         let rest = bytes.drop_first();
         let fewer = (count - 1) as nat;
@@ -165,6 +170,59 @@ pub proof fn number_is_in_window(
     } else {
         assert(window =~= rest);
     }
+}
+
+proof fn later_bytes_do_not_change_a_bit(byte: u8, later: nat, i: nat)
+    requires
+        i < 8,
+    ensures
+        (byte + 256 * later) / pow2(i) as int % 2 == byte as int / pow2(i) as int % 2,
+{
+    let power = pow2(i) as int;
+    let above = (7 - i) as nat;
+    let high = pow2(above) * later;
+    lemma2_to64();
+    lemma_pow2_pos(i);
+    lemma_pow2_adds(1, above);
+    lemma_pow2_adds(i, 1 + above);
+    lemma_mul_is_associative(2, pow2(above) as int, later as int);
+    lemma_mul_is_associative(power, pow2(1 + above) as int, later as int);
+    assert(byte + 256 * later == byte + power * (2 * high));
+    lemma_mul_is_commutative(power, 2 * high as int);
+    lemma_hoist_over_denominator(byte as int, 2 * high as int, power as nat);
+    lemma_mod_multiples_vanish(high as int, byte as int / power, 2);
+}
+
+/// A number with one bit is that bit of its byte.
+pub proof fn number_is_a_bit(bytes: Seq<u8>, i: nat)
+    requires
+        i < 8 * bytes.len(),
+    ensures
+        packed_number(bytes, 1, i as int) <= 1,
+        (packed_number(bytes, 1, i as int) == 1) == is_bit_set(bytes, i as int),
+{
+    let start = i / 8;
+    let skipped = i % 8;
+    let rest = bytes.skip(start as int);
+    let byte = bytes[start as int];
+    let later = number_of(rest.drop_first());
+    lemma2_to64();
+    lemma_pow2_pos(8 * start);
+    lemma_pow2_pos(skipped);
+    number_after(bytes, start);
+    lemma_pow2_adds(8 * start, skipped);
+    lemma_div_denominator(
+        number_of(bytes) as int,
+        pow2(8 * start) as int,
+        pow2(skipped) as int,
+    );
+    assert(8 * start + skipped == i);
+    assert(rest[0] == byte);
+    assert(number_of(rest) == byte + 256 * later);
+    later_bytes_do_not_change_a_bit(byte, later, skipped);
+    let shift = skipped as u8;
+    assert((byte >> shift) & 1 == (byte >> shift) % 2) by (bit_vector);
+    vstd::bits::lemma_u8_shr_is_div(byte, shift);
 }
 
 /// How a processor takes the bits out.

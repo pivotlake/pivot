@@ -1,10 +1,10 @@
 //! Reads the numbers of a page that has the differences between them.
 
 use crate::pipeline::operator::create_error;
-#[cfg(verus_only)]
-use crate::pipeline::ring_memory::SlabValues;
 use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
-use crate::scan::decoding::packed_numbers::read_long_packed_number;
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+use crate::scan::decoding::packed_numbers::{MAX_WIDTH, read_long_packed_number, unpack_numbers};
 use crate::scan::decoding::varints::{read_signed_varint, read_varint, skip_bytes};
 #[cfg(verus_only)]
 use crate::scan::delta_encoding::{
@@ -278,6 +278,8 @@ impl DifferenceReader<'_> {
                 })
             },
     {
+        hide(add_differences);
+        hide(number_after);
         let ghost first_numbers = numbers.values();
         let ghost first_differences = self.differences@;
         let (smallest, smallest_len) = read_signed_varint(self.bytes)?;
@@ -478,55 +480,96 @@ impl DifferenceReader<'_> {
         let ghost all = before + packed;
         let mut last = self.last;
         proof {
-            assert(before + packed.take(0) =~= before);
             sums_depend_on_first(before, packed, before.len());
         }
-        for i in 0..count
+        broadcast use group_ring_memory;
+
+        let ghost numbers_before = numbers.values();
+        let places = numbers.spare_mut(count);
+        let mut read = [0u64;DIFFERENCES_AT_ONCE];
+        let mut done = 0;
+        while done < count
             invariant
                 width <= 64,
-                count <= u32::MAX,
+                done <= count <= u32::MAX,
                 count * width <= 8 * bytes.len(),
                 packed == unpack(bytes@, width as nat, count as nat).map_values(
                     |number: nat| smallest + number,
                 ),
                 packed.len() == count,
                 all == before + packed,
-                numbers.values().len() == before.len() + i + 1,
-                numbers.capacity() == old(numbers).capacity(),
-                before.len() + 1 + count <= numbers.capacity(),
-                numbers.values() == add_differences(first_number@, before + packed.take(i as int)),
-                last == number_after(first_number@, all, (before.len() + i) as nat),
+                places.len() == count,
+                last == number_after(first_number@, all, (before.len() + done) as nat),
+                forall|i: int|
+                    0 <= i < done ==> #[trigger] places[i] == number_after(
+                        first_number@,
+                        all,
+                        (before.len() + i + 1) as nat,
+                    ),
+            decreases count - done,
         {
+            let next_count = if count - done < DIFFERENCES_AT_ONCE {
+                count - done
+            } else {
+                DIFFERENCES_AT_ONCE
+            };
+            let ghost places_before = places@;
+            let (differences, _) = read.split_at_mut(next_count);
             proof {
-                assert((i + 1) * width <= count * width) by (nonlinear_arith)
+                assert((done + next_count) * width <= count * width) by (nonlinear_arith)
                     requires
-                        i + 1 <= count,
+                        done + next_count <= count,
                 ;
             }
-            let number = read_long_packed_number(bytes, width, i);
-            let ghost earlier = last;
-            last = last.wrapping_add(smallest as u64).wrapping_add(number);
+            read_differences(bytes, width, done, smallest, differences);
+            let (_, rest) = places.split_at_mut(done);
+            let (next, _) = rest.split_at_mut(next_count);
             proof {
-                let count_before = (before.len() + i) as nat;
-                let sum = first_number@ + sum_of_first(all, count_before);
-                assert(all[count_before as int] == smallest + number);
-                add_to_bits(sum, smallest, number);
-                let read = before + packed.take(i as int);
-                let next = before + packed.take(i + 1);
-                assert(next =~= read.push(smallest + number));
-                assert(numbers.values().push(last) =~= add_differences(first_number@, next)) by {
-                    assert forall|k: int| 0 <= k <= next.len() implies #[trigger] add_differences(
-                        first_number@,
-                        next,
-                    )[k] == numbers.values().push(last)[k] by {
-                        sums_are_equal(next, all, k as nat);
-                        if k <= read.len() {
-                            sums_are_equal(read, all, k as nat);
-                        }
+                assert forall|i: int| 0 <= i < next_count implies #[trigger] differences[i]
+                    == bits_of(all[before.len() + done + i]) by {
+                    assert(packed[done + i] == smallest + packed_number(
+                        bytes@,
+                        width as nat,
+                        done + i,
+                    ));
+                }
+            }
+            last = add_up(
+                last,
+                differences,
+                next,
+                Ghost(first_number@),
+                Ghost(all),
+                Ghost((before.len() + done) as nat),
+            );
+            proof {
+                assert forall|i: int| 0 <= i < done + next_count implies #[trigger] places[i]
+                    == number_after(first_number@, all, (before.len() + i + 1) as nat) by {
+                    if i < done {
+                        assert(places[i] == places_before[i]);
+                    } else {
+                        assert(places[i] == next[i - done]);
                     }
                 }
             }
-            numbers.push(last);
+            done += next_count;
+        }
+        let ghost written = places@;
+        proof {
+            assert(numbers.values() == numbers_before + written);
+            assert(numbers.values() =~= add_differences(first_number@, all)) by {
+                assert forall|k: int| 0 <= k <= all.len() implies #[trigger] add_differences(
+                    first_number@,
+                    all,
+                )[k] == numbers.values()[k] by {
+                    if k <= before.len() {
+                        sums_are_equal(before, all, k as nat);
+                        assert(numbers.values()[k] == numbers_before[k]);
+                    } else {
+                        assert(numbers.values()[k] == written[k - before.len() - 1]);
+                    }
+                }
+            }
         }
         let len = self.part_len * width as usize / 8;
         let bytes_left = self.bytes.len();
@@ -538,7 +581,6 @@ impl DifferenceReader<'_> {
             slice_subrange(bytes, 0, 0)
         };
         proof {
-            assert(packed.take(count as int) =~= packed);
             assert(all.skip(before.len() as int) =~= packed);
             if len > bytes_left {
                 assert(self.bytes@ =~= Seq::empty());
@@ -582,19 +624,156 @@ proof fn bits_of_signed(number: i64)
 }
 
 /// Adding the bits of two numbers gives the bits of their sum.
-proof fn add_to_bits(sum: int, smallest: i64, number: u64)
+proof fn add_to_bits(left: int, right: int)
     ensures
-        bits_of(sum).wrapping_add(smallest as u64).wrapping_add(number) == bits_of(
-            sum + (smallest + number),
-        ),
+        bits_of(left).wrapping_add(bits_of(right)) == bits_of(left + right),
 {
     let modulus = 0x1_0000_0000_0000_0000int;
     lemma2_to64_rest();
-    bits_of_signed(smallest);
-    lemma_add_mod_noop(sum, smallest as int, modulus);
-    lemma_add_mod_noop(sum + smallest, number as int, modulus);
-    let first = bits_of(sum).wrapping_add(smallest as u64);
-    assert(first == bits_of(sum + smallest));
+    lemma_add_mod_noop(left, right, modulus);
+}
+
+/// How many differences are read before these are added to the numbers.
+const DIFFERENCES_AT_ONCE: usize = 32;
+
+/// Reads the differences of a part whose numbers have `width` bits, from the one at `first` on.
+fn read_differences(
+    bytes: &[u8],
+    width: u32,
+    first: usize,
+    smallest: i64,
+    differences: &mut [u64],
+)
+    requires
+        width <= 64,
+        old(differences).len() <= DIFFERENCES_AT_ONCE,
+        first + old(differences).len() <= u32::MAX,
+        (first + old(differences).len()) * width <= 8 * bytes.len(),
+    ensures
+        final(differences).len() == old(differences).len(),
+        forall|i: int|
+            0 <= i < final(differences).len() ==> #[trigger] final(differences)[i] == bits_of(
+                smallest + packed_number(bytes@, width as nat, first + i),
+            ),
+{
+    let len = differences.len();
+    let smallest_bits = smallest as u64;
+    proof {
+        bits_of_signed(smallest);
+        lemma2_to64_rest();
+    }
+    if width <= MAX_WIDTH {
+        let mut packed = [0u32;DIFFERENCES_AT_ONCE];
+        let (packed, _) = packed.split_at_mut(len);
+        unpack_numbers(bytes, width, first, packed);
+        for i in 0..len
+            invariant
+                len == packed.len() == differences.len(),
+                smallest_bits == bits_of(smallest as int),
+                forall|k: int|
+                    0 <= k < len ==> #[trigger] packed[k] == packed_number(
+                        bytes@,
+                        width as nat,
+                        first + k,
+                    ),
+                forall|k: int|
+                    0 <= k < i ==> #[trigger] differences[k] == bits_of(
+                        smallest + packed_number(bytes@, width as nat, first + k),
+                    ),
+        {
+            let number = packed[i] as u64;
+            differences[i] = smallest_bits.wrapping_add(number);
+            proof {
+                add_to_bits(smallest as int, number as int);
+                small_numbers_are_their_bits(number);
+            }
+        }
+    } else {
+        for i in 0..len
+            invariant
+                len == differences.len(),
+                width <= 64,
+                first + len <= u32::MAX,
+                (first + len) * width <= 8 * bytes.len(),
+                smallest_bits == bits_of(smallest as int),
+                forall|k: int|
+                    0 <= k < i ==> #[trigger] differences[k] == bits_of(
+                        smallest + packed_number(bytes@, width as nat, first + k),
+                    ),
+        {
+            proof {
+                assert((first + i + 1) * width <= (first + len) * width) by (nonlinear_arith)
+                    requires
+                        i + 1 <= len,
+                ;
+            }
+            let number = read_long_packed_number(bytes, width, first + i);
+            differences[i] = smallest_bits.wrapping_add(number);
+            proof {
+                add_to_bits(smallest as int, number as int);
+                small_numbers_are_their_bits(number);
+            }
+        }
+    }
+}
+
+proof fn small_numbers_are_their_bits(number: u64)
+    ensures
+        bits_of(number as int) == number,
+{
+    lemma2_to64_rest();
+}
+
+/// Writes the numbers after `last`, and returns the last one of them. `all` are the differences of
+/// the page, where those in `differences` start at `start`.
+fn add_up(
+    last: u64,
+    differences: &[u64],
+    numbers: &mut [u64],
+    first_number: Ghost<int>,
+    all: Ghost<Seq<int>>,
+    start: Ghost<nat>,
+) -> (new_last: u64)
+    requires
+        differences.len() == old(numbers).len(),
+        start@ + differences.len() <= all@.len(),
+        last == number_after(first_number@, all@, start@),
+        forall|i: int|
+            0 <= i < differences.len() ==> #[trigger] differences[i] == bits_of(all@[start@ + i]),
+    ensures
+        final(numbers).len() == old(numbers).len(),
+        new_last == number_after(first_number@, all@, (start@ + differences.len()) as nat),
+        forall|i: int|
+            0 <= i < final(numbers).len() ==> #[trigger] final(numbers)[i] == number_after(
+                first_number@,
+                all@,
+                (start@ + i + 1) as nat,
+            ),
+{
+    let mut last = last;
+    let len = numbers.len();
+    for i in 0..len
+        invariant
+            len == numbers.len() == differences.len(),
+            start@ + len <= all@.len(),
+            last == number_after(first_number@, all@, (start@ + i) as nat),
+            forall|k: int|
+                0 <= k < len ==> #[trigger] differences[k] == bits_of(all@[start@ + k]),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] numbers[k] == number_after(
+                    first_number@,
+                    all@,
+                    (start@ + k + 1) as nat,
+                ),
+    {
+        last = last.wrapping_add(differences[i]);
+        numbers[i] = last;
+        proof {
+            let before = first_number@ + sum_of_first(all@, (start@ + i) as nat);
+            add_to_bits(before, all@[start@ + i]);
+        }
+    }
+    last
 }
 
 } // verus!
