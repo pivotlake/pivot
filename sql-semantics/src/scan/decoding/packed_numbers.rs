@@ -23,11 +23,11 @@ verus! {
 pub const MAX_WIDTH: u32 = 32;
 
 /// The most bits that can be read at once, wherever they start.
-const MAX_WIDTH_AT_ONCE: u32 = 57;
+pub const MAX_WIDTH_AT_ONCE: u32 = 57;
 
 /// The mask with the `width` lowest bits set.
 #[inline(always)]
-fn create_mask(width: u32) -> (mask: u64)
+pub fn create_mask(width: u32) -> (mask: u64)
     requires
         width <= MAX_WIDTH_AT_ONCE,
     ensures
@@ -44,7 +44,7 @@ fn create_mask(width: u32) -> (mask: u64)
 
 /// The number that the `width` bits from `first_bit` on are.
 #[inline(always)]
-fn read_number_at_bit(bytes: &[u8], width: u32, first_bit: usize) -> (number: u64)
+pub fn read_number_at_bit(bytes: &[u8], width: u32, first_bit: usize) -> (number: u64)
     requires
         width <= MAX_WIDTH_AT_ONCE,
         first_bit + width <= 8 * bytes.len(),

@@ -2,6 +2,7 @@
 
 use sql_semantics::pipeline::bytes::{
     are_same_bytes, hash_bytes, read_reversed_u64, read_reversed_u128, read_u32, read_u64,
+    write_u64,
 };
 use sql_semantics::scan::decoding::signed_numbers::read_signed_number_at;
 use std::collections::HashSet;
@@ -38,6 +39,20 @@ fn numbers_are_read_from_any_place() {
         let number = u64::from_le_bytes(from_start[..8].try_into().unwrap());
         assert_eq!(read_u64(&bytes, start), number);
         assert_eq!(read_u32(&bytes, start), number as u32);
+    }
+}
+
+#[test]
+fn a_number_is_written_to_any_place() {
+    let number = 0x0102_0304_0506_0708;
+
+    for start in 0..=8 {
+        let mut bytes = [0xff; 16];
+        write_u64(&mut bytes, start, number);
+
+        assert_eq!(read_u64(&bytes, start), number);
+        let others = bytes[..start].iter().chain(&bytes[start + 8..]);
+        assert!(others.copied().all(|byte| byte == 0xff));
     }
 }
 

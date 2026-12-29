@@ -7,7 +7,7 @@
 //!   together.
 //! - `page_parts` splits a page into the levels and the values.
 //! - `runs` goes through the runs that levels and positions in a dictionary are stored in.
-//! - `marks` reads the levels as a bit for each row.
+//! - `marks` reads the levels as a bit for each row, and `one_bit_levels` those that are 0 or 1.
 //! - `packed_numbers` reads the numbers of a run, and `varints` those with a length of their own.
 //! - `value_tables` finds the values of a dictionary for many positions at once.
 //! - `differences` reads numbers that are stored as the differences between them.
@@ -17,6 +17,7 @@
 pub mod differences;
 pub mod joined_buffers;
 pub mod marks;
+pub mod one_bit_levels;
 pub mod packed_numbers;
 pub mod page_parts;
 pub mod runs;
