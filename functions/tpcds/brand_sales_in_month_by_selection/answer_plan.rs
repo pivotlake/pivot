@@ -187,9 +187,9 @@ proof fn a_sale_left_out_is_on_no_day(tables: Seq<Rows>, constants: Row, item: R
         items_of_manager(tables, constants).count(item) > 0,
         project(tables[1], day_item_and_price()).count(sale) > 0,
         has_key_of_no_row(
-            seq![days_of_month(tables, constants), items_of_manager(tables, constants)],
+            seq![items_of_manager(tables, constants), days_of_month(tables, constants)],
             seq![0usize, 0usize],
-            seq![0usize, 1usize],
+            seq![1usize, 0usize],
         )(sale),
         passes_all(is_item_of_sale(), item + sale),
     ensures
@@ -200,7 +200,7 @@ proof fn a_sale_left_out_is_on_no_day(tables: Seq<Rows>, constants: Row, item: R
         ),
 {
     let item_rows = items_of_manager(tables, constants);
-    let key_rows = seq![days_of_month(tables, constants), item_rows];
+    let key_rows = seq![item_rows, days_of_month(tables, constants)];
     projected_row_has_a_source(
         filter(project(tables[0], key_manager_and_brand()), has_manager(constants)),
         key_and_brand(),
@@ -214,11 +214,11 @@ proof fn a_sale_left_out_is_on_no_day(tables: Seq<Rows>, constants: Row, item: R
     equal_values_have_a_key(item_rows, 0, item, sale[1]);
     let f = choose|f: int|
         0 <= f < key_rows.len() && !is_equal_to_a_key(
-            sale[seq![0usize, 1usize][f] as int],
+            sale[seq![1usize, 0usize][f] as int],
             #[trigger] key_rows[f],
             seq![0usize, 0usize][f] as int,
         );
-    assert(f == 0);
+    assert(f == 1);
     assert(evaluate_each(brand_day_and_price(), pair)[2] == sale[0]);
 }
 
@@ -327,23 +327,23 @@ pub fn answer_plan(
     assert(sends_exactly(days, day_rows, types_of_days()));
     assert(sends_exactly(day_keys, day_rows, types_of_days()));
 
-    // The sales. The days come first of the two filters: the sales are stored by their day, so
-    // the row groups of other months are left out as a whole.
+    // The sales. The items come first of the two filters: fewer rows pass them. The sales are
+    // stored by their day, so the days leave out the row groups of other months as a whole.
     let columns = vec![0, 2, 15];
     let sale_types = vec![Type::Int32, Type::Int32, Type::Decimal { precision: 7, scale: 2 }];
     proof {
         assert(read_columns(columns@) =~= day_item_and_price());
         assert(pick_columns(tables[1].column_types(), columns@) =~= sale_types@);
     }
-    let ghost key_rows = seq![day_rows, item_rows];
-    let ghost key_types = seq![day_types@, item_types@];
-    let ghost key_chains = seq![day_keys, item_keys];
-    let chains_with_keys = vec![day_keys, item_keys];
-    let (key_columns, filter_columns) = (vec![0, 0], vec![0, 1]);
+    let ghost key_rows = seq![item_rows, day_rows];
+    let ghost key_types = seq![item_types@, day_types@];
+    let ghost key_chains = seq![item_keys, day_keys];
+    let chains_with_keys = vec![item_keys, day_keys];
+    let (key_columns, filter_columns) = (vec![0, 0], vec![1, 0]);
     proof {
         assert(chains_with_keys@ =~= key_chains);
         assert(key_columns@ =~= seq![0usize, 0usize]);
-        assert(filter_columns@ =~= seq![0usize, 1usize]);
+        assert(filter_columns@ =~= seq![1usize, 0usize]);
     }
     let sales = select_rows_with_keys(
         dispatcher,
@@ -357,7 +357,7 @@ pub fn answer_plan(
         Ghost(key_types),
     );
     let ghost sale_rows = project(all_tables[1], day_item_and_price());
-    let ghost is_left_out = has_key_of_no_row(key_rows, seq![0usize, 0usize], seq![0usize, 1usize]);
+    let ghost is_left_out = has_key_of_no_row(key_rows, seq![0usize, 0usize], seq![1usize, 0usize]);
     assert(sends_all_but(sales, sale_rows, is_left_out, sale_types@));
 
     // The sales of the items. The plan has the items first: they are the side that is kept in

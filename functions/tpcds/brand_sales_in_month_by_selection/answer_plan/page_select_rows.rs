@@ -429,14 +429,29 @@ impl Selection {
         self.passes_first(self.key_sets.len() as int)
     }
 
-    /// Whether `pruning` only leaves out row groups without an allowed key of the first filter.
+    /// Whether no row of a row group holds an allowed key of filter `f`.
+    pub open spec fn holds_no_key_of(self, row_group: int, f: int) -> bool {
+        let column = self.columns[self.filter_columns[f] as int] as int;
+        forall|i: int|
+            0 <= i < self.table.rows_by_row_group()[row_group].len() ==> !is_allowed_key(
+                self.key_sets[f],
+                (#[trigger] self.table.rows_by_row_group()[row_group][i])[column],
+            )
+    }
+
+    /// Whether one of the filters allows no key that a row of the row group holds: no row of
+    /// such a row group passes.
+    pub open spec fn holds_no_key_of_a_filter(self, row_group: int) -> bool {
+        exists|f: int| 0 <= f < self.key_sets.len() && #[trigger] self.holds_no_key_of(row_group, f)
+    }
+
+    /// Whether `pruning` only leaves out row groups without an allowed key of one of the
+    /// filters.
     pub open spec fn can_prune_with(self, pruning: Option<RowGroupFilter>) -> bool {
-        pruning matches Some(filter) ==> leaves_out_only_without_keys(
-            filter,
-            self.table,
-            self.columns[self.filter_columns[0] as int] as int,
-            self.key_sets[0],
-        )
+        pruning matches Some(filter) ==> forall|row_group: int|
+            0 <= row_group < self.table.rows_by_row_group().len() && #[trigger] filter.can_leave_out(
+                self.table.row_group(row_group),
+            ) ==> self.holds_no_key_of_a_filter(row_group)
     }
 
     /// The types of the columns that are sent.
@@ -452,6 +467,28 @@ impl Selection {
     /// The rows that are sent of a range.
     pub open spec fn selected_rows(self) -> spec_fn(DecodeRange) -> Rows {
         |range: DecodeRange| self.selected_of(range.requested_rows().to_multiset())
+    }
+}
+
+/// A filter of row groups that only leaves out those without a key of the first filter can be
+/// pruned with.
+pub proof fn the_first_filter_can_prune(selection: Selection, filter: RowGroupFilter)
+    requires
+        selection.is_valid(),
+        leaves_out_only_without_keys(
+            filter,
+            selection.table,
+            selection.columns[selection.filter_columns[0] as int] as int,
+            selection.key_sets[0],
+        ),
+    ensures
+        selection.can_prune_with(Some(filter)),
+{
+    assert forall|row_group: int|
+        0 <= row_group < selection.table.rows_by_row_group().len() && #[trigger] filter.can_leave_out(
+            selection.table.row_group(row_group),
+        ) implies selection.holds_no_key_of_a_filter(row_group) by {
+        assert(selection.holds_no_key_of(row_group, 0));
     }
 }
 
@@ -1010,7 +1047,6 @@ fn select_rows_of_range(
     if let Some(filter) = pruning {
         if !filter.keeps(range.metadata().get_metadata()) {
             proof {
-                let column = selection.filter_columns[0] as int;
                 let request = range.request();
                 let row_group = choose|row_group: int|
                     0 <= row_group < selection.table.rows_by_row_group().len() && request
@@ -1019,6 +1055,14 @@ fn select_rows_of_range(
                         row_group,
                         selection.columns,
                     );
+                assert(filter.can_leave_out(selection.table.row_group(row_group)));
+                assert(selection.holds_no_key_of_a_filter(row_group));
+                let f = choose|f: int|
+                    0 <= f < selection.key_sets.len() && #[trigger] selection.holds_no_key_of(
+                        row_group,
+                        f,
+                    );
+                let column = selection.filter_columns[f] as int;
                 assert forall|i: int| 0 <= i < rows.len() implies !(selection.passes())(
                     #[trigger] rows[i],
                 ) by {
@@ -1026,7 +1070,7 @@ fn select_rows_of_range(
                     assert(request.positions[range.first_row() + i] == first + i);
                     let table_row = selection.table.rows_by_row_group()[row_group][first + i];
                     assert(rows[i][column] == table_row[selection.columns[column] as int]);
-                    assert(!is_allowed_key(selection.key_sets[0], rows[i][column]));
+                    assert(!is_allowed_key(selection.key_sets[f], rows[i][column]));
                 }
                 no_passing_rows_select_none(rows, selection);
             }
