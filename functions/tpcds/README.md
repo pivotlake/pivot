@@ -50,6 +50,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.49 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.25 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 1.30 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
+| `brands_selling_less` | q75 | 5.40 s | 1.79 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.74 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -193,4 +194,11 @@ Notes:
   `lost_rows_of_both.rs` (rows left out on both sides of a join) and `join_then_filter.rs` (a
   join with any conditions as a join on equal columns, a filter and a projection) know nothing
   of the query.
+- `brands_selling_less` sends each sale and return of the category's items to the worker that
+  owns the item's four ids. The query's UNION keeps each different detail (year, ids, quantity
+  and amount after the return) once, and nearly all of the 190 million sales are different, so
+  the owner only appends what it gets to the list of its group, and at the end goes group by
+  group: the group's returns into a small table, each sale looked up there, its detail into a
+  set that holds one group's details. All of that stays in the cache. It holds about 6 GB during
+  a call; a first version that kept one table for all groups was killed for memory.
 
