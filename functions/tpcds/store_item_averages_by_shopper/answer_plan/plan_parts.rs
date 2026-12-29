@@ -11,6 +11,11 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Column `index` of a row.
+pub open spec fn c(index: int) -> Expression {
+    Expression::Column(index)
+}
+
 /// Whether column `column` has the value of `other`.
 pub open spec fn is_equal(column: int, other: Expression) -> Expression {
     Expression::Compare {
@@ -226,12 +231,17 @@ pub open spec fn id_and_amounts() -> Seq<Expression> {
     ]
 }
 
-/// The sales that are asked for, each with the id of its item and its four amounts.
-pub open spec fn sales_with_ids(tables: Seq<Rows>, constants: Row) -> Rows {
+/// The sales that are asked for of `items`, each with the id of its item and its four amounts.
+pub open spec fn sales_with_ids_of(items: Rows, tables: Seq<Rows>, constants: Row) -> Rows {
     project(
-        filter(product(all_items(tables), promoted_sales(tables, constants)), is_item_of_sale()),
+        filter(product(items, promoted_sales(tables, constants)), is_item_of_sale()),
         id_and_amounts(),
     )
+}
+
+/// The sales that are asked for, each with the id of its item and its four amounts.
+pub open spec fn sales_with_ids(tables: Seq<Rows>, constants: Row) -> Rows {
+    sales_with_ids_of(all_items(tables), tables, constants)
 }
 
 /// The sum of each of the four amounts, and then how many sales have each of them.
@@ -290,14 +300,19 @@ pub open spec fn all_five() -> Seq<Expression> {
     ]
 }
 
-/// The sums and counts of the sales of each id.
-pub open spec fn sums_of_ids(tables: Seq<Rows>, constants: Row) -> Rows {
-    aggregate(sales_with_ids(tables, constants), only_first(), sums_and_counts())
+/// The sums and counts of the sales of each id of `items`.
+pub open spec fn sums_of(items: Rows, tables: Seq<Rows>, constants: Row) -> Rows {
+    aggregate(sales_with_ids_of(items, tables, constants), only_first(), sums_and_counts())
+}
+
+/// The averages of the four amounts for each id of `items`.
+pub open spec fn averages_of(items: Rows, tables: Seq<Rows>, constants: Row) -> Rows {
+    project(project(sums_of(items, tables, constants), id_and_averages()), all_five())
 }
 
 /// The averages of the four amounts for each id.
 pub open spec fn averages_of_ids(tables: Seq<Rows>, constants: Row) -> Rows {
-    project(project(sums_of_ids(tables, constants), id_and_averages()), all_five())
+    averages_of(all_items(tables), tables, constants)
 }
 
 /// By the id.

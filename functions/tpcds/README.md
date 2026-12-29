@@ -51,7 +51,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.124 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 0.98 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
-| `store_item_averages_by_shopper` | q07 | 0.41 s | 0.255 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
+| `store_item_averages_by_shopper` | q07 | 0.41 s | 0.12 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
 | `customers_returning_most_to_stores` | q01 | 0.29 s | 0.094 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
@@ -132,6 +132,17 @@ Notes:
   base 16, lowest digit first, in the letters A to P); only the time depends on that, the answer
   is proved for any ids. The function before this one added up every sale of the two years in
   dense arrays and took 0.54 s.
+- `store_item_averages_by_shopper` answers from the items with the first ids. The query
+  returns the first 100 ids of items with their averages, and nearly every id has a sale that
+  is asked for, so the function runs the plan for the items whose id is at most a bound (about
+  three hundred ids of some 150,000), and the scan of the sales is given their keys as its
+  first filter. The plan groups by the id, so the average of an id that is kept is made from
+  all sales of its items: `answer_plan/first_item_averages.rs` proves that leaving items out
+  loses only the averages of their ids, and `first_rows.rs` that such rows come after every
+  row that was found (an id that is NULL too, which the query's order puts last). If fewer ids
+  are found than the query returns, a second pass behind a gate runs the plan for all items,
+  as in `customers_growing_online`. What is left is the read of the item of every sale of the
+  year. With the kinds of shoppers as the first filter and every item joined it took 0.255 s.
 - `shoppers_by_coupon_and_profit` answers from the customers without a last name. The query
   returns the first 100 rows by `c_last_name` with NULL first, so the function runs the plan
   for the customers whose last name is NULL (about one in thirty), and its scan of the sales is
