@@ -28,8 +28,11 @@ use crate::scan::decoding::marks::append_booleans;
 use crate::scan::decoding::page_parts::find_boolean_runs;
 use crate::scan::decoding::runs::RunReader;
 use crate::scan::decoding::signed_numbers::read_signed_number_at;
+use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
-use crate::scan::decoding::texts::{can_be_buffer, is_view_of, starts_after_lengths, with_buffer};
+use crate::scan::decoding::texts::{
+    has_buffers_of, is_view_of, keeps_buffers, starts_after_lengths,
+};
 use crate::scan::decoding::texts::{
     read_texts, read_texts_after_lengths, skip_texts, skip_texts_after_lengths,
 };
@@ -62,58 +65,40 @@ pub struct StoredAs<'a> {
     pub column_type: &'a Type,
 }
 
-/// The number that a column will have for the buffer with the values of a page, and the buffers
-/// that it has already.
-#[derive(Clone, Copy)]
-pub struct PageBuffer {
-    pub number: u32,
-    pub earlier: Ghost<Seq<Seq<u8>>>,
-}
-
-impl PageBuffer {
-    pub open spec fn can_have(&self, values: Seq<u8>) -> bool {
-        can_be_buffer(self.earlier@, self.number as int, values)
-    }
-
-    /// The buffers of the column if it also needs that with `values`, and if not.
-    pub open spec fn buffers(&self, values: Seq<u8>, is_needed: bool) -> Seq<Seq<u8>> {
-        with_buffer(self.earlier@, self.number as int, values, is_needed)
-    }
-}
-
 /// A type that columns are read as.
 pub trait HeldValue: ValueInColumn {
-    /// Reads the values from the one at `first` on, and returns whether the column needs the buffer
-    /// with them. Fails if there are less than places.
+    /// Reads the values from the one at `first` on. The column also gets the `buffers` that it
+    /// needs for them. Fails if there are less than places.
     fn read_values(
         place: &mut ValuePlace,
-        values: &[u8],
+        values: &SplitBytes,
         stored_as: StoredAs<'_>,
         first: usize,
         places: &mut [Self],
-        buffer: PageBuffer,
-    ) -> (result: Result<bool, UnaryError>)
+        buffers: &mut Vec<Bytes>,
+    ) -> (result: Result<(), UnaryError>)
         requires
-            old(place).is_at(values@, stored_as.physical_type, first as nat),
+            old(place).is_at(values.bytes(), stored_as.physical_type, first as nat),
             Self::is_for(*stored_as.column_type),
             first + old(places).len() <= usize::MAX,
-            buffer.can_have(values@),
         ensures
             final(places).len() == old(places).len(),
             final(place).encoding() == old(place).encoding(),
-            result matches Ok(is_needed) ==> {
+            result is Ok ==> {
+                let buffers_after = bytes_of_buffers(final(buffers)@);
                 &&& final(place).is_at(
-                    values@,
+                    values.bytes(),
                     stored_as.physical_type,
                     (first + final(places).len()) as nat,
                 )
+                &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
                 &&& are_values_of(
                     final(places)@,
-                    values@,
+                    values.bytes(),
                     old(place).encoding(),
                     stored_as,
                     first as int,
-                    buffer.buffers(values@, is_needed),
+                    buffers_after,
                 )
             },
     ;
@@ -239,7 +224,6 @@ impl ValuePlace {
             ValuePlace::SameLength => true,
             ValuePlace::Texts(next) => {
                 &&& physical_type is ByteArray
-                &&& next <= values.len()
                 &&& text_start(values, i) == Some(*next as nat)
             },
             ValuePlace::TextsAfterLengths { lengths, next } => {
@@ -265,13 +249,13 @@ impl ValuePlace {
     pub fn new(
         allocator: &mut SlabAllocator,
         page: PageBytes<'_>,
-        values: &[u8],
+        values: &SplitBytes,
         physical_type: PhysicalType,
         row_count: usize,
     ) -> (result: Result<Self, UnaryError>)
         ensures
             result matches Ok(place) ==> {
-                &&& place.is_at(values@, physical_type, 0)
+                &&& place.is_at(values.bytes(), physical_type, 0)
                 &&& encoding_of(page) == Some(place.encoding())
             },
     {
@@ -279,9 +263,10 @@ impl ValuePlace {
             (PageBytes::Plain(_), PhysicalType::ByteArray) => Ok(ValuePlace::Texts(0)),
             (PageBytes::Plain(_), _) => Ok(ValuePlace::SameLength),
             (PageBytes::DeltaBinaryPacked(_), _) => {
-                Ok(ValuePlace::Integers(DifferenceReader::new(values)?))
+                Ok(ValuePlace::Integers(DifferenceReader::new(values.get_only_buffer()?)?))
             },
             (PageBytes::DeltaLengthByteArray(_), PhysicalType::ByteArray) => {
+                let values: &[u8] = values.get_only_buffer()?;
                 let read = read_numbers_from_differences(allocator, values, row_count)?;
                 if read.end > values.len() {
                     return Err(create_error("a page ends before the lengths of its texts do"));
@@ -289,7 +274,7 @@ impl ValuePlace {
                 Ok(ValuePlace::TextsAfterLengths { lengths: read.numbers, next: read.end })
             },
             (PageBytes::Rle(_), PhysicalType::Boolean) => {
-                let runs = find_boolean_runs(values)?;
+                let runs = find_boolean_runs(values.get_only_buffer()?)?;
                 proof {
                     let booleans = numbers_in_runs(runs@, 1);
                     assert(booleans.skip(0) =~= booleans);
@@ -303,31 +288,36 @@ impl ValuePlace {
     /// Leaves out `count` values from the one at `first` on.
     pub fn skip(
         &mut self,
-        values: &[u8],
+        values: &SplitBytes,
         physical_type: PhysicalType,
         first: usize,
         count: usize,
     ) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_at(values@, physical_type, first as nat),
+            old(self).is_at(values.bytes(), physical_type, first as nat),
             first + count <= usize::MAX,
         ensures
             final(self).encoding() == old(self).encoding(),
-            result is Ok ==> final(self).is_at(values@, physical_type, (first + count) as nat),
+            result is Ok ==> final(self).is_at(
+                values.bytes(),
+                physical_type,
+                (first + count) as nat,
+            ),
     {
         match self {
             ValuePlace::SameLength => {},
             ValuePlace::Integers(reader) => {
-                reader.skip(values, count, Ghost(first as nat))?;
+                reader.skip(values.get_only_buffer()?, count, Ghost(first as nat))?;
             },
             ValuePlace::Texts(next) => {
                 *next = skip_texts(values, *next, count, Ghost(first as int))?;
             },
             ValuePlace::TextsAfterLengths { lengths, next } => {
+                let values: &[u8] = values.get_only_buffer()?;
                 *next = skip_texts_after_lengths(values, lengths.as_slice(), *next, first, count)?;
             },
             ValuePlace::Runs(reader) => {
-                let runs = find_boolean_runs(values)?;
+                let runs = find_boolean_runs(values.get_only_buffer()?)?;
                 reader.skip_numbers(runs, count)?;
                 proof {
                     let booleans = numbers_in_runs(runs@, 1);
@@ -344,28 +334,28 @@ impl ValuePlace {
     /// less, or if they are not booleans.
     pub fn append_booleans(
         &mut self,
-        values: &[u8],
+        values: &SplitBytes,
         physical_type: PhysicalType,
         first: usize,
         booleans: &mut BitmapBuilder,
         count: usize,
     ) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_at(values@, physical_type, first as nat),
+            old(self).is_at(values.bytes(), physical_type, first as nat),
             first + count <= usize::MAX,
             old(booleans).values().len() + count <= old(booleans).capacity(),
         ensures
             final(self).encoding() == old(self).encoding(),
             final(booleans).capacity() == old(booleans).capacity(),
             result is Ok ==> {
-                &&& final(self).is_at(values@, physical_type, (first + count) as nat)
+                &&& final(self).is_at(values.bytes(), physical_type, (first + count) as nat)
                 &&& final(booleans).values().len() == old(booleans).values().len() + count
                 &&& final(booleans).values().take(old(booleans).values().len() as int) == old(
                     booleans,
                 ).values()
                 &&& forall|i: int|
                     0 <= i < count ==> #[trigger] encoded_value(
-                        values@,
+                        values.bytes(),
                         old(self).encoding(),
                         physical_type,
                         Type::Boolean,
@@ -376,6 +366,7 @@ impl ValuePlace {
             },
     {
         hide(encoded_value);
+        let values: &[u8] = values.get_only_buffer()?;
         let ghost before = booleans.values();
         match self {
             ValuePlace::SameLength if matches!(physical_type, PhysicalType::Boolean) => {
@@ -849,42 +840,30 @@ impl ValueInColumn for u128 {
 impl HeldValue for u128 {
     fn read_values(
         place: &mut ValuePlace,
-        values: &[u8],
+        values: &SplitBytes,
         stored_as: StoredAs<'_>,
         first: usize,
         places: &mut [u128],
-        buffer: PageBuffer,
-    ) -> Result<bool, UnaryError> {
+        buffers: &mut Vec<Bytes>,
+    ) -> Result<(), UnaryError> {
         reveal(value_of_page);
-        let (end, is_needed) = match place {
+        match place {
             ValuePlace::Texts(next) => {
-                let read = read_texts(
-                    values,
-                    *next,
-                    places,
-                    buffer.number,
-                    Ghost(first as int),
-                    buffer.earlier,
-                )?;
-                *next = read.0;
-                read
+                *next = read_texts(values, *next, places, buffers, Ghost(first as int))?;
             },
             ValuePlace::TextsAfterLengths { lengths, next } => {
-                let read = read_texts_after_lengths(
-                    values,
+                *next = read_texts_after_lengths(
+                    values.get_only_buffer()?,
                     lengths.as_slice(),
                     *next,
                     places,
-                    buffer.number,
+                    buffers,
                     first,
-                    buffer.earlier,
                 )?;
-                *next = read.0;
-                read
             },
             _ => return Err(create_error("a column of texts has other values")),
-        };
-        Ok(is_needed)
+        }
+        Ok(())
     }
 
     fn create_zero() -> u128 {
@@ -1001,14 +980,16 @@ macro_rules! hold_numbers {
         impl HeldValue for $number {
             fn read_values(
                 place: &mut ValuePlace,
-                values: &[u8],
+                values: &SplitBytes,
                 stored_as: StoredAs<'_>,
                 first: usize,
                 places: &mut [$number],
-                buffer: PageBuffer,
-            ) -> Result<bool, UnaryError> {
-                read_numbers(place, values, stored_as, first, places)?;
-                Ok(false)
+                buffers: &mut Vec<Bytes>,
+            ) -> Result<(), UnaryError> {
+                proof {
+                    keeps_buffers(bytes_of_buffers(buffers@));
+                }
+                read_numbers(place, values.get_only_buffer()?, stored_as, first, places)
             }
 
             fn create_zero() -> $number {

@@ -4,19 +4,24 @@ use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+use crate::scan::decoding::split_bytes::SplitBytes;
+#[cfg(verus_only)]
+use crate::scan::decoding::split_bytes::{
+    first_buffers_have_first_bytes, joined_up_to, nothing_is_joined,
+};
 use crate::scan::stored_pages::create_buffer;
 #[cfg(verus_only)]
 use crate::scan::stored_pages::{buffer_bytes, joined};
 use bytes::Bytes;
 use dispatch::UnaryError;
+use dispatch::memory::BUFFER_SIZE;
 use vstd::prelude::*;
 
 verus! {
 
 broadcast use group_ring_memory;
 
-/// Copies the bytes if there are several `buffers`. Fails if they have more bytes than a buffer
-/// of the ring then.
+/// Copies the bytes if there are several `buffers`.
 pub fn join_buffers(allocator: &mut SlabAllocator, buffers: &[Bytes]) -> (result: Result<
     Bytes,
     UnaryError,
@@ -24,9 +29,13 @@ pub fn join_buffers(allocator: &mut SlabAllocator, buffers: &[Bytes]) -> (result
     ensures
         result matches Ok(bytes) ==> buffer_bytes(bytes) == joined(buffers@),
 {
+    proof {
+        nothing_is_joined();
+        assert(buffers@.take(0) =~= Seq::empty());
+    }
     if buffers.len() == 1 {
         proof {
-            joined_with_next(buffers@, 0);
+            joined_up_to(buffers@, 0);
             assert(buffers@.take(1) =~= buffers@);
             assert(joined(buffers@) =~= buffer_bytes(buffers[0]));
         }
@@ -38,58 +47,34 @@ pub fn join_buffers(allocator: &mut SlabAllocator, buffers: &[Bytes]) -> (result
             len == joined(buffers@.take(i as int)).len(),
     {
         proof {
-            joined_with_next(buffers@, i as int);
+            joined_up_to(buffers@, i as int);
         }
         let Some(longer) = len.checked_add(buffers[i].len()) else {
             return Err(create_error("a page has more bytes than there can be"));
         };
         len = longer;
     }
-    let mut bytes = create_slab_column(allocator, len)?;
     proof {
         assert(buffers@.take(buffers.len() as int) =~= buffers@);
     }
+    if len > BUFFER_SIZE {
+        // A buffer of the ring does not have room for them.
+        let bytes = SplitBytes::new(buffers, 0);
+        return bytes.get(0, len);
+    }
+    let mut bytes = create_slab_column(allocator, len)?;
     for i in 0..buffers.len()
         invariant
             bytes.values() == joined(buffers@.take(i as int)),
             bytes.capacity() == joined(buffers@).len(),
     {
         proof {
-            joined_with_next(buffers@, i as int);
-            joined_is_longer(buffers@, i + 1);
+            joined_up_to(buffers@, i as int);
+            first_buffers_have_first_bytes(buffers@, i + 1);
         }
         bytes.spare_mut(buffers[i].len()).copy_from_slice(&buffers[i]);
     }
     Ok(create_buffer(bytes))
-}
-
-proof fn joined_with_next(buffers: Seq<Bytes>, i: int)
-    requires
-        0 <= i < buffers.len(),
-    ensures
-        joined(buffers.take(0)) == Seq::<u8>::empty(),
-        joined(buffers.take(i + 1)) == joined(buffers.take(i)) + buffer_bytes(buffers[i]),
-{
-    let bytes = |buffers: Seq<Bytes>|
-        buffers.map_values(|buffer: Bytes| buffer_bytes(buffer));
-    assert(bytes(buffers.take(i + 1)).drop_last() =~= bytes(buffers.take(i)));
-    assert(bytes(buffers.take(0)) =~= Seq::empty());
-}
-
-/// The first `count` buffers do not have more bytes than all.
-proof fn joined_is_longer(buffers: Seq<Bytes>, count: int)
-    requires
-        0 <= count <= buffers.len(),
-    ensures
-        joined(buffers.take(count)).len() <= joined(buffers).len(),
-    decreases buffers.len() - count,
-{
-    if count < buffers.len() {
-        joined_with_next(buffers, count);
-        joined_is_longer(buffers, count + 1);
-    } else {
-        assert(buffers.take(count) =~= buffers);
-    }
 }
 
 } // verus!

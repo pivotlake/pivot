@@ -3,15 +3,20 @@
 
 #[cfg(verus_only)]
 use super::held_values::ValueInColumn;
-use super::page_values::{HeldValue, PageBuffer, StoredAs, ValuePlace};
+use super::page_values::{HeldValue, StoredAs, ValuePlace};
 #[cfg(verus_only)]
 use super::page_values::{are_values_of, encoding_of, value_of_page};
 use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::SlabValues;
+#[cfg(verus_only)]
+use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::runs::RunReader;
+use crate::scan::decoding::split_bytes::SplitBytes;
+#[cfg(verus_only)]
+use crate::scan::decoding::texts::{has_buffers_of, keeps_buffers};
 use crate::scan::decoding::value_tables::ValueTable;
 use crate::scan::decoding::varints::skip_bytes;
 use crate::scan::page_encoding::ValueEncoding;
@@ -19,6 +24,7 @@ use crate::scan::page_encoding::ValueEncoding;
 use crate::scan::page_encoding::{encoded_value, page_positions};
 #[cfg(verus_only)]
 use crate::sql::value::Value;
+use bytes::Bytes;
 use dispatch::UnaryError;
 use dispatch::arrays::BitmapBuilder;
 use parquet_engine::{PageBytes, PhysicalType};
@@ -106,14 +112,14 @@ impl ValueReader {
     pub fn new(
         allocator: &mut SlabAllocator,
         page: PageBytes<'_>,
-        values: &[u8],
+        values: &SplitBytes,
         physical_type: PhysicalType,
         row_count: usize,
         dictionary: Ghost<Seq<u8>>,
     ) -> (result: Result<Self, UnaryError>)
         ensures
             result matches Ok(reader) ==> {
-                &&& reader.is_in(values@)
+                &&& reader.is_in(values.bytes())
                 &&& reader.done() == 0
                 &&& reader.physical_type() == physical_type
                 &&& encoding_with(page, dictionary@) == Some(reader.encoding())
@@ -121,17 +127,20 @@ impl ValueReader {
     {
         let kind = if !matches!(page, PageBytes::Dictionary(_)) {
             ReaderKind::Own(ValuePlace::new(allocator, page, values, physical_type, row_count)?)
-        } else if values.is_empty() {
-            ReaderKind::NoPositions
         } else {
-            let width = values[0] as u32;
-            if width > MAX_WIDTH {
-                return Err(create_error("the positions of a page have too many bits"));
+            let values: &[u8] = values.get_only_buffer()?;
+            if values.is_empty() {
+                ReaderKind::NoPositions
+            } else {
+                let width = values[0] as u32;
+                if width > MAX_WIDTH {
+                    return Err(create_error("the positions of a page have too many bits"));
+                }
+                proof {
+                    assert(page_positions(values@).skip(0) =~= page_positions(values@));
+                }
+                ReaderKind::Positions(RunReader::new(skip_bytes(values, 1), width))
             }
-            proof {
-                assert(page_positions(values@).skip(0) =~= page_positions(values@));
-            }
-            ReaderKind::Positions(RunReader::new(skip_bytes(values, 1), width))
         };
         Ok(
             ValueReader {
@@ -144,14 +153,14 @@ impl ValueReader {
     }
 
     /// Leaves out `count` values. Fails if a page with positions or texts has less.
-    pub fn skip(&mut self, values: &[u8], count: usize) -> (result: Result<(), UnaryError>)
+    pub fn skip(&mut self, values: &SplitBytes, count: usize) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_in(values@),
+            old(self).is_in(values.bytes()),
         ensures
             final(self).encoding() == old(self).encoding(),
             final(self).physical_type() == old(self).physical_type(),
             result is Ok ==> {
-                &&& final(self).is_in(values@)
+                &&& final(self).is_in(values.bytes())
                 &&& final(self).done() == old(self).done() + count
             },
     {
@@ -163,6 +172,7 @@ impl ValueReader {
                 place.skip(values, self.physical_type, self.done, count)?;
             },
             ReaderKind::Positions(reader) => {
+                let values: &[u8] = values.get_only_buffer()?;
                 reader.skip_numbers(skip_bytes(values, 1), count)?;
                 proof {
                     let all = page_positions(values@);
@@ -179,20 +189,19 @@ impl ValueReader {
         Ok(())
     }
 
-    /// Reads the next values, one for each place, and returns whether the column needs the buffer
-    /// with them. Fails if there are less, or if a page has positions but there is no `dictionary`.
+    /// Reads the next values, one for each place. The column also gets the `buffers` that it needs
+    /// for them. Fails if there are less, or if a page has positions but there is no `dictionary`.
     pub fn read<T: HeldValue>(
         &mut self,
-        values: &[u8],
+        values: &SplitBytes,
         column_type: &Type,
         dictionary: Option<&ValueTable<T>>,
         places: &mut [T],
-        buffer: PageBuffer,
-    ) -> (result: Result<bool, UnaryError>)
+        buffers: &mut Vec<Bytes>,
+    ) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_in(values@),
+            old(self).is_in(values.bytes()),
             T::is_for(*column_type),
-            buffer.can_have(values@),
             dictionary matches Some(dictionary) ==> {
                 &&& dictionary.is_valid()
                 &&& old(self).encoding() matches ValueEncoding::Dictionary(bytes)
@@ -200,23 +209,25 @@ impl ValueReader {
                     dictionary.values(),
                     bytes,
                     StoredAs { physical_type: old(self).physical_type(), column_type },
-                    buffer.earlier@,
+                    bytes_of_buffers(old(buffers)@),
                 )
             },
         ensures
             final(places).len() == old(places).len(),
             final(self).encoding() == old(self).encoding(),
             final(self).physical_type() == old(self).physical_type(),
-            result matches Ok(is_needed) ==> {
-                &&& final(self).is_in(values@)
+            result is Ok ==> {
+                let buffers_after = bytes_of_buffers(final(buffers)@);
+                &&& final(self).is_in(values.bytes())
                 &&& final(self).done() == old(self).done() + final(places).len()
+                &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
                 &&& are_values_of(
                     final(places)@,
-                    values@,
+                    values.bytes(),
                     old(self).encoding(),
                     StoredAs { physical_type: old(self).physical_type(), column_type },
                     old(self).done() as int,
-                    buffer.buffers(values@, is_needed),
+                    buffers_after,
                 )
             },
     {
@@ -225,11 +236,15 @@ impl ValueReader {
             return Err(create_error("a page has less values than rows"));
         };
         let stored_as = StoredAs { physical_type: self.physical_type, column_type };
-        let is_needed = match &mut self.kind {
+        proof {
+            keeps_buffers(bytes_of_buffers(buffers@));
+        }
+        match &mut self.kind {
             ReaderKind::Own(place) => {
-                T::read_values(place, values, stored_as, self.done, places, buffer)?
+                T::read_values(place, values, stored_as, self.done, places, buffers)?;
             },
             ReaderKind::Positions(reader) => {
+                let values: &[u8] = values.get_only_buffer()?;
                 let Some(dictionary) = dictionary else {
                     return Err(create_error("a dictionary is missing"));
                 };
@@ -243,7 +258,10 @@ impl ValueReader {
                         #![trigger places[i]]
                         0 <= i < len implies {
                         let value = value_of_page(values@, self.encoding@, stored_as, first + i);
-                        value is Some && places[i].value_in(*column_type, buffer.earlier@) == value
+                        value is Some && places[i].value_in(
+                            *column_type,
+                            bytes_of_buffers(buffers@),
+                        ) == value
                     } by {
                         reveal(value_of_page);
                         assert(dictionary.has_value(left[i], places[i]));
@@ -251,36 +269,34 @@ impl ValueReader {
                         assert(dictionary.values()[left[i] as int] == places[i]);
                     }
                 }
-                false
             },
             ReaderKind::NoPositions => {
                 if len > 0 {
                     return Err(create_error("a page has no positions"));
                 }
-                false
             },
-        };
+        }
         self.done = done;
-        Ok(is_needed)
+        Ok(())
     }
 
     /// Adds the next `count` values to `booleans`. Fails if there are less, or if they are not
     /// booleans. Nothing stores the positions of booleans in a dictionary.
     pub fn append_booleans(
         &mut self,
-        values: &[u8],
+        values: &SplitBytes,
         booleans: &mut BitmapBuilder,
         count: usize,
     ) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_in(values@),
+            old(self).is_in(values.bytes()),
             old(booleans).values().len() + count <= old(booleans).capacity(),
         ensures
             final(self).encoding() == old(self).encoding(),
             final(self).physical_type() == old(self).physical_type(),
             final(booleans).capacity() == old(booleans).capacity(),
             result is Ok ==> {
-                &&& final(self).is_in(values@)
+                &&& final(self).is_in(values.bytes())
                 &&& final(self).done() == old(self).done() + count
                 &&& final(booleans).values().len() == old(booleans).values().len() + count
                 &&& final(booleans).values().take(old(booleans).values().len() as int) == old(
@@ -288,7 +304,7 @@ impl ValueReader {
                 ).values()
                 &&& forall|i: int|
                     0 <= i < count ==> #[trigger] encoded_value(
-                        values@,
+                        values.bytes(),
                         old(self).encoding(),
                         old(self).physical_type(),
                         Type::Boolean,

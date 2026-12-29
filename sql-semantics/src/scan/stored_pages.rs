@@ -82,6 +82,22 @@ pub fn skip_in_buffer(buffer: &Bytes, start: usize) -> (rest: Bytes)
     trusted_body!(buffer.slice(start..))
 }
 
+/// The bytes of `buffer` from `start` to `end`. This does not copy them.
+#[verifier::external_body]
+pub fn slice_buffer(buffer: &Bytes, start: usize, end: usize) -> (part: Bytes)
+    requires
+        start <= end <= buffer_bytes(*buffer).len(),
+    ensures
+        buffer_bytes(part) == buffer_bytes(*buffer).subrange(start as int, end as int),
+{
+    trusted_body!(buffer.slice(start..end))
+}
+
+pub assume_specification[ <Bytes as From<Vec<u8>>>::from ](bytes: Vec<u8>) -> (buffer: Bytes)
+    ensures
+        buffer_bytes(buffer) == bytes@,
+;
+
 /// A buffer that takes over the memory of `bytes`.
 #[verifier::external_body]
 pub fn create_buffer(bytes: SlabColumn<u8>) -> (buffer: Bytes)
@@ -229,8 +245,8 @@ pub open spec fn encoded_page(
     }
 }
 
-/// The value that `page` of `column` has for its row at `row`, or `None` if `page_encoding` does not
-/// say.
+/// The value that `page` of `column` has for its row at `row`, or `None` if `page_encoding` does
+/// not say.
 pub open spec fn stored_value_of(
     column: StoredColumn<'_>,
     column_type: Type,

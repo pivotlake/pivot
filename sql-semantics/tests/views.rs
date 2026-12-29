@@ -6,7 +6,9 @@ use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use dispatch::memory::init_test_free_pool;
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::pipeline::views::{create_binary_column, create_text_column, create_view};
-use sql_semantics::scan::stored_pages::{create_buffer, is_same_buffer, skip_in_buffer};
+use sql_semantics::scan::stored_pages::{
+    create_buffer, is_same_buffer, skip_in_buffer, slice_buffer,
+};
 
 const TEXTS: &str = "the texts of this buffer have each length from 0 to 31 bytes, and end at it";
 
@@ -90,6 +92,19 @@ fn memory_of_the_ring_becomes_a_buffer() {
     let buffer = create_buffer(bytes);
 
     assert_eq!(buffer, TEXTS);
+}
+
+#[test]
+fn a_part_of_a_buffer_has_its_bytes() {
+    let buffer = Bytes::from(TEXTS.as_bytes().to_vec());
+
+    let part = slice_buffer(&buffer, 4, 16);
+    let nothing = slice_buffer(&buffer, TEXTS.len(), TEXTS.len());
+    let all = slice_buffer(&buffer, 0, TEXTS.len());
+
+    assert_eq!(part, TEXTS[4..16]);
+    assert_eq!(nothing, "");
+    assert_eq!(all, TEXTS);
 }
 
 #[test]
