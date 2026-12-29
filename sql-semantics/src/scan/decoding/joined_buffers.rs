@@ -4,55 +4,25 @@ use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+use crate::scan::stored_pages::create_buffer;
 #[cfg(verus_only)]
 use crate::scan::stored_pages::{buffer_bytes, joined};
 use bytes::Bytes;
 use dispatch::UnaryError;
-use dispatch::arrays::SlabColumn;
 use vstd::prelude::*;
 
 verus! {
 
 broadcast use group_ring_memory;
 
-/// All bytes of a page, one after the other.
-pub enum JoinedBytes<'a> {
-    /// They already are.
-    InPlace(&'a [u8]),
-    Copied(SlabColumn<u8>),
-}
-
-impl View for JoinedBytes<'_> {
-    type V = Seq<u8>;
-
-    open spec fn view(&self) -> Seq<u8> {
-        match self {
-            JoinedBytes::InPlace(bytes) => bytes@,
-            JoinedBytes::Copied(bytes) => bytes.values(),
-        }
-    }
-}
-
-impl JoinedBytes<'_> {
-    pub fn as_slice(&self) -> (bytes: &[u8])
-        ensures
-            bytes@ == self@,
-    {
-        match self {
-            JoinedBytes::InPlace(bytes) => bytes,
-            JoinedBytes::Copied(bytes) => bytes.as_slice(),
-        }
-    }
-}
-
 /// Copies the bytes if there are several `buffers`. Fails if they have more bytes than a buffer
 /// of the ring then.
-pub fn join_buffers<'a>(allocator: &mut SlabAllocator, buffers: &'a [Bytes]) -> (result: Result<
-    JoinedBytes<'a>,
+pub fn join_buffers(allocator: &mut SlabAllocator, buffers: &[Bytes]) -> (result: Result<
+    Bytes,
     UnaryError,
 >)
     ensures
-        result matches Ok(bytes) ==> bytes@ == joined(buffers@),
+        result matches Ok(bytes) ==> buffer_bytes(bytes) == joined(buffers@),
 {
     if buffers.len() == 1 {
         proof {
@@ -60,7 +30,7 @@ pub fn join_buffers<'a>(allocator: &mut SlabAllocator, buffers: &'a [Bytes]) -> 
             assert(buffers@.take(1) =~= buffers@);
             assert(joined(buffers@) =~= buffer_bytes(buffers[0]));
         }
-        return Ok(JoinedBytes::InPlace(&buffers[0]));
+        return Ok(buffers[0].clone());
     }
     let mut len: usize = 0;
     for i in 0..buffers.len()
@@ -90,7 +60,7 @@ pub fn join_buffers<'a>(allocator: &mut SlabAllocator, buffers: &'a [Bytes]) -> 
         }
         bytes.spare_mut(buffers[i].len()).copy_from_slice(&buffers[i]);
     }
-    Ok(JoinedBytes::Copied(bytes))
+    Ok(create_buffer(bytes))
 }
 
 proof fn joined_with_next(buffers: Seq<Bytes>, i: int)

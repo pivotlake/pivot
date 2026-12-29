@@ -1,0 +1,265 @@
+//! Finds the values of a dictionary, for many positions in it at once.
+
+use crate::pipeline::operator::create_error;
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+#[cfg(verus_only)]
+use crate::scan::decoding::packed_numbers::MAX_WIDTH;
+use crate::scan::decoding::packed_numbers::unpack_numbers;
+use crate::scan::decoding::runs::{Run, RunReader, fill_places};
+#[cfg(verus_only)]
+use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run};
+use dispatch::UnaryError;
+use dispatch::arrays::SlabColumn;
+use dispatch::memory::MultiSlabBuffer;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_ring_memory;
+
+/// The values of a dictionary.
+#[verifier::reject_recursive_types(T)]
+pub enum ValueTable<T: Copy> {
+    InOneBuffer(SlabColumn<T>),
+    /// For more values than a buffer of the ring has room for. The number says how many there are.
+    InSeveral(MultiSlabBuffer<T>, usize),
+}
+
+/// How many positions are unpacked before their values are found.
+const POSITIONS_AT_ONCE: usize = 1024;
+
+impl<T: Copy> ValueTable<T> {
+    pub open spec fn values(&self) -> Seq<T> {
+        match self {
+            ValueTable::InOneBuffer(values) => values.values(),
+            ValueTable::InSeveral(values, _) => values.values(),
+        }
+    }
+
+    pub open spec fn is_valid(&self) -> bool {
+        self matches ValueTable::InSeveral(values, len) ==> len == values.values().len()
+    }
+
+    pub open spec fn has_value(&self, position: nat, value: T) -> bool {
+        &&& position < self.values().len()
+        &&& value == self.values()[position as int]
+    }
+
+    fn count_values(&self) -> (count: usize)
+        requires
+            self.is_valid(),
+        ensures
+            count == self.values().len(),
+    {
+        match self {
+            ValueTable::InOneBuffer(values) => values.len(),
+            ValueTable::InSeveral(_, count) => *count,
+        }
+    }
+
+    /// Writes the value at each of `positions`. The compiler can use all registers for this loop as
+    /// long as it is not a part of a larger function.
+    #[inline(never)]
+    fn find_values(&self, positions: &[u32], places: &mut [T])
+        requires
+            positions.len() == old(places).len(),
+            forall|i: int|
+                0 <= i < positions.len() ==> #[trigger] positions[i] < self.values().len(),
+        ensures
+            final(places).len() == old(places).len(),
+            forall|i: int|
+                0 <= i < final(places).len() ==> #[trigger] final(places)[i]
+                    == self.values()[positions[i] as int],
+    {
+        let len = places.len();
+        let positions = vstd::slice::slice_subrange(positions, 0, len);
+        match self {
+            ValueTable::InOneBuffer(values) => {
+                let values = values.as_slice();
+                for i in 0..len
+                    invariant
+                        len == places.len() == old(places).len() == positions.len(),
+                        values@ == self.values(),
+                        forall|i: int|
+                            0 <= i < positions.len() ==> #[trigger] positions[i] < values.len(),
+                        forall|earlier: int|
+                            0 <= earlier < i ==> #[trigger] places[earlier]
+                                == values[positions[earlier] as int],
+                {
+                    places[i] = unsafe { *values.get_unchecked(positions[i] as usize) };
+                }
+            },
+            ValueTable::InSeveral(values, _) => {
+                for i in 0..len
+                    invariant
+                        len == places.len() == old(places).len() == positions.len(),
+                        values.values() == self.values(),
+                        forall|i: int|
+                            0 <= i < positions.len() ==> #[trigger] positions[i]
+                                < values.values().len(),
+                        forall|earlier: int|
+                            0 <= earlier < i ==> #[trigger] places[earlier]
+                                == values.values()[positions[earlier] as int],
+                {
+                    places[i] = values[positions[i] as usize];
+                }
+            },
+        }
+    }
+
+    /// Writes the values at the next positions of `reader`, one to each place. Fails if there are
+    /// less, or if the table does not have one of them.
+    pub fn read_values(
+        &self,
+        reader: &mut RunReader,
+        bytes: &[u8],
+        places: &mut [T],
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            self.is_valid(),
+            old(reader).is_in(bytes@),
+        ensures
+            final(places).len() == old(places).len(),
+            result is Ok ==> {
+                &&& final(reader).is_in(bytes@)
+                &&& are_next_numbers(
+                    old(reader).numbers_left(bytes@),
+                    final(reader).numbers_left(bytes@),
+                    final(places).len(),
+                )
+                &&& forall|i: int|
+                    0 <= i < final(places).len() ==> self.has_value(
+                        old(reader).numbers_left(bytes@)[i],
+                        #[trigger] final(places)[i],
+                    )
+            },
+    {
+        let ghost all = reader.numbers_left(bytes@);
+        let ghost width = reader.width();
+        let len = places.len();
+        let width = reader.get_width();
+        let mut unpacked = [0u32; POSITIONS_AT_ONCE];
+        let mut done = 0;
+        proof {
+            assert(all.skip(0) =~= all);
+        }
+        while done < len
+            invariant
+                self.is_valid(),
+                done <= len == places.len() == old(places).len(),
+                reader.is_in(bytes@),
+                reader.width() == width <= MAX_WIDTH,
+                all == old(reader).numbers_left(bytes@),
+                are_next_numbers(all, reader.numbers_left(bytes@), done),
+                forall|i: int|
+                    0 <= i < done ==> self.has_value(all[i], #[trigger] places[i]),
+            decreases len - done,
+        {
+            let ghost before = reader.numbers_left(bytes@);
+            let most = if len - done < POSITIONS_AT_ONCE {
+                len - done
+            } else {
+                POSITIONS_AT_ONCE
+            };
+            let Some(run) = reader.read_run(bytes, most)? else {
+                return Err(create_error("a page has less positions than values"));
+            };
+            let count = run.count();
+            let ghost earlier = places@;
+            let ghost of_run = run.numbers(width);
+            let (_, rest) = places.split_at_mut(done);
+            let (places_of_run, _) = rest.split_at_mut(count);
+            match run {
+                Run::Repeated { number, .. } => {
+                    if number as usize >= self.count_values() {
+                        return Err(create_error("a dictionary does not have a value"));
+                    }
+                    proof {
+                        assert(of_run[0] == number);
+                    }
+                    fill_places(places_of_run, self.read_value(number as usize));
+                    proof {
+                        assert forall|i: int| 0 <= i < count implies self.has_value(
+                            of_run[i],
+                            #[trigger] places_of_run[i],
+                        ) by {
+                            assert(of_run[i] == number);
+                        }
+                    }
+                },
+                Run::Packed { bytes, first, .. } => {
+                    let unpacked: &mut [u32] = &mut unpacked;
+                    let (positions, _) = unpacked.split_at_mut(count);
+                    unpack_numbers(bytes, width, first, positions);
+                    if !are_less(positions, self.count_values()) {
+                        return Err(create_error("a dictionary does not have a value"));
+                    }
+                    self.find_values(positions, places_of_run);
+                    proof {
+                        assert forall|i: int| 0 <= i < count implies self.has_value(
+                            of_run[i],
+                            #[trigger] places_of_run[i],
+                        ) by {
+                            assert(of_run[i] == positions[i]);
+                        }
+                    }
+                },
+            }
+            proof {
+                next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes@), done);
+                assert forall|i: int| 0 <= i < done + count implies self.has_value(
+                    all[i],
+                    #[trigger] places[i],
+                ) by {
+                    if i < done {
+                        assert(places[i] == earlier[i]);
+                    } else {
+                        assert(of_run[i - done] == all[i]);
+                    }
+                }
+            }
+            done += count;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn read_value(&self, i: usize) -> (value: T)
+        requires
+            i < self.values().len(),
+        ensures
+            value == self.values()[i as int],
+    {
+        match self {
+            ValueTable::InOneBuffer(values) => values.as_slice()[i],
+            ValueTable::InSeveral(values, _) => values[i],
+        }
+    }
+}
+
+/// Whether all of `numbers` are less than `limit`.
+#[inline(always)]
+fn are_less(numbers: &[u32], limit: usize) -> (are_less: bool)
+    ensures
+        are_less ==> forall|i: int| 0 <= i < numbers.len() ==> #[trigger] numbers[i] < limit,
+{
+    if numbers.is_empty() {
+        return true;
+    }
+    let mut largest = 0;
+    for i in 0..numbers.len()
+        invariant
+            forall|earlier: int| 0 <= earlier < i ==> #[trigger] numbers[earlier] <= largest,
+    {
+        // The compiler does this for several numbers at once, as there is no branch.
+        largest = if numbers[i] > largest {
+            numbers[i]
+        } else {
+            largest
+        };
+    }
+    (largest as usize) < limit
+}
+
+} // verus!

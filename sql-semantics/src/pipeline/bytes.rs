@@ -72,4 +72,20 @@ pub fn read_u64(bytes: &[u8], start: usize) -> (number: u64)
     trusted_body!(u64::from_le(unsafe { bytes.as_ptr().add(start).cast::<u64>().read_unaligned() }))
 }
 
+/// The number that the 16 bytes from `start` on are, where the first one is the most significant.
+/// Nothing checks the bounds while the query runs.
+#[verifier::external_body]
+#[inline(always)]
+pub fn read_reversed_u128(bytes: &[u8], start: usize) -> (number: u128)
+    requires
+        start + 16 <= bytes.len(),
+    ensures
+        number == number_of(bytes@.subrange(start as int, start + 16).reverse()),
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(
+        u128::from_be(unsafe { bytes.as_ptr().add(start).cast::<u128>().read_unaligned() })
+    )
+}
+
 } // verus!

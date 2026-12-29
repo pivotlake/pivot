@@ -5,13 +5,14 @@ use crate::facts::packed_bits::{
     bits_are_shifted_out, number_at_bit, number_has_two_parts, number_is_bounded,
     number_is_in_window,
 };
+use crate::pipeline::blocks::write_block;
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
 use crate::pipeline::bytes::read_u64;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::packed_number;
 #[cfg(verus_only)]
-use vstd::arithmetic::power2::{lemma_pow2_strictly_increases, lemma2_to64, pow2};
+use vstd::arithmetic::power2::{lemma_pow2_pos, lemma_pow2_strictly_increases, lemma2_to64, pow2};
 #[cfg(verus_only)]
 use vstd::bits::low_bits_mask;
 use vstd::prelude::*;
@@ -73,7 +74,7 @@ fn read_number_at_bit(bytes: &[u8], width: u32, first_bit: usize) -> (number: u6
             all.subrange(start as int, end),
         );
         bits_are_shifted_out(window, shift, width as nat);
-        vstd::arithmetic::power2::lemma_pow2_pos(width as nat);
+        lemma_pow2_pos(width as nat);
     }
     (window >> shift) & create_mask(width)
 }
@@ -135,6 +136,243 @@ pub fn read_long_packed_number(bytes: &[u8], width: u32, i: usize) -> (number: u
     low + high * 0x1_0000_0000
 }
 
+/// How many numbers are unpacked together. So many always end with a whole byte.
+const GROUP_LEN: usize = 8;
+
+/// The number whose bits start `skipped` bits after the byte at `start`.
+#[inline(always)]
+fn read_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number: u32)
+    requires
+        width <= MAX_WIDTH,
+        skipped <= 7 * MAX_WIDTH,
+        start + skipped / 8 + 8 <= bytes.len(),
+    ensures
+        number == number_at_bit(bytes@, (8 * start + skipped) as nat, width as nat),
+{
+    let first = start + skipped / 8;
+    let shift = (skipped % 8) as u64;
+    let window = read_u64(bytes, first);
+    proof {
+        let first_bit = (8 * start + skipped) as nat;
+        assert(first_bit / 8 == first && first_bit % 8 == shift);
+        number_is_in_window(
+            bytes@,
+            width as nat,
+            first_bit,
+            first as nat,
+            bytes@.subrange(first as int, first + 8),
+        );
+        bits_are_shifted_out(window, shift, width as nat);
+        lemma_pow2_pos(width as nat);
+        if width < 32 {
+            lemma_pow2_strictly_increases(width as nat, 32);
+        }
+        lemma2_to64();
+    }
+    ((window >> shift) & create_mask(width)) as u32
+}
+
+/// The numbers of the group that starts with the byte at `start`.
+#[inline(always)]
+fn read_group<const WIDTH: u32>(bytes: &[u8], start: usize) -> (numbers: [u32; GROUP_LEN])
+    requires
+        WIDTH <= MAX_WIDTH,
+        start + WIDTH + 8 <= bytes.len(),
+    ensures
+        forall|i: int|
+            0 <= i < GROUP_LEN ==> #[trigger] numbers[i] == number_at_bit(
+                bytes@,
+                (8 * start + i * WIDTH) as nat,
+                WIDTH as nat,
+            ),
+{
+    let width = WIDTH as usize;
+    [
+        read_number_of_group(bytes, WIDTH, start, 0),
+        read_number_of_group(bytes, WIDTH, start, width),
+        read_number_of_group(bytes, WIDTH, start, 2 * width),
+        read_number_of_group(bytes, WIDTH, start, 3 * width),
+        read_number_of_group(bytes, WIDTH, start, 4 * width),
+        read_number_of_group(bytes, WIDTH, start, 5 * width),
+        read_number_of_group(bytes, WIDTH, start, 6 * width),
+        read_number_of_group(bytes, WIDTH, start, 7 * width),
+    ]
+}
+
+/// Unpacks the numbers from the start of the group at `first_group` on, and returns how many. It
+/// leaves out those near the end of `bytes`, and those that do not fill a group. With a constant
+/// width, the compiler knows where in the bytes of a group each number is.
+fn unpack_groups<const WIDTH: u32>(bytes: &[u8], first_group: usize, numbers: &mut [u32]) -> (count:
+    usize)
+    requires
+        WIDTH <= MAX_WIDTH,
+    ensures
+        final(numbers).len() == old(numbers).len(),
+        count <= final(numbers).len(),
+        forall|i: int|
+            0 <= i < count ==> #[trigger] final(numbers)[i] == packed_number(
+                bytes@,
+                WIDTH as nat,
+                GROUP_LEN * first_group + i,
+            ),
+{
+    let width = WIDTH as usize;
+    if width == 0 || bytes.len() < 8 {
+        return 0;
+    }
+    let groups_in_bytes = (bytes.len() - 8) / width;
+    if groups_in_bytes <= first_group {
+        return 0;
+    }
+    let groups_left = groups_in_bytes - first_group;
+    let groups_wanted = numbers.len() / GROUP_LEN;
+    let group_count = if groups_left < groups_wanted {
+        groups_left
+    } else {
+        groups_wanted
+    };
+    for group in 0..group_count
+        invariant
+            0 < width == WIDTH <= MAX_WIDTH,
+            8 <= bytes.len(),
+            groups_in_bytes == (bytes.len() - 8) / width as int,
+            first_group + group_count <= groups_in_bytes,
+            GROUP_LEN * group_count <= numbers.len(),
+            numbers.len() == old(numbers).len(),
+            forall|i: int|
+                0 <= i < GROUP_LEN * group ==> #[trigger] numbers[i] == packed_number(
+                    bytes@,
+                    WIDTH as nat,
+                    GROUP_LEN * first_group + i,
+                ),
+    {
+        let place = first_group + group;
+        proof {
+            assert(place * width + width + 8 <= bytes.len()) by (nonlinear_arith)
+                requires
+                    place + 1 <= groups_in_bytes,
+                    groups_in_bytes == (bytes.len() - 8) / width as int,
+                    0 < width,
+                    8 <= bytes.len(),
+            ;
+        }
+        let start = place * width;
+        let block = read_group::<WIDTH>(bytes, start);
+        write_block(numbers, GROUP_LEN * group, block);
+        proof {
+            assert forall|i: int| 0 <= i < GROUP_LEN * (group + 1) implies #[trigger] numbers[i]
+                == packed_number(bytes@, WIDTH as nat, GROUP_LEN * first_group + i) by {
+                let in_group = i - GROUP_LEN * group;
+                if in_group >= 0 {
+                    assert(numbers[i] == block[in_group]);
+                    assert((GROUP_LEN * first_group + i) * width == 8 * start + in_group * width)
+                        by (nonlinear_arith)
+                        requires
+                            start == (first_group + group) * width,
+                            i == GROUP_LEN * group + in_group,
+                            GROUP_LEN == 8,
+                    ;
+                }
+            }
+        }
+    }
+    GROUP_LEN * group_count
+}
+
+/// Unpacks the numbers from the one at `first` on, as many as `numbers` has places.
+pub fn unpack_numbers(bytes: &[u8], width: u32, first: usize, numbers: &mut [u32])
+    requires
+        width <= MAX_WIDTH,
+        first + old(numbers).len() <= u32::MAX,
+        (first + old(numbers).len()) * width <= 8 * bytes.len(),
+    ensures
+        final(numbers).len() == old(numbers).len(),
+        forall|i: int|
+            0 <= i < final(numbers).len() ==> #[trigger] final(numbers)[i] == packed_number(
+                bytes@,
+                width as nat,
+                first + i,
+            ),
+{
+    let len = numbers.len();
+    // Those up to the start of a group.
+    let mut done = 0;
+    while done < len && !(first + done).is_multiple_of(GROUP_LEN)
+        invariant
+            width <= MAX_WIDTH,
+            len == numbers.len() == old(numbers).len(),
+            first + len <= u32::MAX,
+            (first + len) * width <= 8 * bytes.len(),
+            done <= len,
+            forall|i: int|
+                0 <= i < done ==> #[trigger] numbers[i] == packed_number(
+                    bytes@,
+                    width as nat,
+                    first + i,
+                ),
+        decreases len - done,
+    {
+        proof {
+            numbers_end_before(first + done + 1, first + len, width as int, 8 * bytes.len());
+        }
+        numbers[done] = read_packed_number(bytes, width, first + done);
+        done += 1;
+    }
+    if done < len {
+        let ghost before = numbers@;
+        let first_group = (first + done) / GROUP_LEN;
+        let (_, rest) = numbers.split_at_mut(done);
+        let count = unpack_groups_of(bytes, width, first_group, rest);
+        proof {
+            assert forall|i: int| 0 <= i < done + count implies #[trigger] numbers[i]
+                == packed_number(bytes@, width as nat, first + i) by {
+                if i < done {
+                    assert(numbers[i] == before[i]);
+                } else {
+                    assert(GROUP_LEN * first_group + (i - done) == first + i);
+                }
+            }
+        }
+        done += count;
+    }
+    while done < len
+        invariant
+            width <= MAX_WIDTH,
+            len == numbers.len() == old(numbers).len(),
+            first + len <= u32::MAX,
+            (first + len) * width <= 8 * bytes.len(),
+            done <= len,
+            forall|i: int|
+                0 <= i < done ==> #[trigger] numbers[i] == packed_number(
+                    bytes@,
+                    width as nat,
+                    first + i,
+                ),
+        decreases len - done,
+    {
+        proof {
+            numbers_end_before(first + done + 1, first + len, width as int, 8 * bytes.len());
+        }
+        numbers[done] = read_packed_number(bytes, width, first + done);
+        done += 1;
+    }
+}
+
+proof fn numbers_end_before(count: int, most: int, width: int, bits: int)
+    requires
+        count <= most,
+        0 <= width,
+        most * width <= bits,
+    ensures
+        count * width <= bits,
+{
+    assert(count * width <= most * width) by (nonlinear_arith)
+        requires
+            count <= most,
+            0 <= width,
+    ;
+}
+
 /// The number that the bytes from `start` on are, of which there are less than 8.
 #[cold]
 fn read_last_bytes(bytes: &[u8], start: usize) -> (number: u64)
@@ -169,3 +407,40 @@ fn read_last_bytes(bytes: &[u8], start: usize) -> (number: u64)
 }
 
 } // verus!
+
+macro_rules! unpack_groups_with_constant_width {
+    ($($width:literal)+) => {
+        verus! {
+
+        /// `unpack_groups` for a width that is only known while the query runs.
+        fn unpack_groups_of(
+            bytes: &[u8],
+            width: u32,
+            first_group: usize,
+            numbers: &mut [u32],
+        ) -> (count: usize)
+            requires
+                width <= MAX_WIDTH,
+            ensures
+                final(numbers).len() == old(numbers).len(),
+                count <= final(numbers).len(),
+                forall|i: int|
+                    0 <= i < count ==> #[trigger] final(numbers)[i] == packed_number(
+                        bytes@,
+                        width as nat,
+                        GROUP_LEN * first_group + i,
+                    ),
+        {
+            match width {
+                $($width => unpack_groups::<$width>(bytes, first_group, numbers),)+
+                _ => 0,
+            }
+        }
+
+        } // verus!
+    };
+}
+
+unpack_groups_with_constant_width! {
+    1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+}

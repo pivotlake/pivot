@@ -1,0 +1,688 @@
+//! The types that the values of a column are written as, and how each is made of the bits in a file.
+//!
+//! A date, a point in time and a decimal are read as the integers that Arrow holds for them.
+
+use crate::calculations::find_power_of_ten;
+use crate::pipeline::batch::Batch;
+#[cfg(verus_only)]
+use crate::pipeline::batch::ColumnValues;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::{HasColumnType, has_digits, is_narrow_decimal};
+#[cfg(verus_only)]
+use crate::pipeline::column_value::ColumnValue;
+use crate::pipeline::new_column::{
+    ArrowNumber, create_column, create_column_with_nulls, create_decimal_column,
+};
+#[cfg(verus_only)]
+use crate::pipeline::new_column::{has_mark, most_digits, values_or_nulls};
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+#[cfg(verus_only)]
+use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret};
+#[cfg(verus_only)]
+use crate::scan::page_encoding::{value_of_32_bits, value_of_64_bits, value_of_digits};
+#[cfg(verus_only)]
+use crate::sql::float::{float_of_bits, single_of_bits};
+#[cfg(verus_only)]
+use crate::sql::value::Value;
+use arrow_array::{ArrayRef, RecordBatch};
+use dispatch::UnaryError;
+use dispatch::arrays::{BitmapBuilder, SlabColumn};
+use parquet_engine::PhysicalType;
+use planner::types::Type;
+use vstd::prelude::*;
+
+verus! {
+
+/// The type of the values that a column of type `column_type` is read as.
+pub open spec fn held_type(column_type: Type) -> Type {
+    match column_type {
+        Type::Date => Type::Int32,
+        Type::Timestamp | Type::TimestampTz => Type::Int64,
+        Type::Decimal { .. } => if is_narrow_decimal(column_type) {
+            Type::Int64
+        } else {
+            Type::Int128
+        },
+        _ => column_type,
+    }
+}
+
+/// What `held` becomes when the column gets its own type.
+pub open spec fn read_held(held: Value, column_type: Type) -> Value {
+    reinterpret(held, held_type(column_type), column_type)
+}
+
+/// Whether a column of type `column_type` can have what `held` stands for. Only a decimal can have
+/// too many digits.
+pub open spec fn fits(held: Value, column_type: Type) -> bool {
+    match held {
+        Value::Integer(digits) if column_type is Decimal || column_type is Int128 => has_digits(
+            digits,
+            most_digits(column_type),
+        ),
+        _ => true,
+    }
+}
+
+/// Whether `held` stands for the value `stored`, which is only known if it fits.
+pub open spec fn is_stored_as(stored: Option<Value>, held: Value, column_type: Type) -> bool {
+    fits(held, column_type) ==> stored == Some(read_held(held, column_type))
+}
+
+/// What a column has for a row.
+pub trait ValueInColumn: Copy + Sized {
+    /// The value of the row in a column of type `column_type`, if it can have this one. A longer
+    /// text is in one of `buffers`.
+    spec fn value_in(self, column_type: Type, buffers: Seq<Seq<u8>>) -> Option<Value>;
+
+    /// Whether a row without a value can have this.
+    spec fn can_be_unmarked(self, buffers: Seq<Seq<u8>>) -> bool;
+
+    /// Whether the values of a column of type `column_type` are read as this type.
+    spec fn is_for(column_type: Type) -> bool;
+}
+
+/// The value with these bits, if a value of the physical type has 32 of them.
+pub open spec fn value_of_short(
+    bits: u32,
+    physical_type: PhysicalType,
+    column_type: Type,
+) -> Option<Value> {
+    match physical_type {
+        PhysicalType::Int32 => value_of_32_bits(bits, column_type),
+        PhysicalType::Float if column_type is Float32 => Some(Value::Real(single_of_bits(bits))),
+        _ => None,
+    }
+}
+
+/// The same for 64 bits.
+pub open spec fn value_of_long(
+    bits: u64,
+    physical_type: PhysicalType,
+    column_type: Type,
+) -> Option<Value> {
+    match physical_type {
+        PhysicalType::Int64 => value_of_64_bits(bits, column_type),
+        PhysicalType::Double if column_type is Float64 => Some(Value::Float(float_of_bits(bits))),
+        _ => None,
+    }
+}
+
+/// A type that columns of numbers are read as.
+pub trait HeldNumber: Copy + Sized {
+    /// The SQL value this is.
+    spec fn held(self) -> Value;
+
+    /// Whether the values of a column of type `column_type` are read as this type.
+    spec fn is_number_for(column_type: Type) -> bool;
+
+    /// Whether a column of `column_type` is read as this type, and each of its values is stored as
+    /// one of 32 bits.
+    spec fn is_short_in(physical_type: PhysicalType, column_type: Type) -> bool;
+
+    /// The same for values of 64 bits.
+    spec fn is_long_in(physical_type: PhysicalType, column_type: Type) -> bool;
+
+    fn is_short(physical_type: PhysicalType, column_type: &Type) -> (is_short: bool)
+        ensures
+            is_short == Self::is_short_in(physical_type, *column_type),
+    ;
+
+    fn is_long(physical_type: PhysicalType, column_type: &Type) -> (is_long: bool)
+        ensures
+            is_long == Self::is_long_in(physical_type, *column_type),
+    ;
+
+    fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> (value: Self)
+        requires
+            Self::is_short_in(stored@.0, stored@.1),
+        ensures
+            is_stored_as(value_of_short(bits, stored@.0, stored@.1), value.held(), stored@.1),
+    ;
+
+    fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> (value: Self)
+        requires
+            Self::is_long_in(stored@.0, stored@.1),
+        ensures
+            is_stored_as(value_of_long(bits, stored@.0, stored@.1), value.held(), stored@.1),
+    ;
+
+    /// The value of a decimal column with these digits, if there is one.
+    fn of_digits(digits: i128, column_type: &Type) -> (value: Option<Self>)
+        ensures
+            value matches Some(value) ==> is_stored_as(
+                value_of_digits(digits as int, *column_type),
+                value.held(),
+                *column_type,
+            ),
+    ;
+
+    /// Whether each of `numbers` fits in the column. Only a decimal has less digits than its integer
+    /// has room for.
+    fn do_fit(numbers: &[Self], column_type: &Type) -> (do_fit: bool)
+        requires
+            Self::is_number_for(*column_type),
+        ensures
+            do_fit ==> forall|i: int|
+                0 <= i < numbers.len() ==> fits((#[trigger] numbers[i]).held(), *column_type),
+    ;
+
+    /// What a row without a value has.
+    fn create_number_zero() -> Self;
+
+    fn create_number_column(
+        numbers: SlabColumn<Self>,
+        marks: Option<BitmapBuilder>,
+        column_type: &Type,
+    ) -> (result: Result<ArrayRef, UnaryError>)
+        requires
+            Self::is_number_for(*column_type),
+            0 < numbers.values().len() <= u32::MAX,
+            marks matches Some(marks) ==> numbers.values().len() == marks.values().len(),
+            forall|row: int|
+                0 <= row < numbers.values().len() && has_mark(marks, row) ==> fits(
+                    (#[trigger] numbers.values()[row]).held(),
+                    *column_type,
+                ),
+        ensures
+            result matches Ok(column) ==> {
+                &&& column.values() == values_or_nulls(
+                    numbers.values().map_values(
+                        |number: Self| read_held(number.held(), *column_type),
+                    ),
+                    marks,
+                )
+                &&& column.column_type() == *column_type
+            },
+    ;
+}
+
+/// A column of numbers or times that Arrow holds as these `numbers`.
+fn create_column_of<T: Copy + ArrowNumber<'static>>(
+    numbers: SlabColumn<T>,
+    marks: Option<BitmapBuilder>,
+    column_type: &Type,
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        T::column_type() == held_type(*column_type),
+        can_be_reinterpreted(held_type(*column_type), *column_type),
+        0 < numbers.values().len() <= u32::MAX,
+        marks matches Some(marks) ==> numbers.values().len() == marks.values().len(),
+    ensures
+        result matches Ok(column) ==> {
+            &&& column.values() == values_or_nulls(
+                numbers.values().map_values(|number: T| read_held(number.sql_value(), *column_type)),
+                marks,
+            )
+            &&& column.column_type() == *column_type
+        },
+{
+    let ghost expected = values_or_nulls(
+        numbers.values().map_values(|number: T| read_held(number.sql_value(), *column_type)),
+        marks,
+    );
+    let ghost held_values = values_or_nulls(
+        numbers.values().map_values(|number: T| number.sql_value()),
+        marks,
+    );
+    let held = match marks {
+        Some(marks) => create_column_with_nulls(numbers, marks),
+        None => create_column(numbers, None),
+    };
+    proof {
+        assert(held.values() =~= held_values);
+    }
+    let batch = RecordBatch::create(vec![held]);
+    let batch = batch.reinterpret_column(0, column_type.clone())?;
+    let column = batch.column(0).clone();
+    proof {
+        assert(column.values() =~= expected) by {
+            assert forall|row: int| 0 <= row < expected.len() implies #[trigger] column.values()[row]
+                == expected[row] by {
+                assert(batch.rows()[row][0] == read_held(held.values()[row], *column_type));
+            }
+        }
+    }
+    Ok(column)
+}
+
+} // verus!
+/// Integers whose values are stored with 32 bits.
+macro_rules! hold_short_integers {
+    ($(($integer:ident: $($type:pat_param)|+),)+) => {
+        $(verus! {
+
+        impl HeldNumber for $integer {
+            open spec fn held(self) -> Value {
+                self.sql_value()
+            }
+
+            open spec fn is_number_for(column_type: Type) -> bool {
+                match column_type {
+                    $($type)|+ => true,
+                    _ => false,
+                }
+            }
+
+            open spec fn is_short_in(physical_type: PhysicalType, column_type: Type) -> bool {
+                physical_type is Int32 && match column_type {
+                    $($type)|+ => true,
+                    _ => false,
+                }
+            }
+
+            open spec fn is_long_in(physical_type: PhysicalType, column_type: Type) -> bool {
+                false
+            }
+
+            fn is_short(physical_type: PhysicalType, column_type: &Type) -> bool {
+                match (physical_type, column_type) {
+                    (PhysicalType::Int32, $($type)|+) => true,
+                    _ => false,
+                }
+            }
+
+            fn is_long(physical_type: PhysicalType, column_type: &Type) -> bool {
+                false
+            }
+
+            #[inline(always)]
+            fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> $integer {
+                bits as $integer
+            }
+
+            #[inline(always)]
+            fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> $integer {
+                0
+            }
+
+            fn of_digits(digits: i128, column_type: &Type) -> Option<$integer> {
+                None
+            }
+
+            fn do_fit(numbers: &[$integer], column_type: &Type) -> bool {
+                true
+            }
+
+            fn create_number_zero() -> $integer {
+                0
+            }
+
+            fn create_number_column(
+                numbers: SlabColumn<$integer>,
+                marks: Option<BitmapBuilder>,
+                column_type: &Type,
+            ) -> Result<ArrayRef, UnaryError> {
+                create_column_of(numbers, marks, column_type)
+            }
+        }
+
+        } // verus!
+        )+
+    };
+}
+
+hold_short_integers! {
+    (i8: Type::Int8),
+    (i16: Type::Int16),
+    (i32: Type::Int32 | Type::Date),
+    (u8: Type::UInt8),
+    (u16: Type::UInt16),
+    (u32: Type::UInt32),
+}
+
+verus! {
+
+impl HeldNumber for u64 {
+    open spec fn held(self) -> Value {
+        self.sql_value()
+    }
+
+    open spec fn is_number_for(column_type: Type) -> bool {
+        column_type is UInt64
+    }
+
+    open spec fn is_short_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        false
+    }
+
+    open spec fn is_long_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        physical_type is Int64 && column_type is UInt64
+    }
+
+    fn is_short(physical_type: PhysicalType, column_type: &Type) -> bool {
+        false
+    }
+
+    fn is_long(physical_type: PhysicalType, column_type: &Type) -> bool {
+        matches!((physical_type, column_type), (PhysicalType::Int64, Type::UInt64))
+    }
+
+    #[inline(always)]
+    fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> u64 {
+        0
+    }
+
+    #[inline(always)]
+    fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> u64 {
+        bits
+    }
+
+    fn of_digits(digits: i128, column_type: &Type) -> Option<u64> {
+        None
+    }
+
+    fn do_fit(numbers: &[u64], column_type: &Type) -> bool {
+        true
+    }
+
+    fn create_number_zero() -> u64 {
+        0
+    }
+
+    fn create_number_column(
+        numbers: SlabColumn<u64>,
+        marks: Option<BitmapBuilder>,
+        column_type: &Type,
+    ) -> Result<ArrayRef, UnaryError> {
+        create_column_of(numbers, marks, column_type)
+    }
+}
+
+impl HeldNumber for i64 {
+    open spec fn held(self) -> Value {
+        self.sql_value()
+    }
+
+    open spec fn is_number_for(column_type: Type) -> bool {
+        column_type is Int64 || column_type is Timestamp || column_type is TimestampTz
+            || is_narrow_decimal(column_type)
+    }
+
+    open spec fn is_short_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        physical_type is Int32 && is_narrow_decimal(column_type)
+    }
+
+    open spec fn is_long_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        physical_type is Int64 && (column_type is Int64 || column_type is Timestamp || column_type
+            is TimestampTz || is_narrow_decimal(column_type))
+    }
+
+    fn is_short(physical_type: PhysicalType, column_type: &Type) -> bool {
+        match (physical_type, column_type) {
+            (PhysicalType::Int32, Type::Decimal { precision, .. }) => *precision <= 18,
+            _ => false,
+        }
+    }
+
+    fn is_long(physical_type: PhysicalType, column_type: &Type) -> bool {
+        match (physical_type, column_type) {
+            (PhysicalType::Int64, Type::Int64 | Type::Timestamp | Type::TimestampTz) => true,
+            (PhysicalType::Int64, Type::Decimal { precision, .. }) => *precision <= 18,
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> i64 {
+        bits as i32 as i64
+    }
+
+    #[inline(always)]
+    fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> i64 {
+        bits as i64
+    }
+
+    #[inline(always)]
+    fn of_digits(digits: i128, column_type: &Type) -> Option<i64> {
+        match column_type {
+            Type::Decimal { precision, .. } if *precision <= 18 && i64::MIN as i128 <= digits
+                && digits <= i64::MAX as i128 => Some(digits as i64),
+            _ => None,
+        }
+    }
+
+    fn do_fit(numbers: &[i64], column_type: &Type) -> bool {
+        let Type::Decimal { precision, .. } = column_type else {
+            return true;
+        };
+        let limit = find_power_of_ten(*precision as u32) as i64;
+        let (mut smallest, mut largest) = (0i64, 0i64);
+        for i in 0..numbers.len()
+            invariant
+                forall|j: int| 0 <= j < i ==> smallest <= #[trigger] numbers[j] <= largest,
+        {
+            let number = numbers[i];
+            smallest = if number < smallest {
+                number
+            } else {
+                smallest
+            };
+            largest = if number > largest {
+                number
+            } else {
+                largest
+            };
+        }
+        -limit < smallest && largest < limit
+    }
+
+    fn create_number_zero() -> i64 {
+        0
+    }
+
+    fn create_number_column(
+        numbers: SlabColumn<i64>,
+        marks: Option<BitmapBuilder>,
+        column_type: &Type,
+    ) -> Result<ArrayRef, UnaryError> {
+        if let Type::Decimal { .. } = column_type {
+            create_decimal_column(numbers, marks, column_type)
+        } else {
+            create_column_of(numbers, marks, column_type)
+        }
+    }
+}
+
+impl HeldNumber for i128 {
+    open spec fn held(self) -> Value {
+        self.sql_value()
+    }
+
+    open spec fn is_number_for(column_type: Type) -> bool {
+        held_type(column_type) is Int128
+    }
+
+    open spec fn is_short_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        physical_type is Int32 && held_type(column_type) is Int128
+    }
+
+    open spec fn is_long_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        physical_type is Int64 && held_type(column_type) is Int128
+    }
+
+    fn is_short(physical_type: PhysicalType, column_type: &Type) -> bool {
+        match (physical_type, column_type) {
+            (PhysicalType::Int32, Type::Decimal { precision, .. }) => *precision > 18,
+            (PhysicalType::Int32, Type::Int128) => true,
+            _ => false,
+        }
+    }
+
+    fn is_long(physical_type: PhysicalType, column_type: &Type) -> bool {
+        match (physical_type, column_type) {
+            (PhysicalType::Int64, Type::Decimal { precision, .. }) => *precision > 18,
+            (PhysicalType::Int64, Type::Int128) => true,
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> i128 {
+        bits as i32 as i128
+    }
+
+    #[inline(always)]
+    fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> i128 {
+        bits as i64 as i128
+    }
+
+    #[inline(always)]
+    fn of_digits(digits: i128, column_type: &Type) -> Option<i128> {
+        match column_type {
+            Type::Decimal { precision, .. } if *precision > 18 => Some(digits),
+            Type::Int128 => Some(digits),
+            _ => None,
+        }
+    }
+
+    fn do_fit(numbers: &[i128], column_type: &Type) -> bool {
+        let precision = match column_type {
+            Type::Decimal { precision, .. } => *precision,
+            _ => 38,
+        };
+        if precision > 38 {
+            return false;
+        }
+        let limit = find_power_of_ten(precision as u32);
+        let mut do_fit = true;
+        for i in 0..numbers.len()
+            invariant
+                limit > 0,
+                do_fit ==> forall|j: int| 0 <= j < i ==> -limit < #[trigger] numbers[j] < limit,
+        {
+            let number = numbers[i];
+            if !(-limit < number && number < limit) {
+                do_fit = false;
+            }
+        }
+        do_fit
+    }
+
+    fn create_number_zero() -> i128 {
+        0
+    }
+
+    fn create_number_column(
+        numbers: SlabColumn<i128>,
+        marks: Option<BitmapBuilder>,
+        column_type: &Type,
+    ) -> Result<ArrayRef, UnaryError> {
+        create_decimal_column(numbers, marks, column_type)
+    }
+}
+
+impl HeldNumber for f32 {
+    open spec fn held(self) -> Value {
+        self.sql_value()
+    }
+
+    open spec fn is_number_for(column_type: Type) -> bool {
+        column_type is Float32
+    }
+
+    open spec fn is_short_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        physical_type is Float && column_type is Float32
+    }
+
+    open spec fn is_long_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        false
+    }
+
+    fn is_short(physical_type: PhysicalType, column_type: &Type) -> bool {
+        matches!((physical_type, column_type), (PhysicalType::Float, Type::Float32))
+    }
+
+    fn is_long(physical_type: PhysicalType, column_type: &Type) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> f32 {
+        f32::from_bits(bits)
+    }
+
+    #[inline(always)]
+    fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> f32 {
+        0.0
+    }
+
+    fn of_digits(digits: i128, column_type: &Type) -> Option<f32> {
+        None
+    }
+
+    fn do_fit(numbers: &[f32], column_type: &Type) -> bool {
+        true
+    }
+
+    fn create_number_zero() -> f32 {
+        0.0
+    }
+
+    fn create_number_column(
+        numbers: SlabColumn<f32>,
+        marks: Option<BitmapBuilder>,
+        column_type: &Type,
+    ) -> Result<ArrayRef, UnaryError> {
+        create_column_of(numbers, marks, column_type)
+    }
+}
+
+impl HeldNumber for f64 {
+    open spec fn held(self) -> Value {
+        self.sql_value()
+    }
+
+    open spec fn is_number_for(column_type: Type) -> bool {
+        column_type is Float64
+    }
+
+    open spec fn is_short_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        false
+    }
+
+    open spec fn is_long_in(physical_type: PhysicalType, column_type: Type) -> bool {
+        physical_type is Double && column_type is Float64
+    }
+
+    fn is_short(physical_type: PhysicalType, column_type: &Type) -> bool {
+        false
+    }
+
+    fn is_long(physical_type: PhysicalType, column_type: &Type) -> bool {
+        matches!((physical_type, column_type), (PhysicalType::Double, Type::Float64))
+    }
+
+    #[inline(always)]
+    fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> f64 {
+        0.0
+    }
+
+    #[inline(always)]
+    fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> f64 {
+        f64::from_bits(bits)
+    }
+
+    fn of_digits(digits: i128, column_type: &Type) -> Option<f64> {
+        None
+    }
+
+    fn do_fit(numbers: &[f64], column_type: &Type) -> bool {
+        true
+    }
+
+    fn create_number_zero() -> f64 {
+        0.0
+    }
+
+    fn create_number_column(
+        numbers: SlabColumn<f64>,
+        marks: Option<BitmapBuilder>,
+        column_type: &Type,
+    ) -> Result<ArrayRef, UnaryError> {
+        create_column_of(numbers, marks, column_type)
+    }
+}
+
+} // verus!

@@ -1,6 +1,9 @@
-//! Hashes and compares texts.
+//! Hashes and compares texts, and reads numbers out of bytes.
 
-use sql_semantics::pipeline::bytes::{are_same_bytes, hash_bytes};
+use sql_semantics::pipeline::bytes::{
+    are_same_bytes, hash_bytes, read_reversed_u128, read_u32, read_u64,
+};
+use sql_semantics::scan::decoding::signed_numbers::read_signed_number_at;
 use std::collections::HashSet;
 
 #[test]
@@ -21,4 +24,34 @@ fn texts_are_the_same_if_every_byte_is() {
     assert!(are_same_bytes(b"instance 7", b"instance 7"));
     assert!(!are_same_bytes(b"instance 7", b"instance 8"));
     assert!(!are_same_bytes(b"instance 7", b"instance"));
+}
+
+#[test]
+fn numbers_are_read_from_any_place() {
+    let bytes: Vec<u8> = (0..40).map(|i: u8| i.wrapping_mul(77) + 1).collect();
+
+    for start in 0..=bytes.len() - 16 {
+        let from_start = &bytes[start..];
+        let reversed = u128::from_be_bytes(from_start[..16].try_into().unwrap());
+        assert_eq!(read_reversed_u128(&bytes, start), reversed);
+        let number = u64::from_le_bytes(from_start[..8].try_into().unwrap());
+        assert_eq!(read_u64(&bytes, start), number);
+        assert_eq!(read_u32(&bytes, start), number as u32);
+    }
+}
+
+#[test]
+fn signed_numbers_of_each_length_are_read() {
+    for len in 1..=16 {
+        let largest = i128::MAX >> (128 - 8 * len);
+        let numbers = [0, 1, -1, largest, -largest - 1, largest / 3, -largest / 7];
+        let bytes: Vec<u8> = numbers
+            .iter()
+            .flat_map(|number| number.to_be_bytes().into_iter().skip(16 - len))
+            .collect();
+
+        for (i, number) in numbers.iter().enumerate() {
+            assert_eq!(read_signed_number_at(&bytes, i * len, len), *number);
+        }
+    }
 }

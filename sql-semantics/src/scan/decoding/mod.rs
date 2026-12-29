@@ -6,17 +6,21 @@
 //! - `joined_buffers` puts a page together that is split over several buffers.
 //! - `page_parts` splits a page into the levels and the values.
 //! - `runs` goes through the runs that levels and positions in a dictionary are stored in.
-//! - `packed_numbers` reads any number out of a run, and `varints` those with a length of their own.
+//! - `marks` reads the levels as a bit for each row.
+//! - `packed_numbers` reads the numbers of a run, and `varints` those with a length of their own.
+//! - `value_tables` finds the values of a dictionary for many positions at once.
 //! - `differences` reads numbers that are stored as the differences between them.
 //! - `texts` finds the texts of a page, and `signed_numbers` reads decimals.
 //! - `variants` reads the values of variants, and finds a field without reading the others.
 
 pub mod differences;
 pub mod joined_buffers;
+pub mod marks;
 pub mod packed_numbers;
 pub mod page_parts;
 pub mod runs;
 pub mod signed_numbers;
 pub mod texts;
+pub mod value_tables;
 pub mod variants;
 pub mod varints;

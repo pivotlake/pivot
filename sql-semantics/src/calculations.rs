@@ -26,6 +26,7 @@ pub fn find_power_of_ten(exponent: u32) -> (power: i128)
     ensures
         power == pow(10, exponent as nat),
         power > 0,
+        exponent <= 18 ==> power <= i64::MAX,
 {
     let mut power: i128 = 1;
     let mut count: u32 = 0;
@@ -46,6 +47,9 @@ pub fn find_power_of_ten(exponent: u32) -> (power: i128)
         power *= 10;
         count += 1;
     }
+    proof {
+        powers_of_ten_fit(exponent as nat);
+    }
     power
 }
 
@@ -54,10 +58,15 @@ proof fn powers_of_ten_fit(exponent: nat)
         exponent <= 38,
     ensures
         0 < pow(10, exponent) <= i128::MAX,
+        exponent <= 18 ==> pow(10, exponent) <= i64::MAX,
 {
     lemma_pow_positive(10, exponent);
     lemma_pow_increases(10, exponent, 38);
     assert(pow(10, 38) <= i128::MAX) by (compute);
+    if exponent <= 18 {
+        lemma_pow_increases(10, exponent, 18);
+        assert(pow(10, 18) <= i64::MAX) by (compute);
+    }
 }
 
 /// `value` divided by `divisor` and rounded, away from zero if it is halfway between two integers.
