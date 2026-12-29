@@ -261,10 +261,12 @@ pub open spec fn wanted_sales(tables: Seq<Rows>, constants: Row) -> Rows {
     )
 }
 
+/// The ticket and the customer of a sale.
 pub open spec fn ticket_and_customer() -> Seq<Expression> {
     seq![Expression::Column(0), Expression::Column(1)]
 }
 
+/// The count of the sales.
 pub open spec fn count_of_sales() -> Seq<AggregateFunction> {
     seq![AggregateFunction::CountStar]
 }

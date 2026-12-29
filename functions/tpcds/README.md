@@ -43,6 +43,8 @@ query as it is, with its literals as arguments, and returns its answer.
 | `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
 | `customers_by_sales_after_returns` | q93 | 1.42 s | 1.15 s | the same 100 rows in the same order; also for another reason (1.43 s → 1.15 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
+| `frequent_shoppers` | q73 | 0.52 s | 0.175 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 1.01 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -153,14 +155,15 @@ Notes:
   for every sale, and that read is a third of its time; a fifth is the test of each ticket in a
   table of flags of 30 MB for each worker, and a sixth the returns, which are read twice (once
   for the keys, once for the join).
-- `frequent_shoppers` (q73) and `shoppers_by_coupon_and_profit` (q79) are whole plans on the kit
-  with plain scans, not results yet: they return the same rows (589 and 100), in 1.0 s and 2.7 s
-  where pivot's plans take 0.52 s and 1.5 s. Each keeps the scan of the sales as a piece of its
-  own, which the selective scan is to replace. They are about 900 lines each, of which about 350
-  name the parts of the plan.
+- `frequent_shoppers` and `shoppers_by_coupon_and_profit` are whole plans on the kit, about 900
+  lines each, of which about 350 name the parts of the plan. With plain scans they took 1.0 s and
+  2.7 s, slower than pivot's plans. With the selective scan under them (filters in the order
+  days, stores, households; the days leave out the row groups of other years) they take 0.175 s
+  and 1.01 s. In the first the time left is the scan of three years. In the second the filters
+  keep many rows, and the time is in the joins of the selected sales with the small tables,
+  which no longer drop a row, and in the GROUP BY.
 - `counties_growing_on_web` follows the customers functions with addresses in place of customers:
   the sales of one address and quarter are added up and sent to the worker that owns the
   address, which adds them into the sums of its own counties; one worker merges the sums by the
   county's name and makes the comparisons and ratios. Only the three quarters of the year are
   read. Half of its samples are in pivot's scan.
-
