@@ -4,17 +4,24 @@
 //! `Run::Repeated`, so it only has to look at one of them.
 
 #[cfg(verus_only)]
+use crate::facts::packed_bits::{number_is_bounded, number_of_two_parts};
+use crate::pipeline::blocks::write_block;
+#[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
 use crate::pipeline::operator::create_error;
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
-use crate::scan::decoding::packed_numbers::unpack_numbers;
+use crate::scan::decoding::packed_numbers::{read_packed_number, unpack_numbers};
 use crate::scan::decoding::varints::{read_varint, skip_bytes};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
     after, numbers_in_runs, packed_number, repeat, repeated_number_len, unpack, varint,
 };
 use dispatch::UnaryError;
+#[cfg(verus_only)]
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse;
+#[cfg(verus_only)]
+use vstd::arithmetic::power2::{lemma2_to64, pow2};
 use vstd::prelude::*;
 
 verus! {
@@ -315,6 +322,60 @@ impl RunReader {
         Ok(())
     }
 
+    /// Where the next run starts. `None` if there are numbers left of the last one.
+    #[inline(always)]
+    pub fn find_next_run(&self) -> (start: Option<usize>)
+        ensures
+            start matches Some(start) ==> forall|bytes: Seq<u8>| #[trigger]
+                self.is_in(bytes) ==> {
+                    &&& start <= bytes.len()
+                    &&& self.numbers_left(bytes) == numbers_in_runs(
+                        after(bytes, start as nat),
+                        self.width() as nat,
+                    )
+                },
+    {
+        if self.run.count() > 0 {
+            return None;
+        }
+        proof {
+            assert forall|bytes: Seq<u8>| #[trigger] self.is_in(bytes) implies self.numbers_left(
+                bytes,
+            ) == numbers_in_runs(after(bytes, self.next as nat), self.width as nat) by {
+                assert(self.run.numbers(bytes, self.width).len() == 0);
+                assert(self.numbers_left(bytes) =~= numbers_in_runs(
+                    after(bytes, self.next as nat),
+                    self.width as nat,
+                ));
+            }
+        }
+        Some(self.next)
+    }
+
+    /// Goes to the run that starts at `start`, wherever the reader is.
+    #[inline(always)]
+    pub fn go_to_run(&mut self, bytes: &[u8], start: usize)
+        requires
+            old(self).is_in(bytes@),
+            start <= bytes.len(),
+        ensures
+            final(self).is_in(bytes@),
+            final(self).width() == old(self).width(),
+            final(self).numbers_left(bytes@) == numbers_in_runs(
+                after(bytes@, start as nat),
+                old(self).width() as nat,
+            ),
+    {
+        self.run = OpenRun::Repeated { number: 0, count: 0 };
+        self.next = start;
+        proof {
+            assert(self.numbers_left(bytes@) =~= numbers_in_runs(
+                after(bytes@, start as nat),
+                self.width as nat,
+            ));
+        }
+    }
+
     /// Leaves out the next `count` numbers. Fails if there are less.
     pub fn skip_numbers(&mut self, bytes: &[u8], count: usize) -> (result: Result<(), UnaryError>)
         requires
@@ -433,6 +494,80 @@ impl RunReader {
     }
 }
 
+/// The most numbers that a run has whose header is a single byte.
+pub const MOST_IN_SHORT_RUN: usize = 504;
+
+/// The run that starts at `start`, and where the next one does. Most runs of a page are short, and
+/// this only finds one if its header is a single byte, it has numbers and all of it is there. It
+/// also does not find the runs in the last bytes, as it reads several bytes at once.
+#[inline(always)]
+pub fn find_short_run<'a>(bytes: &'a [u8], width: u32, start: usize) -> (found: Option<
+    (Run<'a>, usize),
+>)
+    requires
+        width <= MAX_WIDTH,
+        start <= bytes.len(),
+    ensures
+        found matches Some((run, end)) ==> {
+            &&& start < end <= bytes.len()
+            &&& run.is_complete(width)
+            &&& 0 < run.numbers(width).len() <= MOST_IN_SHORT_RUN
+            &&& numbers_in_runs(after(bytes@, start as nat), width as nat) == run.numbers(width)
+                + numbers_in_runs(after(bytes@, end as nat), width as nat)
+        },
+{
+    if bytes.len() - start <= size_of::<u64>() {
+        return None;
+    }
+    let header = bytes[start];
+    if header < 2 {
+        return None;
+    }
+    if header >= 128 {
+        return None;
+    }
+    let count = (header >> 1) as usize;
+    let numbers = skip_bytes(bytes, start + 1);
+    let ghost rest = after(bytes@, start as nat);
+    proof {
+        assert(header >> 1 == header / 2) by (bit_vector);
+        assert(header & 1 == header % 2) by (bit_vector);
+        assert(varint(rest) == Some((header as nat, 1nat)));
+        assert(numbers@ =~= after(rest, 1));
+    }
+    if header & 1 == 0 {
+        let len = (width as usize + 7) / 8;
+        let number = read_short_number(numbers, len);
+        let end = start + 1 + len;
+        proof {
+            assert(after(numbers@, len as nat) =~= after(bytes@, end as nat));
+        }
+        return Some((Run::Repeated { number, count }, end));
+    }
+    proof {
+        assert(count * width <= 127 * MAX_WIDTH) by (nonlinear_arith)
+            requires
+                count <= 127,
+                width <= MAX_WIDTH,
+        ;
+    }
+    let len = count * width as usize;
+    if numbers.len() < len {
+        return None;
+    }
+    let end = start + 1 + len;
+    proof {
+        assert(count * 8 * width == 8 * (count * width)) by (nonlinear_arith);
+        assert(after(numbers@, len as nat) =~= after(bytes@, end as nat));
+        assert(packed_from(numbers@, width, 0, (count * 8) as nat) =~= unpack(
+            numbers@,
+            width as nat,
+            (count * 8) as nat,
+        ));
+    }
+    Some((Run::Packed { bytes: numbers, first: 0, count: count * 8 }, end))
+}
+
 /// Whether `left` is what is left of the numbers `all` after the first `count`.
 pub open spec fn are_next_numbers(all: Seq<nat>, left: Seq<nat>, count: usize) -> bool {
     &&& count <= all.len()
@@ -465,7 +600,30 @@ pub proof fn next_numbers_of_run(
     assert(all.skip(done as int).skip(run.len() as int) =~= all.skip(done + run.len()));
 }
 
-/// Writes `value` to each place.
+/// After the first `done` numbers and `count` more, these are left.
+pub proof fn numbers_after_more(
+    all: Seq<nat>,
+    before: Seq<nat>,
+    left: Seq<nat>,
+    done: usize,
+    count: usize,
+)
+    requires
+        are_next_numbers(all, before, done),
+        are_next_numbers(before, left, count),
+        done + count <= usize::MAX,
+    ensures
+        are_next_numbers(all, left, (done + count) as usize),
+        forall|i: int| 0 <= i < count ==> #[trigger] before[i] == all[done + i],
+{
+    assert(left =~= all.skip(done + count));
+}
+
+/// How many places are filled at once.
+const FILLED_AT_ONCE: usize = 8;
+
+/// Writes `value` to each place. The last block can write to some places again, as that is faster
+/// than to write one by one to those that are left.
 #[inline(always)]
 pub fn fill_places<T: Copy>(places: &mut [T], value: T)
     ensures
@@ -473,12 +631,33 @@ pub fn fill_places<T: Copy>(places: &mut [T], value: T)
         forall|i: int| 0 <= i < final(places).len() ==> #[trigger] final(places)[i] == value,
 {
     let len = places.len();
-    for i in 0..len
-        invariant
-            len == places.len() == old(places).len(),
-            forall|earlier: int| 0 <= earlier < i ==> #[trigger] places[earlier] == value,
-    {
-        places[i] = value;
+    if len < FILLED_AT_ONCE {
+        for i in 0..len
+            invariant
+                len == places.len() == old(places).len(),
+                forall|earlier: int| 0 <= earlier < i ==> #[trigger] places[earlier] == value,
+        {
+            places[i] = value;
+        }
+        return;
+    }
+    let block = [value;FILLED_AT_ONCE];
+    let last = len - FILLED_AT_ONCE;
+    write_block(places, 0, block);
+    write_block(places, last, block);
+    if last > FILLED_AT_ONCE {
+        let mut done = FILLED_AT_ONCE;
+        while done < last
+            invariant
+                last + FILLED_AT_ONCE == len == places.len() == old(places).len(),
+                done <= len,
+                forall|i: int| 0 <= i < FILLED_AT_ONCE ==> #[trigger] block[i] == value,
+                forall|i: int| 0 <= i < done || last <= i < len ==> #[trigger] places[i] == value,
+            decreases len - done,
+        {
+            write_block(places, done, block);
+            done += FILLED_AT_ONCE;
+        }
     }
 }
 
@@ -491,29 +670,19 @@ fn read_short_number(bytes: &[u8], len: usize) -> (number: u32)
     ensures
         number == number_of(bytes@.take(len as int)),
 {
-    let mut number = 0u32;
-    let mut next = len;
     proof {
-        assert(bytes@.subrange(len as int, len as int).len() == 0);
+        let first = number_of(bytes@.take(len as int)) as int;
+        let later = number_of(bytes@.skip(len as int)) as int;
+        let unit = pow2(8 * len as nat) as int;
+        number_of_two_parts(bytes@, len as nat);
+        number_is_bounded(bytes@.take(len as int));
+        lemma2_to64();
+        assert(unit * later == later * unit) by (nonlinear_arith);
+        lemma_fundamental_div_mod_converse(number_of(bytes@) as int, unit, later, first);
+        assert((0 * (8 * len)) as nat == 0);
+        assert(number_of(bytes@) / pow2(0) == number_of(bytes@));
     }
-    while next > 0
-        invariant
-            next <= len <= bytes.len(),
-            len <= 4,
-            number == number_of(bytes@.subrange(next as int, len as int)),
-            next == 3 && len == 4 ==> number < 0x100,
-            next == 2 ==> number < 0x1_0000,
-            next == 1 ==> number < 0x100_0000,
-        decreases next,
-    {
-        let ghost later = bytes@.subrange(next as int, len as int);
-        next -= 1;
-        proof {
-            assert(bytes@.subrange(next as int, len as int).drop_first() =~= later);
-        }
-        number = number * 256 + bytes[next] as u32;
-    }
-    number
+    read_packed_number(bytes, 8 * len as u32, 0)
 }
 
 } // verus!
