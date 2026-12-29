@@ -4,6 +4,7 @@ mod date_bounds;
 mod date_lookup;
 mod group_lost_rows;
 mod group_sums;
+mod key_bounds;
 mod kit_compute;
 mod kit_expression;
 mod kit_filter;

@@ -2,7 +2,9 @@
 //! adds their prices to the sums of the date's week and day. Facts that follow each other with
 //! the same date are added at once. When no fact comes any more, the worker sends its sums.
 
+use super::date_bounds::DateBounds;
 use super::date_lookup::{DateLookup, DayNames, are_date_batches, is_entry_of};
+use super::key_bounds::publish_bounds_of_dates;
 use super::sales_by_day::{
     fact_types, fact_without_date_is_no_sale, facts_with_one_date_are_its_sales,
     facts_without_date_are_no_sales, is_date_row, is_fact_row, is_sale_row, join_sales, more_facts,
@@ -580,25 +582,44 @@ pub struct SumSales {
     /// `None` until the first batch, and after the sums were sent.
     partial: Option<PartialSums>,
     is_sent: bool,
+    /// Why the first and the last date could not be published, until a call fails with it.
+    failure: Option<UnaryError>,
     dates: Ghost<Rows>,
     history: Ghost<Seq<Taken<RecordBatch, PartialSums>>>,
 }
 
 impl SumSales {
-    /// The operator for the dates in `batches`, which is everything that the scan of the dates
-    /// sent.
-    pub fn create(batches: AllSent<RecordBatch>, names: DayNames, dates: Ghost<Rows>) -> (operator:
-        Self)
+    /// The operator for the dates in `batches`, which is everything that the chain of the
+    /// dates sent. It publishes the first and the last of them for the scans of the sales.
+    pub fn create(
+        batches: AllSent<RecordBatch>,
+        names: DayNames,
+        bounds: DateBounds,
+        dates: Ghost<Rows>,
+    ) -> (operator: Self)
         requires
             are_date_batches(batches@, dates@),
             names.is_right(),
+            bounds.are_of(dates@),
         ensures
             operator.invariant(),
             operator.definition() == sums_sales(dates@, names.values()),
             operator.history() == Seq::<Taken<RecordBatch, PartialSums>>::empty(),
     {
+        let failure = match publish_bounds_of_dates(batches.as_slice(), &bounds, dates) {
+            Ok(()) => None,
+            Err(error) => Some(error),
+        };
         let lookup = DateLookup::create(batches.as_slice(), &names, dates);
-        SumSales { names, lookup, partial: None, is_sent: false, dates, history: Ghost(Seq::empty()) }
+        SumSales {
+            names,
+            lookup,
+            partial: None,
+            is_sent: false,
+            failure,
+            dates,
+            history: Ghost(Seq::empty()),
+        }
     }
 
     proof fn sends_what_is_defined(&self)
@@ -664,6 +685,9 @@ impl Unary<RecordBatch, PartialSums> for SumSales {
         sender: &mut dyn Sender<PartialSums>,
         io: &mut OperatorIO,
     ) -> UnaryResult<()> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
         let ghost before = *self;
         let ghost taken = items_taken(before.history@);
         let ghost names = self.names.values();
@@ -708,6 +732,9 @@ impl Unary<RecordBatch, PartialSums> for SumSales {
             result == Ok::<bool, UnaryError>(true) ==>
                 (final(self).definition().allows)(final(self).history(), true),
     {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {

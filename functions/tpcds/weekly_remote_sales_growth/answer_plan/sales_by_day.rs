@@ -187,7 +187,7 @@ pub proof fn price_on_day_is_the_price_or_null(name: Value, sale: Row)
     assert((conditions[0] == Value::Boolean(true)) == (sale[2] == name));
 }
 
-proof fn a_pair_passes(fact: Row, date: Row)
+pub proof fn a_pair_passes(fact: Row, date: Row)
     requires
         fact.len() == 2,
         date.len() == 3,

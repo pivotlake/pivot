@@ -1,9 +1,12 @@
-//! The chain for the part of the plan that sums up the sales of each week: the dates are read
-//! first, into a table that every worker looks up the dates of sales in. Then the two tables of
-//! sales are scanned, every worker sums up the prices of the sales it gets by week and day, and
-//! one worker merges the sums.
+//! The chain for the part of the plan that sums up the sales of each week, for the weeks that
+//! the plan keeps: the dates of these weeks are read first, into a table that every worker
+//! looks up the dates of sales in. Then the two tables of sales are scanned, without the row
+//! groups before and after these dates, every worker sums up the prices of the sales it gets by
+//! week and day, and one worker merges the sums.
 
+use super::date_bounds::{DateBounds, is_at_least_all, is_at_most_all, is_on_one_of};
 use super::date_lookup::{DayNames, are_date_batches, read_day_names};
+use super::kit_lost_rows::has_all_but;
 use super::kit_rows::sends_exactly;
 use super::merge_sums::{
     MergeSumsFactory, are_week_sums, merge_sums_is_proved, merges_sums, week_sum_types,
@@ -13,7 +16,12 @@ use super::sales_by_day::{
     by_week, date_types, fact_types, is_date_row, is_fact_row, parts_of_facts_add_up,
     join_sales, sums_of_days,
 };
+use super::scan_sales::scan_sales_on_dates;
 use super::sum_sales::{SumSales, rows_to_sum, sum_sales_is_proved, sums_sales};
+use super::wanted_dates::{
+    are_week_rows, date_columns, dates_of_weeks, facts_on_other_dates_add_nothing,
+    find_dates_of_weeks, is_of_no_week, sums_of_other_weeks_are_lost,
+};
 use super::week_sums::{PartialSums, rows_summed};
 use crate::{
     accepts_constant_types, accepts_constants, accepts_row, accepts_table_types, table_count,
@@ -21,11 +29,12 @@ use crate::{
 use arrow_array::RecordBatch;
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec, return_to_worker_mpsc, stealable_fifo};
 use parquet_engine::ParquetTable;
+use planner::types::Type;
 use sql_semantics::examples::partial_results::{
     is_for_its_worker, merged_results_are_the_groups, received_rows_were_scanned,
 };
 use sql_semantics::examples::scan_table::{
-    a_scan_is_a_projection, rows_with_columns, scan_table, scanned_rows_are_from_the_table,
+    a_scan_is_a_projection, rows_with_columns, scanned_rows_are_from_the_table,
 };
 use sql_semantics::facts::arrivals::{
     a_list_is_part_of_all, each_item_is_in_a_list, received_batches_have_types, rows_in,
@@ -47,6 +56,7 @@ use sql_semantics::pipeline::channels::{
     Channels, WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker,
 };
 use sql_semantics::pipeline::operator::{OperatorDefinition, Taken, UnarySpec, all_rows, builds};
+use sql_semantics::pipeline::slots::create_boundary_slot;
 use sql_semantics::pipeline::sources::an_array_has_its_items;
 use sql_semantics::query::{rows_of_tables, rows_of_workers, table_rows};
 use sql_semantics::scan::parquet_table::Table;
@@ -79,11 +89,6 @@ spec fn accepts_all(number: int, table: Seq<Seq<Row>>) -> bool {
 /// The columns of a table of sales with the key of the date and the price.
 spec fn fact_columns() -> Seq<usize> {
     seq![0usize, 23]
-}
-
-/// The columns of the table of dates with the key, the week and the name of the day.
-spec fn date_columns() -> Seq<usize> {
-    seq![0usize, 4, 14]
 }
 
 /// The key of the date and the price of every sale of a table.
@@ -160,6 +165,7 @@ proof fn plan_sums_up_the_sales(
             by_week(),
             sums_of_days(constants.subrange(1, 8)),
         ) == weekly_sums(tables, constants),
+        forall|row: Row| #[trigger] weekly_sums(tables, constants).count(row) > 0 ==> row.len() == 8,
 {
     let both_columns = seq![Expression::Column(0), Expression::Column(1)];
     a_scan_is_a_projection(web, fact_columns());
@@ -213,15 +219,19 @@ proof fn plan_sums_up_the_sales(
     all_columns_are_the_row(output, all_columns);
 }
 
-/// Scans both tables of sales at once. Any worker can send a batch of either table.
+/// Scans both tables of sales at once. Any worker can send a batch of either table. The scans
+/// can leave out sales on none of `dates`.
 fn scan_both_tables(
     dispatcher: &DataFlowDispatcher,
     web: &Arc<ParquetTable>,
     catalog: &Arc<ParquetTable>,
+    bounds: &DateBounds,
+    Ghost(dates): Ghost<Rows>,
 ) -> (facts: BoxedChain<RecordBatch>)
     requires
         accepts_table_types(0, web.column_types()),
         accepts_table_types(1, catalog.column_types()),
+        bounds.are_of(dates),
     ensures
         facts.worker_count() == worker_count(*dispatcher),
         sends_types(facts, fact_types()),
@@ -233,7 +243,7 @@ fn scan_both_tables(
                 );
                 &&& sent.len() == facts.worker_count()
                 &&& all.subset_of(scanned)
-                &&& is_finished ==> all == scanned
+                &&& is_finished ==> scanned.filter(is_on_one_of(dates, 0)).subset_of(all)
             },
 {
     let ghost web_facts = facts_of(web.rows_by_row_group());
@@ -241,11 +251,11 @@ fn scan_both_tables(
     let columns = vec![0, 23];
     assert(columns@ =~= fact_columns());
     assert(pick_columns(web.column_types(), fact_columns()) =~= fact_types());
-    let web_chain = scan_table(dispatcher, web, columns);
+    let web_chain = scan_sales_on_dates(dispatcher, web, columns, bounds, Ghost(dates));
     let columns = vec![0, 23];
     assert(columns@ =~= fact_columns());
     assert(pick_columns(catalog.column_types(), fact_columns()) =~= fact_types());
-    let catalog_chain = scan_table(dispatcher, catalog, columns);
+    let catalog_chain = scan_sales_on_dates(dispatcher, catalog, columns, bounds, Ghost(dates));
     let ghost chains = seq![web_chain, catalog_chain];
     let others = [catalog_chain];
     let facts = web_chain.union_all(others).boxed();
@@ -256,7 +266,9 @@ fn scan_both_tables(
             let all = rows_of_items(sent.flatten_alt(), rows_in());
             &&& sent.len() == facts.worker_count()
             &&& all.subset_of(web_facts.add(catalog_facts))
-            &&& is_finished ==> all == web_facts.add(catalog_facts)
+            &&& is_finished ==> web_facts.add(catalog_facts).filter(
+                is_on_one_of(dates, 0),
+            ).subset_of(all)
             &&& have_types(sent, fact_types())
         } by {
             let sent_by_chain = choose|sent_by_chain: Seq<Seq<Seq<RecordBatch>>>|
@@ -283,6 +295,18 @@ fn scan_both_tables(
             if is_finished {
                 fewer_items_have_fewer_rows(by_worker.flatten_alt(), sent.flatten_alt(), rows_in());
                 assert(all =~= all_scanned);
+                let is_wanted = is_on_one_of(dates, 0);
+                assert forall|row: Row|
+                    web_facts.add(catalog_facts).filter(is_wanted).count(row) <= all.count(row) by {
+                    assert(web_facts.filter(is_wanted).count(row) <= rows_of_items(
+                        from_web.flatten_alt(),
+                        rows_in(),
+                    ).count(row));
+                    assert(catalog_facts.filter(is_wanted).count(row) <= rows_of_items(
+                        from_catalog.flatten_alt(),
+                        rows_in(),
+                    ).count(row));
+                }
             }
             assert forall|w: int, i: int|
                 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
@@ -309,28 +333,34 @@ fn scan_both_tables(
     facts
 }
 
-/// Scans the table of dates.
-fn scan_dates(dispatcher: &DataFlowDispatcher, table: &Arc<ParquetTable>) -> (dates: BoxedChain<
-    RecordBatch,
->)
+/// Reads the dates of the table whose week is one of those that `weeks` sends.
+fn scan_dates_of_weeks(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    weeks: RecordBatchOperatorSpec,
+    Ghost(week_rows): Ghost<Rows>,
+) -> (dates: BoxedChain<RecordBatch>)
     requires
         accepts_table_types(2, table.column_types()),
         accepts_all(2, table.rows_by_row_group()),
+        weeks.worker_count() == worker_count(*dispatcher),
+        sends_exactly(weeks, week_rows, seq![Type::Int32]),
     ensures
         dates.worker_count() == worker_count(*dispatcher),
         forall|batches: Seq<RecordBatch>| #[trigger]
             can_be_all_sent(dates, batches) ==> are_date_batches(
                 batches,
-                dates_of(table.rows_by_row_group()),
+                dates_of_weeks(dates_of(table.rows_by_row_group()), week_rows),
             ),
 {
-    let ghost all = dates_of(table.rows_by_row_group());
-    let columns = vec![0, 4, 14];
-    assert(columns@ =~= date_columns());
-    assert(pick_columns(table.column_types(), date_columns()) =~= date_types());
-    let dates = scan_table(dispatcher, table, columns);
+    let ghost all = dates_of_weeks(dates_of(table.rows_by_row_group()), week_rows);
     proof {
+        assert(pick_columns(table.column_types(), date_columns()) =~= date_types());
         scanned_dates_are_date_rows(table.rows_by_row_group());
+    }
+    let wanted = find_dates_of_weeks(dispatcher, table, weeks, Ghost(week_rows));
+    let dates = wanted.into_spec();
+    proof {
         assert forall|batches: Seq<RecordBatch>| #[trigger]
             can_be_all_sent(dates, batches) implies are_date_batches(batches, all) by {
             let sent = choose|sent: Seq<Seq<RecordBatch>>|
@@ -339,6 +369,8 @@ fn scan_dates(dispatcher: &DataFlowDispatcher, table: &Arc<ParquetTable>) -> (da
                     &&& #[trigger] dates.can_send(sent, true)
                     &&& batches.to_multiset() == sent.flatten_alt().to_multiset()
                 };
+            assert(wanted.can_send(sent, true));
+            rows_of_workers_are_rows_of_batches(sent);
             fewer_items_have_fewer_rows(batches, sent.flatten_alt(), rows_in());
             fewer_items_have_fewer_rows(sent.flatten_alt(), batches, rows_in());
             assert(rows_of_items(batches, rows_in()) =~= all);
@@ -370,12 +402,13 @@ spec fn merging(names: Seq<Value>, worker_count: nat) -> Seq<
     Seq::new(worker_count, |w: int| merges_sums(names))
 }
 
-/// Creates the operator that sums up sales, once the dates are there.
-fn sum_sales_with_dates(names: DayNames, dates: Ghost<Rows>) -> (create: impl FnOnce(
-    AllSent<RecordBatch>,
-) -> SumSales)
+/// Creates the operator that sums up sales, once the dates are there. It publishes the first
+/// and the last of them to `bounds`.
+fn sum_sales_with_dates(names: DayNames, bounds: DateBounds, dates: Ghost<Rows>) -> (create:
+    impl FnOnce(AllSent<RecordBatch>) -> SumSales)
     requires
         names.is_right(),
+        bounds.are_of(dates@),
     ensures
         forall|batches: AllSent<RecordBatch>|
             are_date_batches(batches@, dates@) ==> #[trigger] creates_after(
@@ -390,11 +423,12 @@ fn sum_sales_with_dates(names: DayNames, dates: Ghost<Rows>) -> (create: impl Fn
             are_date_batches(batches@, dates@),
             names.is_right(),
             name_values == names.values(),
+            bounds.are_of(dates@),
         ensures
             operator.invariant(),
             operator.definition() == sums_sales(dates@, name_values),
             operator.history() == Seq::<Taken<RecordBatch, PartialSums>>::empty(),
-        { SumSales::create(batches, names, dates) }
+        { SumSales::create(batches, names, bounds, dates) }
 }
 
 /// All sums that are sent are right.
@@ -492,13 +526,20 @@ proof fn merged_sums_are_the_answer(
     );
 }
 
-/// The chain that sends `weekly_sums`, in one batch from one worker.
+/// The chain that sends the rows of `weekly_sums` for the weeks that `weeks` sends, in one
+/// batch from one worker. The rows it sends are the same every time, and are returned with it:
+/// they are the sums of the plan but for the sums of other weeks.
 pub fn sum_weekly_sales(
     dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
     tables: &[Arc<ParquetTable>],
-) -> (sums: RecordBatchOperatorSpec)
+    weeks: RecordBatchOperatorSpec,
+    Ghost(week_rows): Ghost<Rows>,
+) -> (sums: (RecordBatchOperatorSpec, Ghost<Rows>))
     requires
+        weeks.worker_count() == worker_count(*dispatcher),
+        sends_exactly(weeks, week_rows, seq![Type::Int32]),
+        are_week_rows(week_rows),
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
         accepts_constant_types(constants.column_types()),
@@ -515,20 +556,25 @@ pub fn sum_weekly_sales(
                 (#[trigger] tables[table]).column_types(),
             ),
     ensures
-        sums.worker_count() == worker_count(*dispatcher),
-        sends_exactly(
-            sums,
+        sums.0.worker_count() == worker_count(*dispatcher),
+        sends_exactly(sums.0, sums.1@, week_sum_types()),
+        has_all_but(
+            sums.1@,
             weekly_sums(rows_of_tables(tables@), constants.rows()[0]),
-            week_sum_types(),
+            is_of_no_week(week_rows),
         ),
+        forall|row: Row| #[trigger]
+            weekly_sums(rows_of_tables(tables@), constants.rows()[0]).count(row) > 0 ==> row.len()
+                == 8,
 {
     let ghost web = tables[0].rows_by_row_group();
     let ghost catalog = tables[1].rows_by_row_group();
     let ghost date_table = tables[2].rows_by_row_group();
     let ghost facts = facts_of(web).add(facts_of(catalog));
-    let ghost dates = dates_of(date_table);
+    let ghost all_dates = dates_of(date_table);
+    let ghost dates = dates_of_weeks(all_dates, week_rows);
     let ghost names = constants.rows()[0].subrange(1, 8);
-    let ghost expected = weekly_sums(rows_of_tables(tables@), constants.rows()[0]);
+    let ghost expected = aggregate(join_sales(facts, dates), by_week(), sums_of_days(names));
     proof {
         assert(accepts_all(0, web));
         assert(accepts_all(1, catalog));
@@ -545,9 +591,21 @@ pub fn sum_weekly_sales(
         );
         scanned_facts_are_fact_rows(0, web);
         scanned_facts_are_fact_rows(1, catalog);
+        scanned_dates_are_date_rows(date_table);
+        sums_of_other_weeks_are_lost(facts, all_dates, week_rows, names);
     }
-    let date_batches = scan_dates(dispatcher, &tables[2]);
-    let fact_batches = scan_both_tables(dispatcher, &tables[0], &tables[1]);
+    let date_batches = scan_dates_of_weeks(dispatcher, &tables[2], weeks, Ghost(week_rows));
+    let bounds = DateBounds {
+        first: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_most_all(dates))),
+        last: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_least_all(dates))),
+    };
+    let fact_batches = scan_both_tables(
+        dispatcher,
+        &tables[0],
+        &tables[1],
+        &bounds,
+        Ghost(dates),
+    );
     let worker_count = dispatcher.worker_count();
     let ghost sum_definitions = summing(dates, names, worker_count as nat);
     let ghost merge_definitions = merging(names, worker_count as nat);
@@ -560,6 +618,7 @@ pub fn sum_weekly_sales(
             names == constants.rows()[0].subrange(1, 8),
             accepts_constants(constants.rows()[0]),
             accepts_constant_types(constants.column_types()),
+            bounds.are_of(dates),
             create.len() == worker,
             mergers.len() == worker,
             merge_definitions == merging(names, worker_count as nat),
@@ -572,7 +631,9 @@ pub fn sum_weekly_sales(
             forall|w: int|
                 0 <= w < mergers.len() ==> builds(#[trigger] mergers[w], merge_definitions[w]),
     {
-        create.push(sum_sales_with_dates(read_day_names(constants), Ghost(dates)));
+        create.push(
+            sum_sales_with_dates(read_day_names(constants), bounds.share(), Ghost(dates)),
+        );
         mergers.push(MergeSumsFactory { names: read_day_names(constants) });
     }
     let batch_channels = stealable_fifo(dispatcher.topology());
@@ -686,9 +747,14 @@ pub fn sum_weekly_sales(
             assert(arrives_at_its_worker(summed, merged, true));
             assert(arrives_at_any_worker(scanned, received, true));
             merged_sums_are_the_answer(dates, names, scanned, received, summed, merged, sent);
+            facts_on_other_dates_add_nothing(
+                facts,
+                dates,
+                rows_of_items(scanned.flatten_alt(), rows_in()),
+            );
         }
     }
-    RecordBatchOperatorSpec::from_spec(merged_sums)
+    (RecordBatchOperatorSpec::from_spec(merged_sums), Ghost(expected))
 }
 
 } // verus!

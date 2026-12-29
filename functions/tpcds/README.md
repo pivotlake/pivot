@@ -34,7 +34,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
-| `weekly_remote_sales_growth` | q02 | 7.98 s | 0.238 s | the same 2,513 rows in the same order; also for another year (7.98 s → 0.238 s) |
+| `weekly_remote_sales_growth` | q02 | 8.03 s | 0.118 s | the same 2,513 rows in the same order; also for the first and the last year of sales (8.1 s → 0.22 s, 8.2 s → 0.14 s) |
 | `weekly_store_sales_growth` | q59 | 12.16 s | 0.45 s | the same 100 rows in the same order; also for another month (12.10 s → 0.45 s) |
 | `customers_growing_online` | q74 | 7.65 s | 0.65 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.53 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
@@ -214,7 +214,8 @@ Notes:
   (two years of five): the dates given to the summing operator are the dates of those weeks, and
   the scan of the sales leaves out the row groups before the first and after the last of them.
   A sum of another week is dropped by the plan's join whatever its value
-  (`group_lost_rows.rs`, `lost_rows_of_join.rs`). It took 1.02 s when it summed all five years.
+  (`group_lost_rows.rs`, `lost_rows_of_join.rs`). It took 1.02 s when it summed all five years. `weekly_remote_sales_growth` does the same for
+  the weeks of its two years (0.24 s before).
 - `customers_returning_most_to_stores` is a plan on the kit. The plan keeps only the sums of the
   stores of the state and averages only such stores, so the returns are selected by those stores
   (41 of 1,002) and by the days of the year while they are read; `other_stores.rs` shows that no

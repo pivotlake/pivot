@@ -6,13 +6,13 @@ use super::date_lookup::{DateEntry, DateLookup, DayNames, are_dates_of};
 use super::group_sums::{
     PartialSums, is_run_summed, no_run_is_summed, price_value, run_is_summed_with_sale,
 };
+use super::key_bounds::publish_bounds_of_dates;
 use super::sale_rows::{
     are_date_rows, are_day_names, is_sale_on_day, is_sale_row, more_sales_add_their_days,
     no_sales_are_on_no_days, sale_is_on_its_date, sale_on_day, sale_on_day_has_its_values,
     sale_types, sale_without_date_is_left_out, sales_on_days,
 };
 use super::slots::{MAX_SLOT_COUNT, SALE_MARK, all_are_marked, find_slot, slot_value};
-use super::wanted_dates::publish_bounds_of_dates;
 use sql_semantics::facts::arrivals::{rows_in, sending_goes_on, taking_in_goes_on};
 use sql_semantics::facts::row_bags::{rows_of_items, rows_of_one_item};
 use sql_semantics::pipeline::batch::Batch;

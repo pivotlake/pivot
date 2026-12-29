@@ -1,8 +1,7 @@
 //! The dates whose week is one of some weeks. If only the sales on these dates are summed up,
 //! the sums by week and store are those of the plan, but for the sums of other weeks.
 
-use super::date_bounds::{DateBounds, is_at_least_all, is_at_most_all, is_on_one_of};
-use super::date_lookup::are_dates_of;
+use super::date_bounds::is_on_one_of;
 use super::group_lost_rows::aggregate_has_all_but;
 use super::kit_join::{equal_columns, keys_are_compared, one_key_matches, values_match};
 use super::kit_join_kinds::keep_rows_with_match;
@@ -15,19 +14,14 @@ use super::sale_rows::{
     is_sale_row, key_is_week_and_store, more_sales_add_their_days, sale_on_day,
     sale_on_day_columns, sales_on_days, same_date_is_the_same_key, sums_by_day,
 };
-use arrow_array::RecordBatch;
-use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec, UnaryError};
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use parquet_engine::ParquetTable;
 use planner::types::Type;
 use sql_semantics::examples::scan_table::{a_scan_is_a_projection, rows_with_columns};
-use sql_semantics::facts::arrivals::rows_in;
 use sql_semantics::facts::joined_rows::{have_a_match, join, nothing_matches};
 use sql_semantics::facts::projected_rows::all_columns_are_the_row;
-use sql_semantics::facts::row_bags::rows_of_items;
-use sql_semantics::pipeline::batch::{Batch, pick_columns};
+use sql_semantics::pipeline::batch::pick_columns;
 use sql_semantics::pipeline::chain::{Chain, worker_count};
-use sql_semantics::pipeline::column_value::{ColumnValue, value_or_null};
-use sql_semantics::query::table_rows;
 use sql_semantics::scan::parquet_table::{Table, has_readable_columns};
 use sql_semantics::sql::aggregate::{aggregate, evaluate_group_key};
 use sql_semantics::sql::expression::Expression;
@@ -307,144 +301,6 @@ pub fn find_dates_of_weeks(
         all_columns_are_the_row(kept, all_columns);
     }
     keep_rows_with_match(scanned, weeks, (&types, &week_types), (keys, keys_of_weeks), output)
-}
-
-/// Whether `range` has a first key that is at most `key` and a last one that is at least it.
-spec fn has_between(range: Option<(i32, i32)>, key: int) -> bool {
-    match range {
-        Some((first, last)) => first <= key <= last,
-        None => false,
-    }
-}
-
-/// Whether `range` is `None` if no date has a key, and else has a first key that none is
-/// below and a last one that none is above.
-spec fn is_range_of(range: Option<(i32, i32)>, dates: Rows) -> bool {
-    forall|date: Row|
-        #![trigger dates.count(date)]
-        dates.count(date) > 0 && date[0] is Integer ==> has_between(range, date[0]->Integer_0)
-}
-
-/// A key that no key of the dates is below, and one that none is above. If no date has a key,
-/// the first is above the last, so that no sale is between them.
-fn find_key_bounds(batches: &[RecordBatch], Ghost(dates): Ghost<Rows>) -> (bounds: (i32, i32))
-    requires
-        are_dates_of(batches@, dates),
-    ensures
-        is_at_most_all(dates)(Value::Integer(bounds.0 as int)),
-        is_at_least_all(dates)(Value::Integer(bounds.1 as int)),
-{
-    broadcast use {
-        vstd::multiset::group_multiset_axioms,
-        vstd::seq_lib::group_to_multiset_ensures,
-    };
-
-    let mut range: Option<(i32, i32)> = None;
-    assert(batches@.take(0) =~= Seq::empty());
-    for b in 0..batches.len()
-        invariant
-            are_dates_of(batches@, dates),
-            is_range_of(range, rows_of_items(batches@.take(b as int), rows_in())),
-    {
-        let batch = &batches[b];
-        let ghost rows = batch.rows();
-        let ghost earlier = rows_of_items(batches@.take(b as int), rows_in());
-        proof {
-            broadcast use {
-                vstd::multiset::group_multiset_axioms,
-                vstd::seq_lib::group_to_multiset_ensures,
-            };
-
-            assert(batches@.take(b + 1).drop_last() =~= batches@.take(b as int));
-            assert(batches@.take(b + 1).last() == batches[b as int]);
-            assert(rows.take(0) =~= Seq::empty());
-            assert(earlier.add(rows.take(0).to_multiset()) =~= earlier);
-        }
-        let keys = batch.read_column::<i32>(0);
-        let row_count = batch.count_rows();
-        for i in 0..row_count
-            invariant
-                rows == batch.rows(),
-                row_count == rows.len(),
-                keys@.len() == rows.len(),
-                forall|row: int|
-                    0 <= row < rows.len() ==> (#[trigger] rows[row])[0] == value_or_null(keys@[row]),
-                is_range_of(range, earlier.add(rows.take(i as int).to_multiset())),
-        {
-            let ghost row = rows[i as int];
-            let ghost seen = earlier.add(rows.take(i as int).to_multiset());
-            let ghost range_before = range;
-            proof {
-                broadcast use {
-                    vstd::multiset::group_multiset_axioms,
-                    vstd::seq_lib::group_to_multiset_ensures,
-                };
-
-                assert(rows.take(i + 1) =~= rows.take(i as int).push(row));
-                assert(earlier.add(rows.take(i + 1).to_multiset()) =~= seen.insert(row));
-            }
-            if let Some(key) = keys.read(i) {
-                range = match range {
-                    Some((first, last)) => Some(
-                        (
-                            if key < first {
-                                key
-                            } else {
-                                first
-                            },
-                            if key > last {
-                                key
-                            } else {
-                                last
-                            },
-                        ),
-                    ),
-                    None => Some((key, key)),
-                };
-            }
-            proof {
-                broadcast use vstd::multiset::group_multiset_axioms;
-
-                let more = seen.insert(row);
-                assert forall|date: Row|
-                    #![trigger more.count(date)]
-                    more.count(date) > 0 && date[0] is Integer implies has_between(
-                    range,
-                    date[0]->Integer_0,
-                ) by {
-                    if date != row {
-                        assert(seen.count(date) > 0);
-                        assert(is_range_of(range_before, seen));
-                    }
-                }
-            }
-        }
-        proof {
-            assert(rows.take(rows.len() as int) =~= rows);
-        }
-    }
-    proof {
-        assert(batches@.take(batches.len() as int) =~= batches@);
-    }
-    match range {
-        Some(range) => range,
-        None => (1, 0),
-    }
-}
-
-/// Publishes a key that no key of the dates in `batches` is below and one that none is
-/// above, so that the scan of the sales can leave out the sales before and after them.
-pub fn publish_bounds_of_dates(
-    batches: &[RecordBatch],
-    bounds: &DateBounds,
-    Ghost(dates): Ghost<Rows>,
-) -> (result: Result<(), UnaryError>)
-    requires
-        are_dates_of(batches@, dates),
-        bounds.are_of(dates),
-{
-    let (first, last) = find_key_bounds(batches, Ghost(dates));
-    bounds.publish(first, last, Ghost(dates))
 }
 
 } // verus!
