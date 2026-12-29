@@ -7,6 +7,7 @@ mod kit_compute;
 mod kit_expression;
 mod kit_filter;
 mod kit_group;
+mod kit_group_keys;
 mod kit_join;
 mod kit_join_order;
 mod kit_join_sides;
@@ -16,12 +17,15 @@ mod kit_pick;
 mod kit_rows;
 mod kit_scalar;
 mod kit_scan;
+mod kit_share;
 mod kit_value;
 mod page_column_rows;
 mod page_key_chains;
 mod page_prune_row_groups;
 mod page_ranges;
+mod page_requested_ranges;
 mod page_select_for_plan;
+mod page_select_requested;
 mod page_select_rows;
 mod plan_parts;
 
@@ -43,6 +47,7 @@ use self::kit_pick::pick_columns_of;
 use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
 use self::kit_scalar::{ExecNumberType, int32_numbers};
 use self::kit_scan::scan_rows;
+use self::kit_share::{run_with_source, share_rows};
 use self::kit_value::{ExecValue, read_count_constant};
 use self::page_select_for_plan::{
     equal_values_have_a_key, has_key_of_no_row, select_rows_with_keys,
@@ -65,6 +70,7 @@ use planner::types::Type;
 use sql_semantics::pipeline::batch::{Batch, pick_columns};
 use sql_semantics::pipeline::chain::{BoxedChain, Chain, worker_count};
 use sql_semantics::pipeline::column_value::value_or_null;
+use sql_semantics::pipeline::shared_batches::SharedBatches;
 use sql_semantics::query::{is_an_answer, rows_of_tables, table_rows};
 use sql_semantics::scan::parquet_table::Table;
 use sql_semantics::sql::expression::{CompareType, Expression};
@@ -204,12 +210,13 @@ pub open spec fn sum_types() -> Seq<Type> {
     seq![Type::Int32, Type::Decimal { precision: 38, scale: 2 }]
 }
 
-/// The sales with a wanted return, once for each such return.
+/// The sales with a wanted return, once for each such return. The wanted returns are read
+/// once, by a chain that the plan has to be run with.
 fn find_returned_sales(
     dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
     tables: &[Arc<ParquetTable>],
-) -> (joined: RecordBatchOperatorSpec)
+) -> (result: (RecordBatchOperatorSpec, SharedBatches))
     requires
         constants.rows().len() == 1,
         accepts_constant_types(constants.column_types()),
@@ -218,9 +225,10 @@ fn find_returned_sales(
         accepts_table_types(1, tables[1].column_types()),
         accepts_table_types(2, tables[2].column_types()),
     ensures
-        joined.worker_count() == worker_count(*dispatcher),
+        result.0.worker_count() == worker_count(*dispatcher),
+        result.1.source().worker_count() == worker_count(*dispatcher),
         sends_exactly(
-            joined,
+            result.0,
             returned_sales(rows_of_tables(tables@), constants.rows()[0]),
             returned_sale_types(),
         ),
@@ -229,13 +237,19 @@ fn find_returned_sales(
     let ghost given = constants.rows()[0];
     assert(all_tables[0] == table_rows(tables[0].rows_by_row_group()));
 
-    // The wanted returns, once for the scan of the sales to know their tickets, and once to
-    // join the sales with.
+    // The wanted returns have two readers: the scan of the sales, which has to know their
+    // tickets, and the join of the sales with them.
     let return_types = vec![Type::Int32, Type::Int32, Type::Int32, Type::Int32];
     assert(return_types@ =~= self::return_types());
-    let returns_with_keys = find_wanted_returns(dispatcher, constants, tables);
-    let returns = find_wanted_returns(dispatcher, constants, tables);
     let ghost return_rows = wanted_returns(all_tables, given);
+    let all_returns = find_wanted_returns(dispatcher, constants, tables);
+    let (mut readers, shared_returns) = share_rows(all_returns, 2);
+    let ghost both_readers = readers@;
+    let returns_with_keys = readers.pop().unwrap();
+    let returns = readers.pop().unwrap();
+    assert(returns_with_keys == both_readers[1] && returns == both_readers[0]);
+    assert(sends_exactly(returns, return_rows, self::return_types()));
+    assert(sends_exactly(returns_with_keys, return_rows, self::return_types()));
 
     // The sales of the tickets of the wanted returns.
     let columns = vec![2, 9, 3, 10, 13];
@@ -326,7 +340,7 @@ fn find_returned_sales(
         );
     }
     assert(joined_types@ =~= returned_sale_types());
-    joined
+    (joined, shared_returns)
 }
 
 /// The sum of the returned sales of each customer.
@@ -447,7 +461,7 @@ pub fn answer_plan(
     let row_count = read_count_constant(constants, 1);
     let offset = read_count_constant(constants, 2);
 
-    let joined = find_returned_sales(dispatcher, constants, tables);
+    let (joined, shared_returns) = find_returned_sales(dispatcher, constants, tables);
     let customers = sum_sales_of_customers(joined, Ghost(all_tables), Ghost(given));
     let ghost customer_rows = sums_of_customers(all_tables, given);
     let ghost sum_types = sum_types();
@@ -458,7 +472,9 @@ pub fn answer_plan(
     let sorted = sort_and_limit_rows(customers, order, row_count, offset, Ghost(sum_types));
     let ghost answers = limit(sort(customer_rows, by_sum_and_customer()), given[1], given[2]);
     assert(sends_in_order(sorted, answers, sum_types));
-    return_in_order(sorted, Ghost(answers), Ghost(sum_types))
+    // The whole plan runs with the returns that its two readers take their rows from.
+    let whole = run_with_source(shared_returns, sorted);
+    return_in_order(whole, Ghost(answers), Ghost(sum_types))
 }
 
 } // verus!

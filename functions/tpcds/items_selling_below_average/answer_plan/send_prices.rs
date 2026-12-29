@@ -76,16 +76,14 @@ pub open spec fn are_buffers(buffers: Seq<StoreBuffer>) -> bool {
         )
 }
 
-/// Whether each chunk is right, and from this scan.
-pub open spec fn are_chunks(chunks: Seq<PriceChunk>, is_for_averages: bool, worker_count: int) -> bool {
-    forall|i: int|
-        0 <= i < chunks.len() ==> (#[trigger] chunks[i]).is_right(worker_count)
-            && chunks[i].is_for_averages == is_for_averages
+/// Whether each chunk is right.
+pub open spec fn are_chunks(chunks: Seq<PriceChunk>, worker_count: int) -> bool {
+    forall|i: int| 0 <= i < chunks.len() ==> (#[trigger] chunks[i]).is_right(worker_count)
 }
 
 /// Sends every sale it took in that is on one of `dates` and has a store once, in a chunk for
 /// the worker of its store. When it is not finished, some of them can still wait.
-pub open spec fn sends_prices(dates: Rows, is_for_averages: bool, worker_count: int) -> OperatorDefinition<
+pub open spec fn sends_prices(dates: Rows, worker_count: int) -> OperatorDefinition<
     RecordBatch,
     PriceChunk,
 > {
@@ -95,7 +93,7 @@ pub open spec fn sends_prices(dates: Rows, is_for_averages: bool, worker_count: 
         allows: |history: Seq<Taken<RecordBatch, PriceChunk>>, is_finished: bool|
             {
                 let sent = items_sent(history);
-                &&& are_chunks(sent, is_for_averages, worker_count)
+                &&& are_chunks(sent, worker_count)
                 &&& is_finished ==> rows_of_items(sent, rows_in_chunk()) == rows_of_items(
                     items_taken(history),
                     stored_sales_in(dates),
@@ -234,7 +232,6 @@ fn add_entry(
 fn send_chunk(
     buffers: &mut Vec<StoreBuffer>,
     store: usize,
-    is_for_averages: bool,
     worker_count: usize,
     sender: &mut dyn Sender<PriceChunk>,
 ) -> (result: UnaryResult<Ghost<PriceChunk>>)
@@ -246,7 +243,6 @@ fn send_chunk(
         result matches Ok(chunk) ==> {
             &&& final(sender).sent() == old(sender).sent().push(chunk@)
             &&& chunk@.is_right(worker_count as int)
-            &&& chunk@.is_for_averages == is_for_averages
             &&& are_buffers(final(buffers)@)
             &&& final(buffers)@ == old(buffers)@.update(
                 store as int,
@@ -266,7 +262,6 @@ fn send_chunk(
     core::mem::swap(&mut buffers[store], &mut buffer);
     let chunk = PriceChunk {
         owner: store % worker_count,
-        is_for_averages,
         store: store as i32,
         entries: buffer.entries,
         rows: buffer.rows,
@@ -307,7 +302,6 @@ fn split_sales(
     batch: &RecordBatch,
     lookup: &MonthLookup,
     buffers: &mut Vec<StoreBuffer>,
-    is_for_averages: bool,
     worker_count: usize,
     sender: &mut dyn Sender<PriceChunk>,
     dates: Ghost<Rows>,
@@ -320,7 +314,7 @@ fn split_sales(
     ensures
         result matches Ok(sent) ==> {
             &&& final(sender).sent() == old(sender).sent() + sent@
-            &&& are_chunks(sent@, is_for_averages, worker_count as int)
+            &&& are_chunks(sent@, worker_count as int)
             &&& are_buffers(final(buffers)@)
             &&& rows_of_items(sent@, rows_in_chunk()).add(
                 rows_of_items(final(buffers)@, rows_in_buffer()),
@@ -381,7 +375,7 @@ fn split_sales(
             lookup.is_right(dates@),
             are_buffers(buffers@),
             sender.sent() == sent_before + sent,
-            are_chunks(sent, is_for_averages, worker_count as int),
+            are_chunks(sent, worker_count as int),
             rows_of_items(sent, rows_in_chunk()).add(rows_of_items(buffers@, rows_in_buffer()))
                 == pending.add(stored_sales(rows.take(i as int).to_multiset(), dates@)),
     {
@@ -448,7 +442,7 @@ fn split_sales(
         }
         if count >= CHUNK_SIZE {
             let ghost waiting_before = rows_of_items(buffers@, rows_in_buffer());
-            let chunk = send_chunk(buffers, store, is_for_averages, worker_count, sender)?;
+            let chunk = send_chunk(buffers, store, worker_count, sender)?;
             proof {
                 let sent_rows = rows_of_items(sent, rows_in_chunk());
                 let chunk_rows = rows_in_chunk()(chunk@);
@@ -471,7 +465,6 @@ fn split_sales(
 /// Sends all sales that wait.
 fn send_all_chunks(
     buffers: &mut Vec<StoreBuffer>,
-    is_for_averages: bool,
     worker_count: usize,
     sender: &mut dyn Sender<PriceChunk>,
 ) -> (result: UnaryResult<Ghost<Seq<PriceChunk>>>)
@@ -481,7 +474,7 @@ fn send_all_chunks(
     ensures
         result matches Ok(sent) ==> {
             &&& final(sender).sent() == old(sender).sent() + sent@
-            &&& are_chunks(sent@, is_for_averages, worker_count as int)
+            &&& are_chunks(sent@, worker_count as int)
             &&& are_buffers(final(buffers)@)
             &&& rows_of_items(sent@, rows_in_chunk()) == rows_of_items(
                 old(buffers)@,
@@ -504,7 +497,7 @@ fn send_all_chunks(
             buffer_count == buffers.len(),
             are_buffers(buffers@),
             sender.sent() == sent_before + sent,
-            are_chunks(sent, is_for_averages, worker_count as int),
+            are_chunks(sent, worker_count as int),
             rows_of_items(sent, rows_in_chunk()).add(rows_of_items(buffers@, rows_in_buffer()))
                 == pending,
             forall|s: int| 0 <= s < store ==> (#[trigger] buffers[s]).rows@.len() == 0,
@@ -516,7 +509,7 @@ fn send_all_chunks(
             store as int,
         ));
         if buffers[store].entries.len() > 0 {
-            let chunk = send_chunk(buffers, store, is_for_averages, worker_count, sender)?;
+            let chunk = send_chunk(buffers, store, worker_count, sender)?;
             proof {
                 let sent_rows = rows_of_items(sent, rows_in_chunk());
                 let chunk_rows = rows_in_chunk()(chunk@);
@@ -548,18 +541,16 @@ fn send_all_chunks(
 proof fn chunks_of_both_are_right(
     first: Seq<PriceChunk>,
     second: Seq<PriceChunk>,
-    is_for_averages: bool,
     worker_count: int,
 )
     requires
-        are_chunks(first, is_for_averages, worker_count),
-        are_chunks(second, is_for_averages, worker_count),
+        are_chunks(first, worker_count),
+        are_chunks(second, worker_count),
     ensures
-        are_chunks(first + second, is_for_averages, worker_count),
+        are_chunks(first + second, worker_count),
 {
     let both = first + second;
-    assert forall|i: int| 0 <= i < both.len() implies (#[trigger] both[i]).is_right(worker_count)
-        && both[i].is_for_averages == is_for_averages by {
+    assert forall|i: int| 0 <= i < both.len() implies (#[trigger] both[i]).is_right(worker_count) by {
         if i < first.len() {
             assert(both[i] == first[i]);
         } else {
@@ -569,7 +560,6 @@ proof fn chunks_of_both_are_right(
 }
 
 pub struct SendPrices {
-    is_for_averages: bool,
     worker_count: usize,
     /// `None` if the dates could not be read.
     lookup: Option<MonthLookup>,
@@ -588,7 +578,6 @@ impl SendPrices {
     pub fn create(
         date_batches: AllSent<RecordBatch>,
         months: Option<(i32, i32)>,
-        is_for_averages: bool,
         worker_count: usize,
         bounds: DateBounds,
         all_dates: Ghost<Rows>,
@@ -604,7 +593,6 @@ impl SendPrices {
             operator.invariant(),
             operator.definition() == sends_prices(
                 dates_in_months(all_dates@, first_month@, months_after@),
-                is_for_averages,
                 worker_count as int,
             ),
             operator.history() == Seq::<Taken<RecordBatch, PriceChunk>>::empty(),
@@ -628,7 +616,6 @@ impl SendPrices {
             Err(error) => (None, Some(error)),
         };
         let operator = SendPrices {
-            is_for_averages,
             worker_count,
             lookup,
             failure,
@@ -647,7 +634,7 @@ impl SendPrices {
     }
 
     spec fn own_definition(&self) -> OperatorDefinition<RecordBatch, PriceChunk> {
-        sends_prices(self.dates@, self.is_for_averages, self.worker_count as int)
+        sends_prices(self.dates@, self.worker_count as int)
     }
 
     proof fn sends_what_is_defined(&self)
@@ -675,7 +662,7 @@ impl operator::UnarySpecImpl<RecordBatch, PriceChunk> for SendPrices {
         &&& self.worker_count > 0
         &&& are_buffers(self.buffers@)
         &&& self.lookup matches Some(lookup) ==> lookup.is_right(self.dates@)
-        &&& are_chunks(sent, self.is_for_averages, self.worker_count as int)
+        &&& are_chunks(sent, self.worker_count as int)
         &&& rows_of_items(sent, rows_in_chunk()).add(waiting) == rows_of_items(
             items_taken(self.history@),
             stored_sales_in(self.dates@),
@@ -716,7 +703,6 @@ impl Unary<RecordBatch, PriceChunk> for SendPrices {
             &batch,
             lookup,
             &mut self.buffers,
-            self.is_for_averages,
             self.worker_count,
             sender,
             Ghost(dates),
@@ -731,7 +717,6 @@ impl Unary<RecordBatch, PriceChunk> for SendPrices {
             chunks_of_both_are_right(
                 sent_earlier,
                 sent@,
-                self.is_for_averages,
                 self.worker_count as int,
             );
             assert(taken.push(batch).drop_last() =~= taken);
@@ -780,7 +765,6 @@ impl Unary<RecordBatch, PriceChunk> for SendPrices {
         }
         let sent = send_all_chunks(
             &mut self.buffers,
-            self.is_for_averages,
             self.worker_count,
             sender,
         )?;
@@ -794,7 +778,6 @@ impl Unary<RecordBatch, PriceChunk> for SendPrices {
             chunks_of_both_are_right(
                 sent_earlier,
                 sent@,
-                self.is_for_averages,
                 self.worker_count as int,
             );
             let all_sent = rows_of_items(sent_earlier + sent@, rows_in_chunk());

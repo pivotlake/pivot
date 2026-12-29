@@ -1,12 +1,10 @@
 //! Sales of one store on their way to the worker that sums up the sales of that store. Each
-//! sale is the slot of its item and its price, and the chunk says which of the two scans of
-//! the plan it is from.
+//! sale is the slot of its item and its price.
 
 use super::price_sums::{PriceEntry, is_entry_of};
 use dispatch::WorkerIdOutput;
 use sql_semantics::pipeline::channels;
 use sql_semantics::sql::value::{Row, Rows};
-use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
@@ -17,13 +15,10 @@ pub open spec fn are_entries_of(entries: Seq<PriceEntry>, rows: Seq<Row>, store:
     &&& forall|j: int| 0 <= j < rows.len() ==> is_entry_of(#[trigger] entries[j], rows[j], store)
 }
 
-/// Sales of one store from one of the two scans.
+/// Sales of one store.
 pub struct PriceChunk {
     /// The worker that sums up the sales of the store.
     pub owner: usize,
-    /// Whether the sales are from the scan that the averages are computed of. The others are
-    /// from the scan that the revenues are compared of.
-    pub is_for_averages: bool,
     /// The key of the store.
     pub store: i32,
     pub entries: Vec<PriceEntry>,
@@ -57,19 +52,6 @@ impl PriceChunk {
 /// The sales of a chunk.
 pub open spec fn rows_in_chunk() -> spec_fn(PriceChunk) -> Rows {
     |chunk: PriceChunk| chunk.rows@.to_multiset()
-}
-
-/// The sales of a chunk if it is from this scan, and otherwise nothing.
-pub open spec fn rows_if_kind(chunk: PriceChunk, is_for_averages: bool) -> Rows {
-    if chunk.is_for_averages == is_for_averages {
-        chunk.rows@.to_multiset()
-    } else {
-        Multiset::empty()
-    }
-}
-
-pub open spec fn rows_of_kind(is_for_averages: bool) -> spec_fn(PriceChunk) -> Rows {
-    |chunk: PriceChunk| rows_if_kind(chunk, is_for_averages)
 }
 
 } // verus!

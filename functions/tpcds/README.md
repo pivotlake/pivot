@@ -39,9 +39,10 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_online` | q74 | 7.65 s | 0.65 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.53 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.89 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
-| `items_selling_below_average` | q65 | 3.22 s | 0.82 s | the same 100 rows in the same order; also for another month (3.31 s → 0.78 s) |
+| `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
-| `customers_by_sales_after_returns` | q93 | 1.42 s | 1.15 s | the same 100 rows in the same order; also for another reason (1.43 s → 1.15 s) |
+| `customers_by_sales_after_returns` | q93 | 1.45 s | 1.04 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
+| `stores_by_return_delay` | q50 | 1.57 s | 0.56 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 | `frequent_shoppers` | q73 | 0.52 s | 0.175 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 1.01 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
@@ -167,3 +168,14 @@ Notes:
   address, which adds them into the sums of its own counties; one worker merges the sums by the
   county's name and makes the comparisons and ratios. Only the three quarters of the year are
   read. Half of its samples are in pivot's scan.
+- `items_selling_below_average` reads the sales and the dates once for both of the query's
+  mentions of them (the definition says that they are the same tables) and keeps one set of sums,
+  from which the revenues of the items and the averages of the stores are both read. It took
+  0.82 s when it did everything up to the sums twice.
+- `stores_by_return_delay` is a plan on the kit: the returns of the month are selected by their
+  day, the sales by the tickets of those returns, and the returns are read once for both. The
+  plan's join on three columns is made as a join on two and a filter (`join_then_filter.rs`),
+  because pivot's join on three whole numbers takes a slow path. `customers_by_sales_after_returns`
+  reads its returns once in the same way. In both, a third of the time is the look-up of each
+  ticket in flags that every worker builds for itself.
+

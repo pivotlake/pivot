@@ -1,13 +1,13 @@
 //! The chain for the part of the plan that finds the low revenues. The plan reads the sales and
-//! the dates twice: the revenues of the sales of the one scan are compared with the averages of
-//! the sales of the other. For each scan, the dates are read first, and then every worker sends
-//! the sales it gets that are on a date in the months and have a store to the worker of that
-//! store. That worker sums up the sales of both scans for each of its stores and items, and
-//! sends the low revenues at the end.
+//! the dates twice: the revenues of the sales of the one reading are compared with the averages
+//! of the sales of the other. Both readings are of the same tables, and they keep the same
+//! sales if they are of the same months. So the tables are read once: the dates first, and then
+//! every worker sends the sales it gets that are on a date in the months and have a store to
+//! the worker of that store. That worker sums up the sales for each of its stores and items,
+//! and sends the low revenues at the end. The chain fails if the two readings are of different
+//! months.
 
-use super::chain_facts::{
-    find_item_in_lists, items_of_two_chains_are_alike, rows_of_two_chains_of_items,
-};
+use super::chain_facts::find_item_in_lists;
 use super::kit_rows::sends_exactly;
 use super::month_lookup::{
     DateBounds, are_dates_of, are_months_of, find_months, is_at_least_all, is_at_most_all,
@@ -19,7 +19,7 @@ use super::plan_parts::{
     date_columns, dates_in_months, first_column, in_months, low_revenues_of,
     low_revenues_of_plan, sale_columns, sold_in_months,
 };
-use super::price_chunks::{PriceChunk, rows_in_chunk, rows_of_kind};
+use super::price_chunks::{PriceChunk, rows_in_chunk};
 use super::revenue_parts::{
     are_of_class, has_store, low_revenues_of_parts, sales_without_a_store_do_not_matter,
 };
@@ -51,8 +51,8 @@ use sql_semantics::facts::row_bags::{
 };
 use sql_semantics::pipeline::batch::{Batch, pick_columns};
 use sql_semantics::pipeline::chain::{
-    BoxedChain, Chain, can_send_each, chains_of, definitions_of, have_types, operator_can_send,
-    operators_can_send, sends_types, worker_count,
+    BoxedChain, Chain, definitions_of, have_types, operator_can_send, operators_can_send,
+    sends_types, worker_count,
 };
 use sql_semantics::pipeline::chain_after::{
     AllSent, can_be_all_sent, chain_after, creates_after, is_before_start,
@@ -69,7 +69,6 @@ use sql_semantics::scan::parquet_table::Table;
 use sql_semantics::sql::operator::{evaluate_each, filter, read_columns};
 use sql_semantics::sql::value::{Row, Rows, Value};
 use std::sync::Arc;
-use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
@@ -86,17 +85,17 @@ spec fn date_positions() -> Seq<usize> {
 }
 
 /// What the operator of each worker does that sends the sales on.
-spec fn splitting(dates: Rows, is_for_averages: bool, worker_count: nat) -> Seq<
+spec fn splitting(dates: Rows, worker_count: nat) -> Seq<
     OperatorDefinition<RecordBatch, PriceChunk>,
 > {
-    Seq::new(worker_count, |w: int| sends_prices(dates, is_for_averages, worker_count as int))
+    Seq::new(worker_count, |w: int| sends_prices(dates, worker_count as int))
 }
 
 /// What the operator of each worker does that picks the low revenues.
-spec fn picking(factor: Value, worker_count: nat) -> Seq<
+spec fn picking(factor: Value, worker_count: nat, can_finish: bool) -> Seq<
     OperatorDefinition<PriceChunk, RecordBatch>,
 > {
-    Seq::new(worker_count, |w: int| picks_low_revenues(factor, worker_count as int))
+    Seq::new(worker_count, |w: int| picks_low_revenues(factor, worker_count as int, can_finish))
 }
 
 /// The worker that sums up the sales of a store.
@@ -104,26 +103,10 @@ spec fn worker_of_store(worker_count: int) -> spec_fn(Value) -> int {
     |store: Value| store->Integer_0 % worker_count
 }
 
-/// Whether the workers can have sent these chunks of the sales `stored` of one scan.
+/// Whether the workers can have sent these chunks of the sales `stored`.
 spec fn are_chunks_of(
     sent: Seq<Seq<PriceChunk>>,
     stored: Rows,
-    is_for_averages: bool,
-    worker_count: int,
-    is_finished: bool,
-) -> bool {
-    &&& forall|w: int, i: int|
-        0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).is_right(
-            worker_count,
-        ) && sent[w][i].is_for_averages == is_for_averages
-    &&& is_finished ==> rows_of_items(sent.flatten_alt(), rows_in_chunk()) == stored
-}
-
-/// Whether the workers can have sent these chunks of the sales of both scans.
-spec fn are_chunks_of_both(
-    sent: Seq<Seq<PriceChunk>>,
-    compared: Rows,
-    averaged: Rows,
     worker_count: int,
     is_finished: bool,
 ) -> bool {
@@ -131,10 +114,7 @@ spec fn are_chunks_of_both(
         0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).is_right(
             worker_count,
         )
-    &&& is_finished ==> {
-        &&& rows_of_items(sent.flatten_alt(), rows_of_kind(false)) == compared
-        &&& rows_of_items(sent.flatten_alt(), rows_of_kind(true)) == averaged
-    }
+    &&& is_finished ==> rows_of_items(sent.flatten_alt(), rows_in_chunk()) == stored
 }
 
 /// What the plan joins is what is read of the two tables, and the sales that have a store are
@@ -249,7 +229,6 @@ fn scan_dates(dispatcher: &DataFlowDispatcher, table: &Arc<ParquetTable>, number
 /// Creates the operator that sends the sales on, once the dates are there.
 fn send_prices_with_dates(
     months: Option<(i32, i32)>,
-    is_for_averages: bool,
     worker_count: usize,
     bounds: DateBounds,
     all_dates: Ghost<Rows>,
@@ -267,7 +246,6 @@ fn send_prices_with_dates(
                 batches,
                 sends_prices(
                     dates_in_months(all_dates@, first_month@, months_after@),
-                    is_for_averages,
                     worker_count as int,
                 ),
             ),
@@ -282,13 +260,12 @@ fn send_prices_with_dates(
             dates == dates_in_months(all_dates@, first_month@, months_after@),
         ensures
             operator.invariant(),
-            operator.definition() == sends_prices(dates, is_for_averages, worker_count as int),
+            operator.definition() == sends_prices(dates, worker_count as int),
             operator.history() == Seq::<Taken<RecordBatch, PriceChunk>>::empty(),
         {
             SendPrices::create(
                 batches,
                 months,
-                is_for_averages,
                 worker_count,
                 bounds,
                 all_dates,
@@ -298,31 +275,24 @@ fn send_prices_with_dates(
         }
 }
 
-/// All chunks that are sent are right, and of the scan.
+/// All chunks that are sent are right.
 proof fn sent_chunks_are_right(
     dates: Rows,
-    is_for_averages: bool,
     received: Seq<Seq<RecordBatch>>,
     sent: Seq<Seq<PriceChunk>>,
     is_finished: bool,
 )
     requires
-        operators_can_send(
-            splitting(dates, is_for_averages, received.len()),
-            received,
-            sent,
-            is_finished,
-        ),
+        operators_can_send(splitting(dates, received.len()), received, sent, is_finished),
     ensures
         forall|w: int, i: int|
             0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).is_right(
                 sent.len() as int,
-            ) && sent[w][i].is_for_averages == is_for_averages,
+            ),
 {
     assert forall|w: int, i: int| 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
-    #[trigger] sent[w][i]).is_right(sent.len() as int) && sent[w][i].is_for_averages
-        == is_for_averages by {
-        let definition = splitting(dates, is_for_averages, received.len())[w];
+    #[trigger] sent[w][i]).is_right(sent.len() as int) by {
+        let definition = splitting(dates, received.len())[w];
         assert(operator_can_send(definition, received[w], sent[w], is_finished));
     }
 }
@@ -330,7 +300,6 @@ proof fn sent_chunks_are_right(
 /// The chunks that are sent in the end have the sales on the dates that have a store.
 proof fn chunks_have_the_stored_sales(
     dates: Rows,
-    is_for_averages: bool,
     all_sales: Rows,
     scanned: Seq<Seq<RecordBatch>>,
     received: Seq<Seq<RecordBatch>>,
@@ -344,7 +313,7 @@ proof fn chunks_have_the_stored_sales(
             rows_of_items(scanned.flatten_alt(), rows_in()),
         ),
         arrives_at_any_worker(scanned, received, true),
-        operators_can_send(splitting(dates, is_for_averages, received.len()), received, sent, true),
+        operators_can_send(splitting(dates, received.len()), received, sent, true),
     ensures
         rows_of_items(sent.flatten_alt(), rows_in_chunk()) == stored_sales(all_sales, dates),
 {
@@ -353,7 +322,7 @@ proof fn chunks_have_the_stored_sales(
         #[trigger] sent[w],
         rows_in_chunk(),
     ) == rows_of_items(received[w], stored_in) by {
-        let definition = splitting(dates, is_for_averages, received.len())[w];
+        let definition = splitting(dates, received.len())[w];
         assert(operator_can_send(definition, received[w], sent[w], true));
     }
     same_rows_of_each(
@@ -372,14 +341,13 @@ proof fn chunks_have_the_stored_sales(
     sales_on_other_dates_do_not_matter(rows_of_items(all, rows_in()), all_sales, dates);
 }
 
-/// The chain that sends the sales of one scan that are on a date in the months and have a
-/// store, in chunks for the workers of the stores.
+/// The chain that sends the sales that are on a date in the months and have a store, in chunks
+/// for the workers of the stores.
 fn send_price_chunks(
     dispatcher: &DataFlowDispatcher,
     sales_table: &Arc<ParquetTable>,
     date_table: &Arc<ParquetTable>,
     months: Option<(i32, i32)>,
-    is_for_averages: bool,
     number: Ghost<int>,
     first_month: Ghost<Value>,
     months_after: Ghost<Value>,
@@ -402,7 +370,6 @@ fn send_price_chunks(
                     first_month@,
                     months_after@,
                 ).filter(has_store()),
-                is_for_averages,
                 worker_count(*dispatcher) as int,
                 is_finished,
             ),
@@ -432,7 +399,7 @@ fn send_price_chunks(
     };
     let sale_batches = scan_sales_on_dates(dispatcher, sales_table, &bounds, Ghost(dates), number);
     let worker_count = dispatcher.worker_count();
-    let ghost definitions = splitting(dates, is_for_averages, worker_count as nat);
+    let ghost definitions = splitting(dates, worker_count as nat);
     let ghost definitions_after = |items: Seq<RecordBatch>| definitions;
     let mut create = Vec::new();
     for worker in 0..worker_count
@@ -446,14 +413,13 @@ fn send_price_chunks(
                 are_dates_of(all@, all_dates) && 0 <= w < create.len() ==> #[trigger] creates_after(
                     create[w],
                     all,
-                    sends_prices(dates, is_for_averages, worker_count as int),
+                    sends_prices(dates, worker_count as int),
                 ),
     {
         let worker_bounds = DateBounds { first: bounds.first.clone(), last: bounds.last.clone() };
         create.push(
             send_prices_with_dates(
                 months,
-                is_for_averages,
                 worker_count,
                 worker_bounds,
                 Ghost(all_dates),
@@ -502,15 +468,13 @@ fn send_price_chunks(
             chunks.can_send(sent, is_finished) implies are_chunks_of(
             sent,
             stored,
-            is_for_averages,
             worker_count as int,
             is_finished,
         ) by {
             if is_before_start(sent, is_finished) {
                 assert forall|w: int, i: int|
                     0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
-                #[trigger] sent[w][i]).is_right(worker_count as int) && sent[w][i].is_for_averages
-                    == is_for_averages by {
+                #[trigger] sent[w][i]).is_right(worker_count as int) by {
                     a_list_is_part_of_all(sent, w, i);
                 }
             } else {
@@ -531,13 +495,12 @@ fn send_price_chunks(
                             is_finished,
                         )
                     };
-                assert(splitting(dates, is_for_averages, received.len()) == definitions);
-                sent_chunks_are_right(dates, is_for_averages, received, sent, is_finished);
+                assert(splitting(dates, received.len()) == definitions);
+                sent_chunks_are_right(dates, received, sent, is_finished);
                 if is_finished {
                     assert(arrives_at_any_worker(scanned, received, true));
                     chunks_have_the_stored_sales(
                         dates,
-                        is_for_averages,
                         all_sales,
                         scanned,
                         received,
@@ -550,111 +513,23 @@ fn send_price_chunks(
     chunks
 }
 
-/// The sales of chunks of one scan are those of that scan, and there are none of the other.
-proof fn rows_of_one_kind(chunks: Seq<PriceChunk>, is_for_averages: bool)
-    requires
-        forall|i: int|
-            0 <= i < chunks.len() ==> (#[trigger] chunks[i]).is_for_averages == is_for_averages,
-    ensures
-        rows_of_items(chunks, rows_of_kind(is_for_averages)) == rows_of_items(
-            chunks,
-            rows_in_chunk(),
-        ),
-        rows_of_items(chunks, rows_of_kind(!is_for_averages)) == Multiset::<Row>::empty(),
-    decreases chunks.len(),
-{
-    if chunks.len() > 0 {
-        let earlier = chunks.drop_last();
-        assert forall|i: int| 0 <= i < earlier.len() implies (#[trigger] earlier[i]).is_for_averages
-            == is_for_averages by {
-            assert(earlier[i] == chunks[i]);
-        }
-        rows_of_one_kind(earlier, is_for_averages);
-        assert(chunks.last() == chunks[chunks.len() - 1]);
-        assert(Multiset::<Row>::empty().add(Multiset::<Row>::empty()) =~= Multiset::<Row>::empty());
-    }
-}
-
-/// What the chains of the two scans send together.
-proof fn chunks_of_both_scans(
-    sent: Seq<Seq<PriceChunk>>,
-    sent_by_chain: Seq<Seq<Seq<PriceChunk>>>,
-    compared: Rows,
-    averaged: Rows,
-    worker_count: int,
-    is_finished: bool,
-)
-    requires
-        sent_by_chain.len() == 2,
-        sent.flatten_alt().to_multiset().subset_of(
-            sent_by_chain.flatten_alt().flatten_alt().to_multiset(),
-        ),
-        is_finished ==> sent.flatten_alt().to_multiset()
-            == sent_by_chain.flatten_alt().flatten_alt().to_multiset(),
-        are_chunks_of(sent_by_chain[0], compared, false, worker_count, is_finished),
-        are_chunks_of(sent_by_chain[1], averaged, true, worker_count, is_finished),
-    ensures
-        are_chunks_of_both(sent, compared, averaged, worker_count, is_finished),
-{
-    let holds = |chunk: PriceChunk| chunk.is_right(worker_count);
-    let (from_compared, from_averaged) = (sent_by_chain[0], sent_by_chain[1]);
-    assert forall|c: int, w: int, i: int|
-        0 <= c < 2 && 0 <= w < sent_by_chain[c].len() && 0 <= i
-            < sent_by_chain[c][w].len() implies holds(#[trigger] sent_by_chain[c][w][i]) by {
-        if c == 0 {
-            assert(from_compared[w][i].is_right(worker_count));
-        } else {
-            assert(from_averaged[w][i].is_right(worker_count));
-        }
-    }
-    items_of_two_chains_are_alike(sent, sent_by_chain, holds);
-    assert forall|w: int, i: int| 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
-    #[trigger] sent[w][i]).is_right(worker_count) by {
-        assert(holds(sent[w][i]));
-    }
-    if is_finished {
-        let (first, second) = (from_compared.flatten_alt(), from_averaged.flatten_alt());
-        assert forall|i: int| 0 <= i < first.len() implies (#[trigger] first[i]).is_for_averages
-            == false by {
-            let (w, j) = find_item_in_lists(from_compared, i);
-            assert(from_compared[w][j].is_for_averages == false);
-        }
-        assert forall|i: int| 0 <= i < second.len() implies (#[trigger] second[i]).is_for_averages
-            == true by {
-            let (w, j) = find_item_in_lists(from_averaged, i);
-            assert(from_averaged[w][j].is_for_averages == true);
-        }
-        rows_of_one_kind(first, false);
-        rows_of_one_kind(second, true);
-        rows_of_two_chains_of_items(sent, sent_by_chain, rows_of_kind(false), true);
-        rows_of_two_chains_of_items(sent, sent_by_chain, rows_of_kind(true), true);
-        assert(compared.add(Multiset::<Row>::empty()) =~= compared);
-        assert(Multiset::<Row>::empty().add(averaged) =~= averaged);
-    }
-}
-
 /// The sales of chunks that are right and for one worker are of stores of that worker.
-proof fn chunk_rows_are_of_the_worker(
-    chunks: Seq<PriceChunk>,
-    is_for_averages: bool,
-    worker_count: int,
-    worker: int,
-)
+proof fn chunk_rows_are_of_the_worker(chunks: Seq<PriceChunk>, worker_count: int, worker: int)
     requires
         forall|i: int|
             0 <= i < chunks.len() ==> (#[trigger] chunks[i]).is_right(worker_count)
                 && chunks[i].worker() == worker,
     ensures
         are_of_class(
-            rows_of_items(chunks, rows_of_kind(is_for_averages)),
+            rows_of_items(chunks, rows_in_chunk()),
             worker_of_store(worker_count),
             worker,
         ),
 {
-    let rows = rows_of_items(chunks, rows_of_kind(is_for_averages));
+    let rows = rows_of_items(chunks, rows_in_chunk());
     assert forall|row: Row| #[trigger] rows.count(row) > 0 implies is_key(row[0])
         && worker_of_store(worker_count)(row[0]) == worker by {
-        let i = find_item_with_row(chunks, rows_of_kind(is_for_averages), row);
+        let i = find_item_with_row(chunks, rows_in_chunk(), row);
         let chunk = chunks[i];
         assert(chunk.is_right(worker_count));
         assert(chunk.rows@.to_multiset().count(row) > 0);
@@ -665,33 +540,41 @@ proof fn chunk_rows_are_of_the_worker(
     }
 }
 
-/// What the workers send in the end are the low revenues of the sales of all chunks.
+/// What the workers send in the end are the low revenues of the sales of all chunks, where
+/// their revenues are compared with the averages of the same sales. They only send them if
+/// `can_finish`.
 proof fn picked_revenues_are_those_of_all(
     factor: Value,
-    compared: Rows,
-    averaged: Rows,
+    can_finish: bool,
+    stored: Rows,
     chunks: Seq<Seq<PriceChunk>>,
     received: Seq<Seq<PriceChunk>>,
     answer: Seq<Seq<RecordBatch>>,
 )
     requires
-        are_chunks_of_both(chunks, compared, averaged, chunks.len() as int, true),
+        chunks.len() > 0,
+        are_chunks_of(chunks, stored, chunks.len() as int, true),
         arrives_at_its_worker(chunks, received, true),
-        operators_can_send(picking(factor, chunks.len()), received, answer, true),
+        operators_can_send(picking(factor, chunks.len(), can_finish), received, answer, true),
     ensures
-        rows_of_workers(answer) == low_revenues_of(compared, averaged, factor),
+        can_finish,
+        rows_of_workers(answer) == low_revenues_of(stored, stored, factor),
 {
     let worker_count = chunks.len() as int;
-    let first_of = |items: Seq<PriceChunk>| rows_of_items(items, rows_of_kind(false));
-    let second_of = |items: Seq<PriceChunk>| rows_of_items(items, rows_of_kind(true));
+    let rows_of = |items: Seq<PriceChunk>| rows_of_items(items, rows_in_chunk());
+    let (first_of, second_of) = (rows_of, rows_of);
     let class_of = worker_of_store(worker_count);
     let all = chunks.flatten_alt();
     rows_of_workers_are_rows_of_items(answer);
-    assert forall|w: int| 0 <= w < answer.len() implies all_rows(
+    assert forall|w: int| 0 <= w < answer.len() implies can_finish && all_rows(
         #[trigger] answer[w],
     ).to_multiset() == low_revenues_of(first_of(received[w]), second_of(received[w]), factor) by {
-        let definition = picking(factor, chunks.len())[w];
+        let definition = picking(factor, chunks.len(), can_finish)[w];
         assert(operator_can_send(definition, received[w], answer[w], true));
+    }
+    assert(can_finish) by {
+        let definition = picking(factor, chunks.len(), can_finish)[0];
+        assert(operator_can_send(definition, received[0], answer[0], true));
     }
     same_rows_of_each(
         answer,
@@ -712,12 +595,10 @@ proof fn picked_revenues_are_those_of_all(
             assert(all.to_multiset().contains(chunk));
             each_item_is_in_a_list(chunks, all.index_of(chunk));
         }
-        chunk_rows_are_of_the_worker(received[p], false, worker_count, p);
-        chunk_rows_are_of_the_worker(received[p], true, worker_count, p);
+        chunk_rows_are_of_the_worker(received[p], worker_count, p);
     }
     low_revenues_of_parts(received, first_of, second_of, class_of, factor);
-    rows_of_lists(received, rows_of_kind(false));
-    rows_of_lists(received, rows_of_kind(true));
+    rows_of_lists(received, rows_in_chunk());
     assert forall|i: int| 0 <= i < all.len() implies 0 <= (#[trigger] all[i]).worker()
         < chunks.len() by {
         let (w, j) = find_item_in_lists(chunks, i);
@@ -725,12 +606,9 @@ proof fn picked_revenues_are_those_of_all(
     }
     all_items_arrive(chunks, received);
     let all_received = received.flatten_alt();
-    fewer_items_have_fewer_rows(all, all_received, rows_of_kind(false));
-    fewer_items_have_fewer_rows(all_received, all, rows_of_kind(false));
-    fewer_items_have_fewer_rows(all, all_received, rows_of_kind(true));
-    fewer_items_have_fewer_rows(all_received, all, rows_of_kind(true));
-    assert(rows_of_items(all_received, rows_of_kind(false)) =~= compared);
-    assert(rows_of_items(all_received, rows_of_kind(true)) =~= averaged);
+    fewer_items_have_fewer_rows(all, all_received, rows_in_chunk());
+    fewer_items_have_fewer_rows(all_received, all, rows_in_chunk());
+    assert(rows_of_items(all_received, rows_in_chunk()) =~= stored);
 }
 
 /// The chain that sends `low_revenues_of_plan`: the item, the revenue and the store of each.
@@ -755,6 +633,8 @@ pub fn send_low_revenues(
                 table,
                 (#[trigger] tables[table]).column_types(),
             ),
+        tables[4] == tables[2],
+        tables[5] == tables[3],
     ensures
         low.worker_count() == worker_count(*dispatcher),
         sends_exactly(
@@ -777,8 +657,7 @@ pub fn send_low_revenues(
         constant_row[0],
         constant_row[2],
     );
-    let ghost compared = sold.filter(has_store());
-    let ghost averaged = sold_again.filter(has_store());
+    let ghost stored = sold.filter(has_store());
     let ghost expected = low_revenues_of_plan(table_values, constant_row);
     let first_month = constants.read_column::<i32>(0).read(0);
     let months_compared = constants.read_column::<i32>(1).read(0).unwrap();
@@ -789,15 +668,19 @@ pub fn send_low_revenues(
     assert(constant_row[1] == Value::Integer(months_compared as int));
     assert(constant_row[2] == Value::Integer(months_averaged as int));
     assert(constant_row[3] == factor_value);
+    // The sales are read once for the revenues and for the averages, so both readings have to be
+    // of the same months. They are, as the query says both in the same way.
+    let refusal = if months_compared != months_averaged {
+        Some("the revenues and the averages are of different months, which this function cannot do")
+    } else {
+        None
+    };
+    let ghost can_finish = refusal is None;
     proof {
         assert(accepts_all(2, tables[2].rows_by_row_group()));
         assert(accepts_all(3, tables[3].rows_by_row_group()));
-        assert(accepts_all(4, tables[4].rows_by_row_group()));
-        assert(accepts_all(5, tables[5].rows_by_row_group()));
         assert(accepts_table_types(2, tables[2].column_types()));
         assert(accepts_table_types(3, tables[3].column_types()));
-        assert(accepts_table_types(4, tables[4].column_types()));
-        assert(accepts_table_types(5, tables[5].column_types()));
         stored_sales_are_those_of_the_plan(
             2,
             tables[2].rows_by_row_group(),
@@ -805,78 +688,39 @@ pub fn send_low_revenues(
             constant_row[0],
             constant_row[1],
         );
-        stored_sales_are_those_of_the_plan(
-            4,
-            tables[4].rows_by_row_group(),
-            tables[5].rows_by_row_group(),
-            constant_row[0],
-            constant_row[2],
-        );
-        sales_without_a_store_do_not_matter(sold, sold_again, factor_value);
-        assert(low_revenues_of(compared, averaged, factor_value) == expected);
+        // Both readings are of the same tables.
+        assert(table_values[4] == table_values[2]);
+        assert(table_values[5] == table_values[3]);
+        assert(expected == low_revenues_of(sold, sold_again, factor_value));
+        if can_finish {
+            assert(sold_again == sold);
+            sales_without_a_store_do_not_matter(sold, sold, factor_value);
+            assert(low_revenues_of(stored, stored, factor_value) == expected);
+        }
     }
-    let compared_chunks = send_price_chunks(
+    let chunks = send_price_chunks(
         dispatcher,
         &tables[2],
         &tables[3],
         find_months(first_month, months_compared),
-        false,
         Ghost(2),
         Ghost(constant_row[0]),
         Ghost(constant_row[1]),
     );
-    let averaged_chunks = send_price_chunks(
-        dispatcher,
-        &tables[4],
-        &tables[5],
-        find_months(first_month, months_averaged),
-        true,
-        Ghost(4),
-        Ghost(constant_row[0]),
-        Ghost(constant_row[2]),
-    );
     let worker_count = dispatcher.worker_count();
-    let ghost chains = seq![compared_chunks, averaged_chunks];
-    let others = [averaged_chunks];
-    let chunks = compared_chunks.union_all(others).boxed();
-    proof {
-        assert(chains_of(compared_chunks, others) =~= chains);
-        assert forall|sent: Seq<Seq<PriceChunk>>, is_finished: bool| #[trigger]
-            chunks.can_send(sent, is_finished) implies sent.len() == worker_count
-            && are_chunks_of_both(sent, compared, averaged, worker_count as int, is_finished) by {
-            let sent_by_chain = choose|sent_by_chain: Seq<Seq<Seq<PriceChunk>>>|
-                {
-                    let from_chains = sent_by_chain.flatten_alt().flatten_alt().to_multiset();
-                    let sent_on = sent.flatten_alt().to_multiset();
-                    &&& #[trigger] can_send_each(chains, sent_by_chain, is_finished)
-                    &&& sent.len() == compared_chunks.worker_count()
-                    &&& sent_on.subset_of(from_chains)
-                    &&& is_finished ==> sent_on == from_chains
-                };
-            assert(chains[0].can_send(sent_by_chain[0], is_finished));
-            assert(chains[1].can_send(sent_by_chain[1], is_finished));
-            chunks_of_both_scans(
-                sent,
-                sent_by_chain,
-                compared,
-                averaged,
-                worker_count as int,
-                is_finished,
-            );
-        }
-    }
-    let ghost pick_definitions = picking(factor_value, worker_count as nat);
+    let ghost pick_definitions = picking(factor_value, worker_count as nat, can_finish);
     let mut pickers: Vec<PickLowRevenuesFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             pickers.len() == worker,
             factor_value == Value::Float(factor),
-            pick_definitions == picking(factor_value, worker_count as nat),
+            can_finish == refusal is None,
+            pick_definitions == picking(factor_value, worker_count as nat, can_finish),
             forall|w: int|
                 0 <= w < pickers.len() ==> builds(#[trigger] pickers[w], pick_definitions[w]),
     {
         pickers.push(
-            PickLowRevenuesFactory { factor, worker_count: Ghost(worker_count as int) },
+            PickLowRevenuesFactory { factor, refusal, worker_count: Ghost(worker_count as int) },
         );
     }
     let chunk_channels = return_to_worker_mpsc(worker_count);
@@ -943,8 +787,8 @@ pub fn send_low_revenues(
             assert(arrives_at_its_worker(sent_chunks, received, true));
             picked_revenues_are_those_of_all(
                 factor_value,
-                compared,
-                averaged,
+                can_finish,
+                stored,
                 sent_chunks,
                 received,
                 sent,

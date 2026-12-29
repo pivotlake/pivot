@@ -71,8 +71,8 @@ impl KeyRange {
         }
     }
 
-    /// Publishes the smallest key of `allowed`, and the key of its last flag, which no key is
-    /// above. If there is no key, it publishes a range that no number is in.
+    /// Publishes the smallest and the largest key of `allowed`. If there is no key, it
+    /// publishes a range that no number is in.
     pub fn publish(&self, allowed: &AllowedKeys, keys: Ghost<KeySet>) -> (result: Result<
         (),
         UnaryError,
@@ -89,17 +89,13 @@ impl KeyRange {
             let key = first_key + place as i64;
             if key <= i32::MAX as i64 {
                 lowest = key as i32;
-                let word_count = allowed.flags.words.len();
-                let last_key = if word_count > MOST_WORDS_WITH_KEYS {
-                    i32::MAX as i64
-                } else {
-                    first_key + word_count as i64 * 64 - 1
-                };
-                highest = if last_key > i32::MAX as i64 {
-                    i32::MAX
-                } else {
-                    last_key as i32
-                };
+                highest = i32::MAX;
+                if let Some(last_place) = allowed.flags.find_last(MOST_WORDS_WITH_KEYS) {
+                    let last_key = first_key + last_place as i64;
+                    if last_key <= i32::MAX as i64 {
+                        highest = last_key as i32;
+                    }
+                }
             }
         }
         let mut allocator = SlabAllocator::new(false);

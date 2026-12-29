@@ -93,6 +93,8 @@ pub fn answer_plan(
                 table,
                 (#[trigger] tables[table]).column_types(),
             ),
+        tables[4] == tables[2],
+        tables[5] == tables[3],
     ensures
         forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> is_an_answer(

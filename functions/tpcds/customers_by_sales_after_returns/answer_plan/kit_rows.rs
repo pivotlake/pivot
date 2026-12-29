@@ -33,9 +33,11 @@ use sql_semantics::pipeline::operator::{Taken, all_rows, items_sent, items_taken
 use sql_semantics::query::{arrive_in_order, is_an_answer, rows_of_workers};
 use sql_semantics::sql::expression::Expression;
 use sql_semantics::sql::join::product;
-use sql_semantics::sql::operator::{evaluate_each, filter, project};
+use sql_semantics::facts::properties::{for_each_row_adds_a_row, project_adds_a_row};
+use sql_semantics::sql::operator::{evaluate_each, filter, for_each_row, project};
 use sql_semantics::sql::order::{Answers, project_in_order};
 use sql_semantics::sql::value::{Row, Rows};
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
@@ -352,23 +354,134 @@ proof fn one_map_sends_mapped_rows<F: FnMut(RecordBatch) -> UnaryResult<RecordBa
     }
 }
 
+/// A projection of a projection is one projection, if `both` has on every row the values that
+/// `outer` has on the values of `inner`.
+pub proof fn projection_of_projection(
+    rows: Rows,
+    inner: Seq<Expression>,
+    outer: Seq<Expression>,
+    both: Seq<Expression>,
+)
+    requires
+        forall|row: Row| #[trigger]
+            evaluate_each(outer, evaluate_each(inner, row)) == evaluate_each(both, row),
+    ensures
+        project(project(rows, inner), outer) == project(rows, both),
+    decreases rows.len(),
+{
+    if rows.len() > 0 {
+        let row = rows.choose();
+        let others = rows.remove(row);
+        projection_of_projection(others, inner, outer, both);
+        assert(rows =~= others.insert(row));
+        project_adds_a_row(others, inner, row);
+        project_adds_a_row(project(others, inner), outer, evaluate_each(inner, row));
+        project_adds_a_row(others, both, row);
+    }
+}
+
+/// A copy of a list of columns, for a step that needs it twice or on every worker.
+pub fn copy_columns(columns: &Vec<usize>) -> (copy: Vec<usize>)
+    ensures
+        copy@ == columns@,
+{
+    let mut copy: Vec<usize> = Vec::with_capacity(columns.len());
+    for i in 0..columns.len()
+        invariant
+            copy.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] copy[j] == columns[j],
+    {
+        copy.push(columns[i]);
+    }
+    assert(copy@ =~= columns@);
+    copy
+}
+
+/// The rows that `map` makes of `rows`, one of each.
+pub open spec fn map_rows(rows: Rows, map: spec_fn(Row) -> Row) -> Rows {
+    for_each_row(rows, |row: Row| Multiset::singleton(map(row)))
+}
+
+/// The mapped rows of a list are the mapped rows of each.
+pub proof fn map_each_row(rows: Seq<Row>, map: spec_fn(Row) -> Row)
+    ensures
+        map_rows(rows.to_multiset(), map) == rows.map_values(map).to_multiset(),
+    decreases rows.len(),
+{
+    let create = |row: Row| Multiset::singleton(map(row));
+    if rows.len() == 0 {
+        assert(rows.to_multiset() =~= Multiset::empty());
+        assert(rows.map_values(map) =~= Seq::<Row>::empty());
+    } else {
+        let (earlier, last) = (rows.drop_last(), rows.last());
+        map_each_row(earlier, map);
+        assert(rows =~= earlier.push(last));
+        assert(rows.to_multiset() =~= earlier.to_multiset().insert(last));
+        for_each_row_adds_a_row(earlier.to_multiset(), create, last);
+        assert(rows.map_values(map) =~= earlier.map_values(map).push(map(last)));
+        assert(map_rows(rows.to_multiset(), map) =~= rows.map_values(map).to_multiset());
+    }
+}
+
+/// The mapped rows of two bags together are those of each.
+pub proof fn map_rows_of_both(first: Rows, second: Rows, map: spec_fn(Row) -> Row)
+    ensures
+        map_rows(first.add(second), map) == map_rows(first, map).add(map_rows(second, map)),
+    decreases second.len(),
+{
+    let create = |row: Row| Multiset::singleton(map(row));
+    if second.len() == 0 {
+        assert(first.add(second) =~= first);
+        assert(map_rows(first, map).add(map_rows(second, map)) =~= map_rows(first, map));
+    } else {
+        let row = second.choose();
+        let others = second.remove(row);
+        map_rows_of_both(first, others, map);
+        assert(first.add(second) =~= first.add(others).insert(row));
+        assert(second =~= others.insert(row));
+        for_each_row_adds_a_row(first.add(others), create, row);
+        for_each_row_adds_a_row(others, create, row);
+        assert(map_rows(first.add(second), map) =~= map_rows(first, map).add(
+            map_rows(second, map),
+        ));
+    }
+}
+
+/// The mapped rows of each batch are the mapped rows of all batches.
+pub proof fn mapped_rows_of_batches_are_mapped(
+    batches: Seq<RecordBatch>,
+    map: spec_fn(Row) -> Row,
+)
+    ensures
+        rows_of_items(batches, mapped_rows_in(map)) == map_rows(
+            rows_of_items(batches, rows_in()),
+            map,
+        ),
+    decreases batches.len(),
+{
+    if batches.len() == 0 {
+        assert(map_rows(Multiset::<Row>::empty(), map) =~= Multiset::<Row>::empty());
+    } else {
+        let (earlier, last) = (batches.drop_last(), batches.last());
+        mapped_rows_of_batches_are_mapped(earlier, map);
+        map_each_row(last.rows(), map);
+        map_rows_of_both(rows_of_items(earlier, rows_in()), rows_in()(last), map);
+    }
+}
+
 /// A step of a plan that only reads one row at a time: if the closures that `builder` returns
-/// make the values of `expressions` of each row of a batch, then the chain with them sends the
-/// projection of what `chain` sends, and keeps its order.
-pub proof fn mapped_rows_are_projected<
-    F: FnMut(RecordBatch) -> UnaryResult<RecordBatch>,
-    FB: Fn() -> F,
->(
+/// make of each row of a batch what `map` says, then the chain with them sends the mapped rows
+/// of the batches that `chain` sends.
+pub proof fn mapped_rows_are_sent<F: FnMut(RecordBatch) -> UnaryResult<RecordBatch>, FB: Fn() -> F>(
     mapped: RecordBatchOperatorSpec,
     chain: RecordBatchOperatorSpec,
     builder: FB,
     types: Seq<Type>,
-    expressions: Seq<Expression>,
+    map: spec_fn(Row) -> Row,
     result_types: Seq<Type>,
 )
     requires
         sends_types(chain, types),
-        mapped.is_in_order() == chain.is_in_order(),
         exists|functions: Seq<F>|
             {
                 &&& #[trigger] are_built_by(functions, builder, chain.worker_count())
@@ -379,30 +492,17 @@ pub proof fn mapped_rows_are_projected<
                 )
             },
         forall|function: F| #[trigger]
-            builder.ensures((), function) ==> maps_batches(
-                function,
-                types,
-                evaluate_all(expressions),
-                result_types,
-            ),
+            builder.ensures((), function) ==> maps_batches(function, types, map, result_types),
     ensures
         mapped.worker_count() == chain.worker_count(),
         sends_types(mapped, result_types),
-        sends_projected(mapped, chain, expressions),
-        forall|rows: Rows| #[trigger]
-            sends_exactly(chain, rows, types) ==> sends_exactly(
-                mapped,
-                project(rows, expressions),
-                result_types,
-            ),
-        forall|answers: Answers| #[trigger]
-            sends_in_order(chain, answers, types) ==> sends_in_order(
-                mapped,
-                project_in_order(answers, expressions),
-                result_types,
-            ),
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            mapped.can_send(sent, true) ==> exists|taken: Seq<Seq<RecordBatch>>| #[trigger]
+                chain.can_send(taken, true) && rows_of_workers(sent) == rows_of_items(
+                    taken.flatten_alt(),
+                    mapped_rows_in(map),
+                ),
 {
-    let map = evaluate_all(expressions);
     let functions = choose|functions: Seq<F>|
         {
             &&& #[trigger] are_built_by(functions, builder, chain.worker_count())
@@ -467,6 +567,99 @@ pub proof fn mapped_rows_are_projected<
             assert(operator_can_send(definitions[w], received[w], next_sent[w], is_finished));
         }
     }
+    assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] mapped.can_send(sent, true) implies exists|
+        taken: Seq<Seq<RecordBatch>>,
+    | #[trigger]
+        chain.can_send(taken, true) && rows_of_workers(sent) == rows_of_items(
+            taken.flatten_alt(),
+            mapped_rows,
+        ) by {
+        let taken = choose|taken: Seq<Seq<RecordBatch>>|
+            {
+                &&& taken.len() == chain.worker_count()
+                &&& #[trigger] chain.can_send(taken, true)
+                &&& are_rows_of(
+                    rows_of_workers(sent),
+                    taken.flatten_alt(),
+                    mapped_rows,
+                    mapped_rows,
+                    true,
+                )
+            };
+        assert(rows_of_workers(sent) =~= rows_of_items(taken.flatten_alt(), mapped_rows));
+        assert(chain.can_send(taken, true));
+    }
+}
+
+/// The same for a step that makes the values of `expressions` of each row: the chain sends the
+/// projection of what `chain` sends, and keeps its order.
+pub proof fn mapped_rows_are_projected<
+    F: FnMut(RecordBatch) -> UnaryResult<RecordBatch>,
+    FB: Fn() -> F,
+>(
+    mapped: RecordBatchOperatorSpec,
+    chain: RecordBatchOperatorSpec,
+    builder: FB,
+    types: Seq<Type>,
+    expressions: Seq<Expression>,
+    result_types: Seq<Type>,
+)
+    requires
+        sends_types(chain, types),
+        mapped.is_in_order() == chain.is_in_order(),
+        exists|functions: Seq<F>|
+            {
+                &&& #[trigger] are_built_by(functions, builder, chain.worker_count())
+                &&& adds_operator(
+                    mapped,
+                    chain,
+                    functions.map_values(|function: F| sends_results(function)),
+                )
+            },
+        forall|function: F| #[trigger]
+            builder.ensures((), function) ==> maps_batches(
+                function,
+                types,
+                evaluate_all(expressions),
+                result_types,
+            ),
+    ensures
+        mapped.worker_count() == chain.worker_count(),
+        sends_types(mapped, result_types),
+        sends_projected(mapped, chain, expressions),
+        forall|rows: Rows| #[trigger]
+            sends_exactly(chain, rows, types) ==> sends_exactly(
+                mapped,
+                project(rows, expressions),
+                result_types,
+            ),
+        forall|answers: Answers| #[trigger]
+            sends_in_order(chain, answers, types) ==> sends_in_order(
+                mapped,
+                project_in_order(answers, expressions),
+                result_types,
+            ),
+{
+    let map = evaluate_all(expressions);
+    let functions = choose|functions: Seq<F>|
+        {
+            &&& #[trigger] are_built_by(functions, builder, chain.worker_count())
+            &&& adds_operator(
+                mapped,
+                chain,
+                functions.map_values(|function: F| sends_results(function)),
+            )
+        };
+    batches_have_the_types(chain, types);
+    assert forall|w: int| 0 <= w < functions.len() implies maps_batches(
+        #[trigger] functions[w],
+        types,
+        map,
+        result_types,
+    ) by {
+        assert(builder.ensures((), functions[w]));
+    }
+    mapped_rows_are_sent(mapped, chain, builder, types, map, result_types);
     // The rows without an order.
     assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] mapped.can_send(sent, true) implies exists|
         taken: Seq<Seq<RecordBatch>>,
@@ -475,37 +668,16 @@ pub proof fn mapped_rows_are_projected<
             rows_of_workers(taken),
             expressions,
         ) by {
-        {
-            let taken = choose|taken: Seq<Seq<RecordBatch>>|
-                {
-                    &&& taken.len() == chain.worker_count()
-                    &&& #[trigger] chain.can_send(taken, true)
-                    &&& are_rows_of(
-                        rows_of_workers(sent),
-                        taken.flatten_alt(),
-                        mapped_rows,
-                        mapped_rows,
-                        true,
-                    )
-                };
-            let all = taken.flatten_alt();
-            let projected = |batch: RecordBatch| project(rows_in()(batch), expressions);
-            assert forall|i: int| 0 <= i < all.len() implies mapped_rows(#[trigger] all[i])
-                == projected(all[i]) by {
-                project_each(all[i].rows(), expressions);
-                assert(all[i].rows().map_values(map) =~= all[i].rows().map_values(
-                    |row: Row| evaluate_each(expressions, row),
-                ));
-            }
-            same_rows_of_each(all, mapped_rows, all, projected);
-            projecting_each_item_projects_all(all, rows_in(), expressions);
-            rows_of_workers_are_rows_of_batches(taken);
-            assert(rows_of_workers(sent) =~= rows_of_items(all, mapped_rows));
-            assert(chain.can_send(taken, true) && rows_of_workers(sent) == project(
-                rows_of_workers(taken),
-                expressions,
-            ));
-        }
+        let taken = choose|taken: Seq<Seq<RecordBatch>>| #[trigger]
+            chain.can_send(taken, true) && rows_of_workers(sent) == rows_of_items(
+                taken.flatten_alt(),
+                mapped_rows_in(map),
+            );
+        mapped_rows_of_batches_are_projected(taken, expressions);
+        assert(chain.can_send(taken, true) && rows_of_workers(sent) == project(
+            rows_of_workers(taken),
+            expressions,
+        ));
     }
     assert forall|rows: Rows| #[trigger] sends_exactly(chain, rows, types) implies sends_exactly(
         mapped,

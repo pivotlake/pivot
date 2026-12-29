@@ -1,0 +1,604 @@
+//! The selective scan as a step of a plan that is written with the kit: in place of the scan of
+//! a large table that the plan joins with small chains, a scan that only sends the rows whose
+//! keys those chains have.
+//!
+//! `select_rows_with_keys` takes the columns to read, as `kit_scan::scan_rows` does, and for
+//! each filter a chain with the keys and the column that has to hold one of them. The chains
+//! are run to their end before the table is read.
+//!
+//! The join after the scan needs the rows of such a chain too. So that they are read once:
+//! - share the chain: `kit_share::share_rows(chain, 2)` returns two readers of it,
+//! - give one reader to the scan as the chain with the keys, and the other one to the join,
+//! - put `kit_share::run_with_source` around the end of the whole plan, once for each chain
+//!   that is shared. The scan and the join both have to be a part of what it is given.
+//!
+//! The scan sends all columns that it reads, also those of the filters. What it promises is
+//! said against the plan's scan of the same columns: only rows are missing in which a filter
+//! column is equal to the key of no row of its chain (`sends_all_but`, with
+//! `has_key_of_no_row`). A join after it that has `filter column = key column` among its
+//! conditions loses nothing by that: `kit_lost_rows` has the lemmas, one for each step of the
+//! plan, and `equal_values_have_a_key` shows what they ask for. A plan that does not need a
+//! filter column after the scan leaves it out at the join.
+//!
+//! The first filter also leaves out whole row groups: those whose smallest and largest value in
+//! its column are outside the range of its keys are not read at all. So it should be the filter
+//! of the column that the table is stored by.
+
+use super::kit_lost_rows::{has_all_but, sends_all_but};
+use super::kit_rows::sends_exactly;
+use super::page_key_chains::{
+    KeyBatch, are_batches_of_chains, are_equal, is_equal_to_a_key, keys_in_column,
+    list_keys_of_chain, unite_key_chains,
+};
+use super::page_prune_row_groups::{KeyRange, leave_out_row_groups_without_keys};
+use super::page_requested_ranges::{ReadRange, plan_late_requests, read_requested_ranges};
+use super::page_select_requested::{
+    RowGroupShare, SelectRequestedRows, select_requested_rows_after, selecting_definitions,
+};
+use super::page_select_rows::{
+    AllowedKeys, KeySet, RowSelector, Selection, are_filters_of, is_allowed_key,
+};
+use arrow_array::RecordBatch;
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
+use parquet_engine::{ParquetTable, RowGroupFilter};
+use planner::types::Type;
+use sql_semantics::examples::scan_table::{
+    a_scan_is_a_projection, rows_with_columns, scanned_rows_are_from_the_table,
+};
+use sql_semantics::facts::arrivals::rows_of_workers_are_rows_of_batches;
+use sql_semantics::facts::properties::project_adds_a_row;
+use sql_semantics::pipeline::batch::{has_columns, pick_columns};
+use sql_semantics::pipeline::batch_chain::BatchOrder;
+use sql_semantics::pipeline::chain::{BoxedChain, Chain, sends_types, worker_count};
+use sql_semantics::pipeline::chain_after::{AllSent, can_be_all_sent, creates_after};
+use sql_semantics::pipeline::column_type::is_null_or_value;
+use sql_semantics::pipeline::column_value::{ColumnValue, is_null_or};
+use sql_semantics::pipeline::operator::{Taken, UnarySpec};
+use sql_semantics::query::{rows_of_workers, table_rows};
+use sql_semantics::scan::parquet_table::{Table, has_readable_columns, has_types, rows_have_their_types};
+use sql_semantics::scan::request_injector::RequestSender;
+use sql_semantics::scan::table_reads::Request;
+use sql_semantics::sql::expression::{CompareType, Expression, compare, evaluate};
+use sql_semantics::sql::operator::{evaluate_each, passes_all, project, read_columns};
+use sql_semantics::sql::value::{Row, Rows, Value};
+use std::sync::Arc;
+use vstd::multiset::Multiset;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+
+/// Whether a row of the scan is missing: one of its filter columns is equal to the key of no
+/// row of the chain of that filter. Filter `f` is on column `filter_columns[f]` of the row, and
+/// its keys are in column `key_columns[f]` of `key_rows[f]`.
+pub open spec fn has_key_of_no_row(
+    key_rows: Seq<Rows>,
+    key_columns: Seq<usize>,
+    filter_columns: Seq<usize>,
+) -> spec_fn(Row) -> bool {
+    |row: Row|
+        exists|f: int|
+            0 <= f < key_rows.len() && !is_equal_to_a_key(
+                row[filter_columns[f] as int],
+                #[trigger] key_rows[f],
+                key_columns[f] as int,
+            )
+}
+
+/// The numbers that each filter allows.
+pub open spec fn key_sets_of(key_rows: Seq<Rows>, key_columns: Seq<usize>) -> Seq<KeySet> {
+    Seq::new(key_rows.len(), |f: int| keys_in_column(key_rows[f], key_columns[f] as int))
+}
+
+/// All of `count` columns, in their order.
+pub open spec fn all_columns(count: nat) -> Seq<usize> {
+    Seq::new(count, |column: int| column as usize)
+}
+
+/// What the scan does: it reads `columns` of `table`, keeps the rows with a key of every
+/// chain, and sends all the columns.
+pub open spec fn selection_with_keys(
+    table: &ParquetTable,
+    columns: Seq<usize>,
+    filter_columns: Seq<usize>,
+    key_rows: Seq<Rows>,
+    key_columns: Seq<usize>,
+) -> Selection {
+    Selection {
+        table: *table,
+        columns,
+        column_types: pick_columns(table.column_types(), columns),
+        filter_columns,
+        key_sets: key_sets_of(key_rows, key_columns),
+        sent_columns: all_columns(columns.len()),
+    }
+}
+
+/// The rows of a scan that have a key of every chain.
+pub open spec fn rows_with_keys(
+    all: Rows,
+    key_rows: Seq<Rows>,
+    key_columns: Seq<usize>,
+    filter_columns: Seq<usize>,
+) -> Rows {
+    all.filter(|row: Row| !has_key_of_no_row(key_rows, key_columns, filter_columns)(row))
+}
+
+/// A value that is equal to what a row of a chain has in its key column has a key.
+pub proof fn equal_values_have_a_key(rows: Rows, column: int, row: Row, value: Value)
+    requires
+        rows.count(row) > 0,
+        are_equal(row[column], value),
+    ensures
+        is_equal_to_a_key(value, rows, column),
+{
+}
+
+/// Rows with `count` columns stay as they are if all the columns are read.
+proof fn reading_all_columns_changes_nothing(rows: Rows, count: nat)
+    requires
+        count <= usize::MAX,
+        forall|row: Row| #[trigger] rows.count(row) > 0 ==> row.len() == count,
+    ensures
+        project(rows, read_columns(all_columns(count))) == rows,
+    decreases rows.len(),
+{
+    let expressions = read_columns(all_columns(count));
+    if rows.len() == 0 {
+        assert(rows =~= Multiset::empty());
+        assert(project(Multiset::<Row>::empty(), expressions) == Multiset::<Row>::empty());
+    } else {
+        let row = rows.choose();
+        let others = rows.remove(row);
+        assert(rows =~= others.insert(row));
+        assert(rows.count(row) > 0);
+        assert forall|other: Row| #[trigger] others.count(other) > 0 implies other.len() == count by {
+            assert(rows.count(other) > 0);
+        }
+        reading_all_columns_changes_nothing(others, count);
+        project_adds_a_row(others, expressions, row);
+        assert(evaluate_each(expressions, row) =~= row);
+    }
+}
+
+/// What the scan sends, against the scan of the same columns that the plan has: the rows that
+/// have a key of every chain, so all rows but those.
+proof fn rows_with_keys_are_selected(
+    table: &ParquetTable,
+    columns: Seq<usize>,
+    filter_columns: Seq<usize>,
+    key_rows: Seq<Rows>,
+    key_columns: Seq<usize>,
+)
+    requires
+        columns.len() <= usize::MAX,
+        has_columns(table.column_types(), columns),
+        filter_columns.len() == key_rows.len() == key_columns.len(),
+        forall|f: int|
+            0 <= f < filter_columns.len() ==> {
+                &&& (#[trigger] filter_columns[f]) < columns.len()
+                &&& table.column_types()[columns[filter_columns[f] as int] as int] == Type::Int32
+            },
+    ensures
+        ({
+            let selection = selection_with_keys(table, columns, filter_columns, key_rows, key_columns);
+            let all = rows_with_columns(table.rows_by_row_group(), columns);
+            let selected = selection.selected_of(all);
+            &&& selected == rows_with_keys(all, key_rows, key_columns, filter_columns)
+            &&& has_all_but(selected, all, has_key_of_no_row(key_rows, key_columns, filter_columns))
+        }),
+{
+    let selection = selection_with_keys(table, columns, filter_columns, key_rows, key_columns);
+    let groups = table.rows_by_row_group();
+    let all = rows_with_columns(groups, columns);
+    let passes = selection.passes();
+    let is_lost = has_key_of_no_row(key_rows, key_columns, filter_columns);
+    let has_keys = |row: Row| !is_lost(row);
+    rows_have_their_types(table);
+    assert forall|row: Row| #[trigger] all.count(row) > 0 implies row.len() == columns.len() && passes(
+        row,
+    ) == has_keys(row) by {
+        scanned_rows_are_from_the_table(groups, columns, row);
+        let (row_group, i) = choose|row_group: int, i: int|
+            0 <= row_group < groups.len() && 0 <= i < groups[row_group].len() && row
+                == pick_columns(#[trigger] groups[row_group][i], columns);
+        let source = groups[row_group][i];
+        assert(has_types(source, table.column_types()));
+        assert forall|f: int| 0 <= f < key_rows.len() implies is_allowed_key(
+            selection.key_sets[f],
+            row[filter_columns[f] as int],
+        ) == is_equal_to_a_key(
+            row[filter_columns[f] as int],
+            #[trigger] key_rows[f],
+            key_columns[f] as int,
+        ) by {
+            let place = filter_columns[f];
+            let column = columns[place as int] as int;
+            let value = row[place as int];
+            assert(value == source[column]);
+            assert(is_null_or_value(source, column, table.column_types()[column]));
+            assert(is_null_or::<i32>(source, column));
+            if value == Value::Null {
+                assert forall|other: Row| !are_equal(other[key_columns[f] as int], value) by {}
+            }
+        }
+        if passes(row) {
+            assert forall|f: int| 0 <= f < key_rows.len() implies is_equal_to_a_key(
+                row[filter_columns[f] as int],
+                #[trigger] key_rows[f],
+                key_columns[f] as int,
+            ) by {
+                assert(is_allowed_key(selection.key_sets[f], row[filter_columns[f] as int]));
+            }
+        }
+    }
+    let passing = all.filter(passes);
+    assert(passing =~= all.filter(has_keys));
+    assert forall|row: Row| #[trigger] passing.count(row) > 0 implies row.len() == columns.len() by {
+        assert(all.count(row) > 0);
+    }
+    reading_all_columns_changes_nothing(passing, columns.len());
+    assert forall|row: Row| all.count(row) > passing.count(row) implies is_lost(row) by {
+        assert(!passes(row));
+        assert(!has_keys(row));
+    }
+}
+
+/// A copy of a list of numbers, for the closure of each worker to keep.
+fn copy_numbers(numbers: &Vec<usize>) -> (copy: Vec<usize>)
+    ensures
+        copy@ == numbers@,
+{
+    let mut copy: Vec<usize> = Vec::with_capacity(numbers.len());
+    for i in 0..numbers.len()
+        invariant
+            copy.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] copy[j] == numbers[j],
+    {
+        copy.push(numbers[i]);
+    }
+    assert(copy@ =~= numbers@);
+    copy
+}
+
+/// A copy of a list of types, for the closure of each worker to keep.
+fn copy_types(types: &Vec<Type>) -> (copy: Vec<Type>)
+    ensures
+        copy@ == types@,
+{
+    let mut copy: Vec<Type> = Vec::with_capacity(types.len());
+    for i in 0..types.len()
+        invariant
+            copy.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] copy[j] == types[j],
+    {
+        copy.push(types[i].clone());
+    }
+    assert(copy@ =~= types@);
+    copy
+}
+
+/// What one worker needs to start selecting rows once the keys are there.
+struct SelectorParts {
+    key_columns: Vec<usize>,
+    filter_columns: Vec<usize>,
+    column_types: Vec<Type>,
+    /// Where the range of the keys of the first filter is published, for `pruning` to read.
+    range: KeyRange,
+    pruning: Option<RowGroupFilter>,
+    share: RowGroupShare,
+}
+
+impl SelectorParts {
+    spec fn are_for(
+        self,
+        selection: Selection,
+        key_rows: Seq<Rows>,
+        key_types: Seq<Seq<Type>>,
+    ) -> bool {
+        &&& selection.is_valid()
+        &&& selection.can_prune_with(self.pruning)
+        &&& self.share.is_for(selection)
+        &&& self.range.is_of(selection.key_sets[0])
+        &&& self.filter_columns@ == selection.filter_columns
+        &&& self.column_types@ == selection.column_types
+        &&& selection.sent_columns == all_columns(self.column_types.len() as nat)
+        &&& selection.key_sets == key_sets_of(key_rows, self.key_columns@)
+        &&& self.key_columns.len() == key_rows.len() == key_types.len()
+        &&& forall|f: int|
+            0 <= f < self.key_columns.len() ==> {
+                &&& (#[trigger] self.key_columns[f]) < key_types[f].len()
+                &&& key_types[f][self.key_columns[f] as int] == Type::Int32
+            }
+    }
+
+    /// The operator of one worker: it makes the flags of the keys of each chain, publishes the
+    /// range of the first, and asks for the row groups of the worker that can hold a key of
+    /// that range. If it cannot make the flags, the operator fails when it gets rows to read.
+    fn create_operator(
+        self,
+        keys: AllSent<KeyBatch>,
+        Ghost(selection): Ghost<Selection>,
+        Ghost(key_rows): Ghost<Seq<Rows>>,
+        Ghost(key_types): Ghost<Seq<Seq<Type>>>,
+    ) -> (operator: SelectRequestedRows)
+        requires
+            self.are_for(selection, key_rows, key_types),
+            are_batches_of_chains(keys@, key_rows, key_types),
+        ensures
+            operator.invariant(),
+            operator.definition() == self.share.definition(selection),
+            operator.history() == Seq::<Taken<ReadRange, RecordBatch>>::empty(),
+    {
+        let mut filters: Vec<AllowedKeys> = Vec::new();
+        let mut f: usize = 0;
+        while f < self.key_columns.len()
+            invariant
+                self.are_for(selection, key_rows, key_types),
+                are_batches_of_chains(keys@, key_rows, key_types),
+                f <= self.key_columns.len(),
+                filters.len() == f,
+                forall|g: int| 0 <= g < f ==> (#[trigger] filters[g]).are_keys(selection.key_sets[g]),
+            decreases self.key_columns.len() - f,
+        {
+            let listed = list_keys_of_chain(
+                keys.as_slice(),
+                f,
+                self.key_columns[f],
+                Ghost(key_rows),
+                Ghost(key_types),
+            );
+            match listed {
+                Ok(allowed) => {
+                    filters.push(allowed);
+                },
+                Err(message) => {
+                    return SelectRequestedRows::create_failing(
+                        message,
+                        self.share,
+                        Ghost(selection),
+                    );
+                },
+            }
+            f += 1;
+        }
+        match self.range.publish(&filters[0], Ghost(selection.key_sets[0])) {
+            Ok(_) => {},
+            Err(_) => {
+                return SelectRequestedRows::create_failing(
+                    "the range of the keys could not be published",
+                    self.share,
+                    Ghost(selection),
+                );
+            },
+        }
+        let mut sent_columns: Vec<usize> = Vec::with_capacity(self.column_types.len());
+        for column in 0..self.column_types.len()
+            invariant
+                sent_columns.len() == column,
+                forall|other: int| 0 <= other < column ==> #[trigger] sent_columns[other] == other,
+        {
+            sent_columns.push(column);
+        }
+        assert(sent_columns@ =~= selection.sent_columns);
+        assert(are_filters_of(filters@, selection.key_sets));
+        // Only row groups that the filter keeps are asked for, so the selector needs none.
+        let selector = RowSelector::create(
+            filters,
+            self.filter_columns,
+            sent_columns,
+            self.column_types,
+            None,
+            Ghost(selection),
+        );
+        SelectRequestedRows::create(selector, self.pruning, self.share, Ghost(selection))
+    }
+}
+
+/// The closure that creates the operator of one worker.
+fn create_with_keys(
+    parts: SelectorParts,
+    Ghost(selection): Ghost<Selection>,
+    Ghost(key_rows): Ghost<Seq<Rows>>,
+    Ghost(key_types): Ghost<Seq<Seq<Type>>>,
+) -> (create: impl FnOnce(AllSent<KeyBatch>) -> SelectRequestedRows)
+    requires
+        parts.are_for(selection, key_rows, key_types),
+    ensures
+        forall|keys: AllSent<KeyBatch>|
+            are_batches_of_chains(keys@, key_rows, key_types) ==> #[trigger] creates_after(
+                create,
+                keys,
+                parts.share.definition(selection),
+            ),
+{
+    move |keys: AllSent<KeyBatch>| -> (operator: SelectRequestedRows)
+        requires
+            are_batches_of_chains(keys@, key_rows, key_types),
+        ensures
+            operator.invariant(),
+            operator.definition() == parts.share.definition(selection),
+            operator.history() == Seq::<Taken<ReadRange, RecordBatch>>::empty(),
+        { parts.create_operator(keys, Ghost(selection), Ghost(key_rows), Ghost(key_types)) }
+}
+
+/// In place of `scan_rows(dispatcher, table, columns)` where the plan joins the rows with
+/// small chains: the rows that have a key of every chain. Chain `f` sends `key_rows[f]`, with
+/// its keys in column `key_columns[f]`; a row is sent if, for every `f`, its column
+/// `filter_columns[f]` (a place in `columns`) is equal to the key of one of them. The chains run
+/// to their end before the table is read.
+pub fn select_rows_with_keys(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    columns: Vec<usize>,
+    types: &Vec<Type>,
+    key_chains: Vec<RecordBatchOperatorSpec>,
+    key_columns: Vec<usize>,
+    filter_columns: Vec<usize>,
+    Ghost(key_rows): Ghost<Seq<Rows>>,
+    Ghost(key_types): Ghost<Seq<Seq<Type>>>,
+) -> (chain: RecordBatchOperatorSpec)
+    requires
+        columns.len() > 0,
+        has_readable_columns(table.column_types(), columns@),
+        types@ == pick_columns(table.column_types(), columns@),
+        0 < key_chains.len() == key_rows.len() == key_types.len(),
+        key_columns.len() == key_chains.len(),
+        filter_columns.len() == key_chains.len(),
+        forall|f: int|
+            0 <= f < key_chains.len() ==> {
+                &&& (#[trigger] key_chains[f]).worker_count() == worker_count(*dispatcher)
+                &&& sends_exactly(key_chains[f], key_rows[f], key_types[f])
+                &&& key_columns[f] < key_types[f].len()
+                &&& key_types[f][key_columns[f] as int] == Type::Int32
+                &&& filter_columns[f] < columns.len()
+                &&& types[filter_columns[f] as int] == Type::Int32
+            },
+    ensures
+        chain.worker_count() == worker_count(*dispatcher),
+        !chain.is_in_order(),
+        sends_all_but(
+            chain,
+            project(table_rows(table.rows_by_row_group()), read_columns(columns@)),
+            has_key_of_no_row(key_rows, key_columns@, filter_columns@),
+            types@,
+        ),
+        sends_exactly(
+            chain,
+            rows_with_keys(
+                project(table_rows(table.rows_by_row_group()), read_columns(columns@)),
+                key_rows,
+                key_columns@,
+                filter_columns@,
+            ),
+            types@,
+        ),
+{
+    let ghost read = columns@;
+    let ghost selection = selection_with_keys(
+        &**table,
+        read,
+        filter_columns@,
+        key_rows,
+        key_columns@,
+    );
+    proof {
+        assert forall|f: int| 0 <= f < key_columns.len() implies {
+            &&& (#[trigger] key_columns[f]) < key_types[f].len()
+            &&& key_types[f][key_columns[f] as int] == Type::Int32
+        } by {
+            assert(key_chains[f].worker_count() == worker_count(*dispatcher));
+        }
+        assert forall|f: int| 0 <= f < filter_columns.len() implies {
+            &&& (#[trigger] filter_columns[f]) < columns.len()
+            &&& types[filter_columns[f] as int] == Type::Int32
+        } by {
+            assert(key_chains[f].worker_count() == worker_count(*dispatcher));
+        }
+        assert(selection.sent_types() =~= types@);
+        assert(selection.is_valid());
+    }
+    let keys = unite_key_chains(key_chains, Ghost(key_rows), Ghost(key_types));
+    let first_column = columns[filter_columns[0]];
+    let worker_count = dispatcher.worker_count();
+    let (ranges, senders, Ghost(requests)) = read_requested_ranges(
+        dispatcher,
+        table,
+        copy_numbers(&columns),
+    );
+    let ghost all_senders = senders@;
+    let ghost definitions = selecting_definitions(selection, requests);
+    let mut create = Vec::new();
+    for sender in iter: senders
+        invariant
+            iter.seq() == all_senders,
+            all_senders.len() == worker_count == requests.len(),
+            create.len() == iter.index(),
+            definitions == selecting_definitions(selection, requests),
+            selection == selection_with_keys(
+                &**table,
+                read,
+                filter_columns@,
+                key_rows,
+                key_columns@,
+            ),
+            selection.is_valid(),
+            read == columns@,
+            columns.len() > 0,
+            has_readable_columns(table.column_types(), read),
+            types@ == selection.column_types,
+            first_column == columns[filter_columns[0] as int],
+            first_column < table.column_types().len(),
+            table.column_types()[first_column as int] == Type::Int32,
+            key_columns.len() == key_rows.len() == key_types.len(),
+            forall|f: int|
+                0 <= f < key_columns.len() ==> {
+                    &&& (#[trigger] key_columns[f]) < key_types[f].len()
+                    &&& key_types[f][key_columns[f] as int] == Type::Int32
+                },
+            forall|w: int|
+                0 <= w < all_senders.len() ==> {
+                    let sender = #[trigger] all_senders[w];
+                    &&& sender.plan() == plan_late_requests(**table, read)
+                    &&& sender.requests() == requests[w]
+                    &&& sender.sent() == Seq::<Request>::empty()
+                    &&& !sender.closed()
+                },
+            forall|all_keys: AllSent<KeyBatch>, w: int|
+                are_batches_of_chains(all_keys@, key_rows, key_types) && 0 <= w < create.len()
+                    ==> #[trigger] creates_after(create[w], all_keys, definitions[w]),
+    {
+        let worker = create.len();
+        let range = KeyRange::create(Ghost(selection.key_sets[0]));
+        let pruning = leave_out_row_groups_without_keys(
+            table,
+            first_column,
+            &range,
+            Ghost(selection.key_sets[0]),
+        );
+        let share = RowGroupShare {
+            sender,
+            table: table.clone(),
+            columns: copy_numbers(&columns),
+            worker,
+            worker_count,
+        };
+        let parts = SelectorParts {
+            key_columns: copy_numbers(&key_columns),
+            filter_columns: copy_numbers(&filter_columns),
+            column_types: copy_types(types),
+            range,
+            pruning,
+            share,
+        };
+        proof {
+            assert(share.definition(selection) == definitions[worker as int]);
+        }
+        create.push(create_with_keys(parts, Ghost(selection), Ghost(key_rows), Ghost(key_types)));
+    }
+    let rows = select_requested_rows_after(
+        dispatcher,
+        table,
+        ranges,
+        keys,
+        create,
+        Ghost(selection),
+        Ghost(requests),
+    );
+    let chain = RecordBatchOperatorSpec::from_spec(rows);
+    proof {
+        let groups = table.rows_by_row_group();
+        let all = project(table_rows(groups), read_columns(read));
+        a_scan_is_a_projection(groups, read);
+        rows_with_keys_are_selected(&**table, read, filter_columns@, key_rows, key_columns@);
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            chain.can_send(sent, true) implies rows_of_workers(sent) == selection.selected_of(all) by {
+            assert(rows.can_send(sent, true));
+            rows_of_workers_are_rows_of_batches(sent);
+        }
+    }
+    chain
+}
+
+} // verus!

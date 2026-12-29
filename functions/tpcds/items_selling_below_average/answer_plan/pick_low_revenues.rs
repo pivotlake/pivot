@@ -1,10 +1,12 @@
 //! The operator that sums up the prices of the sales of the stores of one worker, for each store
 //! and item, and that sends the low revenues once all sales are there: for each store, the
-//! average of its revenues is computed from the sales of one scan, and the revenues of the sales
-//! of the other scan that are at most a part of that average are sent.
+//! average of its revenues is computed, and the revenues that are at most a part of that average
+//! are sent. The plan reads the sales twice, once for the revenues and once for the averages;
+//! here both are read from the same sums, which is right if the two readings have the same
+//! sales. The operator fails if it is told that they do not.
 
 use super::plan_parts::{averages, low_revenues, low_revenues_of, revenues};
-use super::price_chunks::{PriceChunk, are_entries_of, rows_if_kind, rows_of_kind};
+use super::price_chunks::{PriceChunk, are_entries_of, rows_in_chunk};
 use super::price_sums::{
     HAS_PRICES, NO_SALES, PriceSums, are_keys_of_slots, group_of_slot, is_row_of_store,
     is_slot_of, item_of_slot, key_of_slot, revenue_of, the_next_slot_has_a_new_key,
@@ -50,45 +52,26 @@ pub open spec fn low_revenue_types() -> Seq<Type> {
     seq![Type::Int32, Type::Decimal { precision: 38, scale: 2 }, Type::Int32]
 }
 
-/// The sums of the sales of one store.
-pub struct StoreSums {
-    /// Of the sales whose revenues are compared with the average.
-    pub compared: WaitingSums,
-    /// Of the sales that the average is computed of.
-    pub averaged: WaitingSums,
-}
-
-impl StoreSums {
-    /// Whether every sale was added to the sums.
-    pub open spec fn has_all_added(&self) -> bool {
-        self.compared.has_all_added() && self.averaged.has_all_added()
-    }
-}
-
-pub open spec fn rows_compared() -> spec_fn(StoreSums) -> Rows {
-    |sums: StoreSums| sums.compared.rows()
-}
-
-pub open spec fn rows_averaged() -> spec_fn(StoreSums) -> Rows {
-    |sums: StoreSums| sums.averaged.rows()
+/// The sales of one store.
+pub open spec fn rows_of_store() -> spec_fn(WaitingSums) -> Rows {
+    |sums: WaitingSums| sums.rows()
 }
 
 /// Whether the sums at each place are of sales of the store with that key.
-pub open spec fn are_stores(stores: Seq<StoreSums>) -> bool {
+pub open spec fn are_stores(stores: Seq<WaitingSums>) -> bool {
     &&& stores.len() <= MAX_STORES
-    &&& forall|s: int|
-        0 <= s < stores.len() ==> (#[trigger] stores[s]).compared.is_right(s)
-            && stores[s].averaged.is_right(s)
+    &&& forall|s: int| 0 <= s < stores.len() ==> (#[trigger] stores[s]).is_right(s)
 }
 
-/// The low revenues of the sales of one store.
-pub open spec fn low_revenues_of_store(factor: Value) -> spec_fn(StoreSums) -> Rows {
-    |sums: StoreSums| low_revenues_of(sums.compared.rows(), sums.averaged.rows(), factor)
+/// The low revenues of the sales of one store, compared with the average of the same sales.
+pub open spec fn low_revenues_of_store(factor: Value) -> spec_fn(WaitingSums) -> Rows {
+    |sums: WaitingSums| low_revenues_of(sums.rows(), sums.rows(), factor)
 }
 
 /// Once all sales are there, it sends the low revenues of the sales that it took in, where
-/// those of the one scan are compared with the averages of those of the other.
-pub open spec fn picks_low_revenues(factor: Value, worker_count: int) -> OperatorDefinition<
+/// their revenues are compared with the averages of the same sales. It never finishes if
+/// `can_finish` is false.
+pub open spec fn picks_low_revenues(factor: Value, worker_count: int, can_finish: bool) -> OperatorDefinition<
     PriceChunk,
     RecordBatch,
 > {
@@ -97,13 +80,13 @@ pub open spec fn picks_low_revenues(factor: Value, worker_count: int) -> Operato
         allows: |history: Seq<Taken<PriceChunk, RecordBatch>>, is_finished: bool|
             {
                 let sent = items_sent(history);
-                let taken = items_taken(history);
+                let taken = rows_of_items(items_taken(history), rows_in_chunk());
                 &&& forall|i: int|
                     0 <= i < sent.len() ==> (#[trigger] sent[i]).column_types()
                         == low_revenue_types()
-                &&& is_finished ==> all_rows(sent).to_multiset() == low_revenues_of(
-                    rows_of_items(taken, rows_of_kind(false)),
-                    rows_of_items(taken, rows_of_kind(true)),
+                &&& is_finished ==> can_finish && all_rows(sent).to_multiset() == low_revenues_of(
+                    taken,
+                    taken,
                     factor,
                 )
             },
@@ -111,25 +94,21 @@ pub open spec fn picks_low_revenues(factor: Value, worker_count: int) -> Operato
 }
 
 /// One more store without sales adds nothing.
-proof fn a_store_without_sales_adds_nothing(stores: Seq<StoreSums>, sums: StoreSums)
+proof fn a_store_without_sales_adds_nothing(stores: Seq<WaitingSums>, sums: WaitingSums)
     requires
-        sums.compared.rows() == Multiset::<Row>::empty(),
-        sums.averaged.rows() == Multiset::<Row>::empty(),
+        sums.rows() == Multiset::<Row>::empty(),
     ensures
-        rows_of_items(stores.push(sums), rows_compared()) == rows_of_items(stores, rows_compared()),
-        rows_of_items(stores.push(sums), rows_averaged()) == rows_of_items(stores, rows_averaged()),
+        rows_of_items(stores.push(sums), rows_of_store()) == rows_of_items(stores, rows_of_store()),
 {
     assert(stores.push(sums).drop_last() =~= stores);
-    let compared = rows_of_items(stores, rows_compared());
-    let averaged = rows_of_items(stores, rows_averaged());
-    assert(compared.add(Multiset::<Row>::empty()) =~= compared);
-    assert(averaged.add(Multiset::<Row>::empty()) =~= averaged);
+    let sold = rows_of_items(stores, rows_of_store());
+    assert(sold.add(Multiset::<Row>::empty()) =~= sold);
 }
 
 /// Takes in the sales of a chunk for the sums of their store. Fails with what is wrong if the key
 /// of the store or of an item is too large, or if a sum gets too large.
 fn add_chunk(
-    stores: &mut Vec<StoreSums>,
+    stores: &mut Vec<WaitingSums>,
     parts: &mut Vec<PartEntries>,
     chunk: PriceChunk,
     Ghost(worker_count): Ghost<int>,
@@ -143,18 +122,13 @@ fn add_chunk(
             &&& are_stores(final(stores)@)
             &&& are_empty_parts(final(parts)@)
             &&& final(stores)@.len() > 0
-            &&& rows_of_items(final(stores)@, rows_compared()) == rows_of_items(
+            &&& rows_of_items(final(stores)@, rows_of_store()) == rows_of_items(
                 old(stores)@,
-                rows_compared(),
-            ).add(rows_if_kind(chunk, false))
-            &&& rows_of_items(final(stores)@, rows_averaged()) == rows_of_items(
-                old(stores)@,
-                rows_averaged(),
-            ).add(rows_if_kind(chunk, true))
+                rows_of_store(),
+            ).add(chunk.rows@.to_multiset())
         },
 {
     let ghost given = stores@;
-    let ghost nothing = Multiset::<Row>::empty();
     let store = chunk.store as usize;
     if store >= MAX_STORES {
         return Err("the key of a store is too large for its sums");
@@ -163,18 +137,16 @@ fn add_chunk(
         invariant
             store < MAX_STORES,
             are_stores(stores@),
-            rows_of_items(stores@, rows_compared()) == rows_of_items(given, rows_compared()),
-            rows_of_items(stores@, rows_averaged()) == rows_of_items(given, rows_averaged()),
+            rows_of_items(stores@, rows_of_store()) == rows_of_items(given, rows_of_store()),
         decreases store + 1 - stores.len(),
     {
         let ghost earlier = stores@;
-        let sums = StoreSums { compared: WaitingSums::new(), averaged: WaitingSums::new() };
+        let sums = WaitingSums::new();
         proof {
             a_store_without_sales_adds_nothing(earlier, sums);
         }
         stores.push(sums);
-        assert forall|s: int| 0 <= s < stores.len() implies (#[trigger] stores[s]).compared.is_right(s)
-            && stores[s].averaged.is_right(s) by {
+        assert forall|s: int| 0 <= s < stores.len() implies (#[trigger] stores[s]).is_right(s) by {
             if s < earlier.len() {
                 assert(stores[s] == earlier[s]);
             }
@@ -182,38 +154,13 @@ fn add_chunk(
     }
     let ghost before = stores@;
     let ghost more = chunk.rows@.to_multiset();
-    let is_for_averages = chunk.is_for_averages;
-    assert(before[store as int].compared.is_right(store as int));
-    assert(before[store as int].averaged.is_right(store as int));
-    if is_for_averages {
-        stores[store].averaged.add_chunk(chunk, parts, Ghost(store as int))?;
-    } else {
-        stores[store].compared.add_chunk(chunk, parts, Ghost(store as int))?;
-    }
+    assert(before[store as int].is_right(store as int));
+    stores[store].add_chunk(chunk, parts, Ghost(store as int))?;
     proof {
         let after = stores@;
         assert(after =~= before.update(store as int, after[store as int]));
-        let (compared, averaged) = (
-            rows_of_items(before, rows_compared()),
-            rows_of_items(before, rows_averaged()),
-        );
-        if is_for_averages {
-            one_item_gets_more(before, after, store as int, rows_averaged(), more);
-            assert(rows_compared()(after[store as int]) =~= rows_compared()(
-                before[store as int],
-            ).add(nothing));
-            one_item_gets_more(before, after, store as int, rows_compared(), nothing);
-            assert(compared.add(nothing) =~= compared);
-        } else {
-            one_item_gets_more(before, after, store as int, rows_compared(), more);
-            assert(rows_averaged()(after[store as int]) =~= rows_averaged()(
-                before[store as int],
-            ).add(nothing));
-            one_item_gets_more(before, after, store as int, rows_averaged(), nothing);
-            assert(averaged.add(nothing) =~= averaged);
-        }
-        assert forall|s: int| 0 <= s < after.len() implies (#[trigger] after[s]).compared.is_right(s)
-            && after[s].averaged.is_right(s) by {
+        one_item_gets_more(before, after, store as int, rows_of_store(), more);
+        assert forall|s: int| 0 <= s < after.len() implies (#[trigger] after[s]).is_right(s) by {
             if s != store {
                 assert(after[s] == before[s]);
             }
@@ -403,9 +350,10 @@ impl Output {
     }
 }
 
-/// Writes the low revenues of the sales of one store.
+/// Writes the low revenues of the sales of one store: the revenues of its items that are at most
+/// a part of their average.
 fn write_low_revenues(
-    sums: &StoreSums,
+    waiting_sums: &WaitingSums,
     store: usize,
     factor: f64,
     output: &mut Output,
@@ -415,9 +363,8 @@ fn write_low_revenues(
 ) -> (result: UnaryResult<()>)
     requires
         store < MAX_STORES,
-        sums.compared.is_right(store as int),
-        sums.averaged.is_right(store as int),
-        sums.has_all_added(),
+        waiting_sums.is_right(store as int),
+        waiting_sums.has_all_added(),
         old(output).is_right(),
         old(sender).sent() == sent_before + old(output).batches@,
     ensures
@@ -425,29 +372,27 @@ fn write_low_revenues(
             &&& final(output).is_right()
             &&& final(sender).sent() == sent_before + final(output).batches@
             &&& final(output).rows() == old(output).rows().add(
-                low_revenues_of(sums.compared.rows(), sums.averaged.rows(), Value::Float(factor)),
+                low_revenues_of(waiting_sums.rows(), waiting_sums.rows(), Value::Float(factor)),
             )
         },
 {
-    let compared = &sums.compared.sums;
-    let ghost sold = compared.rows@;
-    let ghost sold_again = sums.averaged.sums.rows@;
+    let sums = &waiting_sums.sums;
+    let ghost sold = sums.rows@;
     proof {
-        sums.compared.nothing_waits();
-        sums.averaged.nothing_waits();
+        waiting_sums.nothing_waits();
     }
     let ghost factor_value = Value::Float(factor);
     let ghost store_key = store as int;
     let ghost given = output.rows();
     let ghost nothing = Multiset::<Row>::empty();
-    let counts = match count_revenues(&sums.averaged.sums, Ghost(store_key)) {
+    let counts = match count_revenues(sums, Ghost(store_key)) {
         Ok(counts) => counts,
         Err(message) => {
             return Err(create_error(message));
         },
     };
     proof {
-        the_store_has_one_average(sold_again, store_key, counts);
+        the_store_has_one_average(sold, store_key, counts);
     }
     if counts.rows == 0 {
         proof {
@@ -463,16 +408,16 @@ fn write_low_revenues(
     let ghost average = average_value(counts);
     let ghost average_row = seq![Value::Integer(store_key), average];
     let ghost low_of = low_rows(sold, average_row, factor_value);
-    let slot_count = compared.states.len();
+    let slot_count = sums.states.len();
     let ghost mut keys = Seq::<Row>::empty();
     proof {
         assert(given.add(nothing) =~= given);
     }
     for i in 0..slot_count
         invariant
-            slot_count == compared.states@.len(),
-            compared.is_right(store_key),
-            sold == compared.rows@,
+            slot_count == sums.states@.len(),
+            sums.is_right(store_key),
+            sold == sums.rows@,
             store < MAX_STORES,
             store_key == store,
             factor_value == Value::Float(factor),
@@ -484,15 +429,15 @@ fn write_low_revenues(
             low_of == low_rows(sold, average_row, factor_value),
             output.is_right(),
             sender.sent() == sent_before + output.batches@,
-            are_keys_of_slots(keys, compared.states@, store_key, i as int),
+            are_keys_of_slots(keys, sums.states@, store_key, i as int),
             output.rows() == given.add(rows_of_items(keys, low_of)),
     {
-        let state = compared.states[i];
+        let state = sums.states[i];
         proof {
-            the_next_slot_has_a_new_key(keys, compared.states@, store_key, i as int);
+            the_next_slot_has_a_new_key(keys, sums.states@, store_key, i as int);
         }
         if state != NO_SALES {
-            let total = compared.totals[i];
+            let total = sums.totals[i];
             let ghost key = key_of_slot(store_key, i as int);
             let ghost written = rows_of_items(keys, low_of);
             proof {
@@ -531,39 +476,34 @@ fn write_low_revenues(
         }
     }
     proof {
-        compared.slots_with_sales_are_the_groups(store_key, keys);
+        sums.slots_with_sales_are_the_groups(store_key, keys);
         low_revenues_are_rows_of_keys(sold, keys, average_row, factor_value);
     }
     Ok(())
 }
 
 /// The sales of the stores are in classes by the key of their store.
-proof fn low_revenues_of_stores_add_up(stores: Seq<StoreSums>, factor: Value)
+proof fn low_revenues_of_stores_add_up(stores: Seq<WaitingSums>, factor: Value)
     requires
         are_stores(stores),
         forall|s: int| 0 <= s < stores.len() ==> (#[trigger] stores[s]).has_all_added(),
     ensures
         rows_of_items(stores, low_revenues_of_store(factor)) == low_revenues_of(
-            rows_of_items(stores, rows_compared()),
-            rows_of_items(stores, rows_averaged()),
+            rows_of_items(stores, rows_of_store()),
+            rows_of_items(stores, rows_of_store()),
             factor,
         ),
 {
     let class_of = |store: Value| store->Integer_0;
-    let (first_of, second_of) = (rows_compared(), rows_averaged());
+    let (first_of, second_of) = (rows_of_store(), rows_of_store());
     assert forall|p: int|
         #![trigger stores[p]]
         0 <= p < stores.len() implies are_of_class(first_of(stores[p]), class_of, p)
         && are_of_class(second_of(stores[p]), class_of, p) by {
-        assert(stores[p].compared.is_right(p) && stores[p].averaged.is_right(p));
+        assert(stores[p].is_right(p));
         assert(stores[p].has_all_added());
-        stores[p].compared.nothing_waits();
-        stores[p].averaged.nothing_waits();
+        stores[p].nothing_waits();
         assert forall|row: Row| #[trigger] first_of(stores[p]).count(row) > 0 implies row[0]
-            == Value::Integer(p) by {
-            assert(is_row_of_store(row, p));
-        }
-        assert forall|row: Row| #[trigger] second_of(stores[p]).count(row) > 0 implies row[0]
             == Value::Integer(p) by {
             assert(is_row_of_store(row, p));
         }
@@ -573,12 +513,12 @@ proof fn low_revenues_of_stores_add_up(stores: Seq<StoreSums>, factor: Value)
         stores,
         low_revenues_of_store(factor),
         stores,
-        |part: StoreSums| low_revenues_of(first_of(part), second_of(part), factor),
+        |part: WaitingSums| low_revenues_of(first_of(part), second_of(part), factor),
     );
 }
 
 /// The low revenues of one more store.
-proof fn rows_of_one_more_store(stores: Seq<StoreSums>, s: int, factor: Value)
+proof fn rows_of_one_more_store(stores: Seq<WaitingSums>, s: int, factor: Value)
     requires
         0 <= s < stores.len(),
     ensures
@@ -592,7 +532,7 @@ proof fn rows_of_one_more_store(stores: Seq<StoreSums>, s: int, factor: Value)
 }
 
 /// Adds the sales of all chunks that wait to the sums of their stores.
-fn add_all_waiting(stores: &mut Vec<StoreSums>, parts: &mut Vec<PartEntries>) -> (result: Result<
+fn add_all_waiting(stores: &mut Vec<WaitingSums>, parts: &mut Vec<PartEntries>) -> (result: Result<
     (),
     &'static str,
 >)
@@ -605,13 +545,9 @@ fn add_all_waiting(stores: &mut Vec<StoreSums>, parts: &mut Vec<PartEntries>) ->
             &&& final(stores)@.len() == old(stores)@.len()
             &&& forall|s: int|
                 0 <= s < final(stores)@.len() ==> (#[trigger] final(stores)@[s]).has_all_added()
-            &&& rows_of_items(final(stores)@, rows_compared()) == rows_of_items(
+            &&& rows_of_items(final(stores)@, rows_of_store()) == rows_of_items(
                 old(stores)@,
-                rows_compared(),
-            )
-            &&& rows_of_items(final(stores)@, rows_averaged()) == rows_of_items(
-                old(stores)@,
-                rows_averaged(),
+                rows_of_store(),
             )
         },
 {
@@ -624,29 +560,24 @@ fn add_all_waiting(stores: &mut Vec<StoreSums>, parts: &mut Vec<PartEntries>) ->
             are_stores(stores@),
             are_empty_parts(parts@),
             forall|s: int|
-                0 <= s < store_count ==> rows_compared()(#[trigger] stores@[s]) == rows_compared()(
+                0 <= s < store_count ==> rows_of_store()(#[trigger] stores@[s]) == rows_of_store()(
                     given[s],
-                ) && rows_averaged()(stores@[s]) == rows_averaged()(given[s]),
+                ),
             forall|s: int| 0 <= s < store ==> (#[trigger] stores@[s]).has_all_added(),
     {
         let ghost before = stores@;
-        assert(before[store as int].compared.is_right(store as int));
-        assert(before[store as int].averaged.is_right(store as int));
-        stores[store].compared.add_waiting(parts, Ghost(store as int))?;
-        stores[store].averaged.add_waiting(parts, Ghost(store as int))?;
+        assert(before[store as int].is_right(store as int));
+        stores[store].add_waiting(parts, Ghost(store as int))?;
         proof {
             let after = stores@;
             assert(after =~= before.update(store as int, after[store as int]));
-            assert forall|s: int| 0 <= s < after.len() implies (#[trigger] after[s]).compared.is_right(s)
-                && after[s].averaged.is_right(s) by {
+            assert forall|s: int| 0 <= s < after.len() implies (#[trigger] after[s]).is_right(s) by {
                 if s != store {
                     assert(after[s] == before[s]);
                 }
             }
-            assert forall|s: int| 0 <= s < store_count implies rows_compared()(#[trigger] after[s])
-                == rows_compared()(given[s]) && rows_averaged()(after[s]) == rows_averaged()(
-                given[s],
-            ) by {
+            assert forall|s: int| 0 <= s < store_count implies rows_of_store()(#[trigger] after[s])
+                == rows_of_store()(given[s]) by {
                 if s != store {
                     assert(after[s] == before[s]);
                 }
@@ -659,8 +590,7 @@ fn add_all_waiting(stores: &mut Vec<StoreSums>, parts: &mut Vec<PartEntries>) ->
         }
     }
     proof {
-        same_rows_of_each(stores@, rows_compared(), given, rows_compared());
-        same_rows_of_each(stores@, rows_averaged(), given, rows_averaged());
+        same_rows_of_each(stores@, rows_of_store(), given, rows_of_store());
     }
     Ok(())
 }
@@ -669,8 +599,10 @@ pub struct PickLowRevenues {
     allocator: SlabAllocator,
     /// The part of the average of its store that a low revenue is at most.
     factor: f64,
+    /// Why the low revenues cannot be sent, if they cannot.
+    refusal: Option<&'static str>,
     /// The sums of each store, at the place that its key gives.
-    stores: Vec<StoreSums>,
+    stores: Vec<WaitingSums>,
     /// The lists that sales are put in before they are added to the sums.
     parts: Vec<PartEntries>,
     is_sent: bool,
@@ -679,15 +611,20 @@ pub struct PickLowRevenues {
 }
 
 impl PickLowRevenues {
-    fn create(factor: f64, worker_count: Ghost<int>) -> (operator: Self)
+    fn create(factor: f64, refusal: Option<&'static str>, worker_count: Ghost<int>) -> (operator: Self)
         ensures
             operator.invariant(),
-            operator.definition() == picks_low_revenues(Value::Float(factor), worker_count@),
+            operator.definition() == picks_low_revenues(
+                Value::Float(factor),
+                worker_count@,
+                refusal is None,
+            ),
             operator.history() == Seq::<Taken<PriceChunk, RecordBatch>>::empty(),
     {
         let operator = PickLowRevenues {
             allocator: SlabAllocator::new(false),
             factor,
+            refusal,
             stores: Vec::new(),
             parts: create_parts(),
             is_sent: false,
@@ -702,7 +639,7 @@ impl PickLowRevenues {
     }
 
     spec fn own_definition(&self) -> OperatorDefinition<PriceChunk, RecordBatch> {
-        picks_low_revenues(Value::Float(self.factor), self.worker_count@)
+        picks_low_revenues(Value::Float(self.factor), self.worker_count@, self.refusal is None)
     }
 }
 
@@ -719,13 +656,9 @@ impl operator::UnarySpecImpl<PriceChunk, RecordBatch> for PickLowRevenues {
             &&& items_sent(self.history@) == Seq::<RecordBatch>::empty()
             &&& are_stores(self.stores@)
             &&& are_empty_parts(self.parts@)
-            &&& rows_of_items(self.stores@, rows_compared()) == rows_of_items(
+            &&& rows_of_items(self.stores@, rows_of_store()) == rows_of_items(
                 taken,
-                rows_of_kind(false),
-            )
-            &&& rows_of_items(self.stores@, rows_averaged()) == rows_of_items(
-                taken,
-                rows_of_kind(true),
+                rows_in_chunk(),
             )
             &&& self.history@.len() == 0 ==> self.stores@.len() == 0
         }
@@ -756,6 +689,9 @@ impl Unary<PriceChunk, RecordBatch> for PickLowRevenues {
     ) -> UnaryResult<()> {
         let ghost before = *self;
         let ghost taken_chunk = chunk;
+        if let Some(reason) = self.refusal {
+            return Err(create_error(reason));
+        }
         if let Err(message) = add_chunk(&mut self.stores, &mut self.parts, chunk, self.worker_count) {
             return Err(create_error(message));
         }
@@ -798,6 +734,9 @@ impl Unary<PriceChunk, RecordBatch> for PickLowRevenues {
         if self.is_sent {
             return Ok(true);
         }
+        if let Some(reason) = self.refusal {
+            return Err(create_error(reason));
+        }
         if let Err(message) = add_all_waiting(&mut self.stores, &mut self.parts) {
             return Err(create_error(message));
         }
@@ -806,7 +745,7 @@ impl Unary<PriceChunk, RecordBatch> for PickLowRevenues {
         let mut output = Output::new(&mut self.allocator);
         proof {
             assert(sent_before + output.batches@ =~= sent_before);
-            assert(self.stores@.take(0) =~= Seq::<StoreSums>::empty());
+            assert(self.stores@.take(0) =~= Seq::<WaitingSums>::empty());
         }
         for store in 0..store_count
             invariant
@@ -815,6 +754,8 @@ impl Unary<PriceChunk, RecordBatch> for PickLowRevenues {
                 forall|s: int| 0 <= s < stores.len() ==> (#[trigger] stores[s]).has_all_added(),
                 self.history == before.history,
                 self.factor == before.factor,
+                self.refusal == before.refusal,
+                self.refusal is None,
                 self.worker_count == before.worker_count,
                 !self.is_sent,
                 are_stores(self.stores@),
@@ -827,7 +768,7 @@ impl Unary<PriceChunk, RecordBatch> for PickLowRevenues {
         {
             proof {
                 rows_of_one_more_store(self.stores@, store as int, factor);
-                assert(self.stores@[store as int].compared.is_right(store as int));
+                assert(self.stores@[store as int].is_right(store as int));
                 assert(self.stores@[store as int].has_all_added());
             }
             write_low_revenues(
@@ -872,12 +813,14 @@ pub proof fn pick_low_revenues_is_proved()
 /// Creates the operator, on the worker that runs it.
 pub struct PickLowRevenuesFactory {
     pub factor: f64,
+    /// Why the low revenues cannot be sent, if they cannot.
+    pub refusal: Option<&'static str>,
     pub worker_count: Ghost<int>,
 }
 
 impl operator::UnaryFactorySpecImpl<PriceChunk, RecordBatch> for PickLowRevenuesFactory {
     open spec fn definition(&self) -> OperatorDefinition<PriceChunk, RecordBatch> {
-        picks_low_revenues(Value::Float(self.factor), self.worker_count@)
+        picks_low_revenues(Value::Float(self.factor), self.worker_count@, self.refusal is None)
     }
 
     open spec fn can_build(&self) -> bool {
@@ -889,7 +832,7 @@ impl UnaryFactory<PriceChunk, RecordBatch> for PickLowRevenuesFactory {
     type Unary = PickLowRevenues;
 
     fn build_unary(self, context: &OperatorBuildContext) -> Built<PickLowRevenues> {
-        Built::new(PickLowRevenues::create(self.factor, self.worker_count))
+        Built::new(PickLowRevenues::create(self.factor, self.refusal, self.worker_count))
     }
 }
 

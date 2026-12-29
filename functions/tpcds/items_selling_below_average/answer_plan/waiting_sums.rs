@@ -1,4 +1,4 @@
-//! The sums of the sales of one store from one scan, and chunks of such sales that wait to be
+//! The sums of the sales of one store, and chunks of such sales that wait to be
 //! added. The sums of a store are larger than what a core keeps close, and the sales of one
 //! chunk are spread all over them. So chunks wait until there are many, and then their sales
 //! are put in lists by the part of the sums that they are for, and each list is added on its
