@@ -8,6 +8,8 @@ use super::columns::has_stored_values;
 use super::object_rows::KeptObjectRows;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
+#[cfg(verus_only)]
+use crate::pipeline::bitmaps::is_bit_set;
 use crate::pipeline::column::Column;
 use crate::pipeline::column_value::Bytes;
 #[cfg(verus_only)]
@@ -22,9 +24,12 @@ use crate::pipeline::nested_column::NullRows;
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::new_column::create_null_column;
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::SlabAllocator;
+use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+#[cfg(verus_only)]
+use crate::scan::decoding::marks::zero_has_no_marks;
+use crate::scan::decoding::runs::fill_places;
 #[cfg(verus_only)]
 use crate::scan::stored_pages::stored_at;
 #[cfg(verus_only)]
@@ -254,7 +259,7 @@ fn read_object(
     }
     let are_objects = match &object.presence {
         Some(presence) => kept[place].object_rows.read(memory, presence, rows)?,
-        None => find_rows_with_values(&mut memory.batches, &fields, rows.count()),
+        None => find_rows_with_values(&mut memory.batches, &fields, rows.count())?,
     };
     let ghost objects = are_objects.values();
     let ghost all_encoded = encoded;
@@ -354,69 +359,56 @@ fn find_rows_with_values(
     allocator: &mut SlabAllocator,
     columns: &[ArrayRef],
     row_count: usize,
-) -> (bits: BitmapBuilder)
+) -> (result: Result<BitmapBuilder, UnaryError>)
     requires
         row_count <= MAX_NEW_ROWS,
         forall|k: int|
             0 <= k < columns.len() ==> (#[trigger] columns[k]).values().len() == row_count,
     ensures
-        bits.values().len() == row_count,
-        forall|row: int|
-            0 <= row < row_count ==> #[trigger] bits.values()[row] == exists|k: int|
-                0 <= k < columns.len() && !((#[trigger] columns[k]).values()[row] is Null),
+        result matches Ok(bits) ==> {
+            &&& bits.values().len() == row_count
+            &&& forall|row: int|
+                0 <= row < row_count ==> #[trigger] bits.values()[row] == exists|k: int|
+                    0 <= k < columns.len() && !((#[trigger] columns[k]).values()[row] is Null)
+        },
 {
-    let mut null_rows: Vec<NullRows> = Vec::with_capacity(columns.len());
+    let byte_count = row_count / 8 + 1;
+    let mut column = create_slab_column(allocator, byte_count)?;
+    let marks = column.spare_mut(byte_count);
+    fill_places(marks, 0);
+    proof {
+        assert forall|bit: int| 0 <= bit < 8 * marks@.len() implies !#[trigger] is_bit_set(
+            marks@,
+            bit,
+        ) by {
+            assert(marks@[bit / 8] == 0);
+            zero_has_no_marks(bit % 8);
+        }
+    }
     for k in 0..columns.len()
         invariant
-            null_rows.len() == k,
-            forall|j: int|
-                0 <= j < k ==> (#[trigger] null_rows[j])@ == columns[j].values().map_values(
-                    |value: Value| value is Null,
-                ),
-    {
-        null_rows.push(NullRows::new(&columns[k]));
-    }
-    let mut bits = BitmapBuilder::with_capacity(allocator, row_count);
-    for row in 0..row_count
-        invariant
-            row_count <= MAX_NEW_ROWS,
-            null_rows.len() == columns.len(),
+            marks.len() == byte_count == row_count / 8 + 1,
             forall|k: int|
                 0 <= k < columns.len() ==> (#[trigger] columns[k]).values().len() == row_count,
-            forall|j: int|
-                0 <= j < columns.len() ==> (#[trigger] null_rows[j])@
-                    == columns[j].values().map_values(|value: Value| value is Null),
-            bits.capacity() == row_count,
-            bits.values().len() == row,
-            forall|i: int|
-                0 <= i < row ==> #[trigger] bits.values()[i] == exists|k: int|
-                    0 <= k < columns.len() && !((#[trigger] columns[k]).values()[i] is Null),
+            forall|row: int|
+                0 <= row < row_count ==> #[trigger] is_bit_set(marks@, row) == exists|j: int|
+                    0 <= j < k && !((#[trigger] columns[j]).values()[row] is Null),
     {
-        let mut has_value = false;
-        for k in 0..null_rows.len()
-            invariant
-                row < row_count <= MAX_NEW_ROWS,
-                null_rows.len() == columns.len(),
-                forall|k: int|
-                    0 <= k < columns.len() ==> (#[trigger] columns[k]).values().len() == row_count,
-                forall|j: int|
-                    0 <= j < columns.len() ==> (#[trigger] null_rows[j])@
-                        == columns[j].values().map_values(|value: Value| value is Null),
-                has_value == exists|j: int|
-                    0 <= j < k && !((#[trigger] columns[j]).values()[row as int] is Null),
-        {
-            let is_null = null_rows[k].contains(row as u32);
-            proof {
-                assert(null_rows[k as int]@[row as int] == (columns[k as int].values()[row as int]
-                    is Null));
-            }
-            if !is_null {
-                has_value = true;
+        let null_rows = NullRows::new(&columns[k]);
+        let ghost before = marks@;
+        null_rows.mark_values(marks);
+        proof {
+            assert forall|row: int| 0 <= row < row_count implies #[trigger] is_bit_set(marks@, row)
+                == exists|j: int|
+                0 <= j < k + 1 && !((#[trigger] columns[j]).values()[row] is Null) by {
+                assert(null_rows@[row] == (columns[k as int].values()[row] is Null));
+                assert(is_bit_set(marks@, row) == (!null_rows@[row] || is_bit_set(before, row)));
             }
         }
-        bits.append_run(has_value, 1);
     }
-    bits
+    let mut bits = BitmapBuilder::with_capacity(allocator, row_count);
+    bits.append_bits(marks, 0, row_count);
+    Ok(bits)
 }
 
 proof fn field_is_smaller(node: VariantNode<'_>, object: StoredObject<'_>, i: int)

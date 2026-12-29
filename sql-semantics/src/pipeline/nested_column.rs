@@ -7,6 +7,8 @@
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
+use crate::pipeline::bitmaps::is_bit_set;
+#[cfg(verus_only)]
 use crate::sql::value::Value;
 #[cfg(not(verus_only))]
 use arrow_array::Array;
@@ -29,6 +31,8 @@ verus! {
 pub struct NullRows {
     #[cfg(not(verus_only))]
     nulls: Option<NullBuffer>,
+    #[cfg(not(verus_only))]
+    row_count: usize,
 }
 
 impl View for NullRows {
@@ -43,7 +47,7 @@ impl NullRows {
         ensures
             null_rows@ == column.values().map_values(|value: Value| value is Null),
     {
-        trusted_body!(NullRows { nulls: column.nulls().cloned() })
+        trusted_body!(NullRows { nulls: column.nulls().cloned(), row_count: column.len() })
     }
 
     #[verifier::external_body]
@@ -63,6 +67,36 @@ impl NullRows {
             is_any_null == exists|row: int| 0 <= row < self@.len() && #[trigger] self@[row],
     {
         trusted_body!(self.nulls.as_ref().is_some_and(|nulls| nulls.null_count() > 0))
+    }
+
+    /// Sets the bit of each row that is not NULL. The other bits stay as they are.
+    #[verifier::external_body]
+    pub fn mark_values(&self, marks: &mut [u8])
+        requires
+            self@.len() <= 8 * old(marks).len(),
+        ensures
+            final(marks).len() == old(marks).len(),
+            forall|bit: int|
+                0 <= bit < 8 * final(marks).len() ==> #[trigger] is_bit_set(final(marks)@, bit) == (
+                bit < self@.len() && !self@[bit] || is_bit_set(old(marks)@, bit)),
+    {
+        trusted_body!(match &self.nulls {
+            Some(nulls) => {
+                let values = nulls.inner().bit_chunks();
+                for (bytes, bits) in marks.chunks_mut(8).zip(values.iter_padded()) {
+                    for (byte, bits) in bytes.iter_mut().zip(bits.to_le_bytes()) {
+                        *byte |= bits;
+                    }
+                }
+            }
+            None => {
+                let (whole_bytes, rows_left) = (self.row_count / 8, self.row_count % 8);
+                marks[..whole_bytes].fill(u8::MAX);
+                if rows_left > 0 {
+                    marks[whole_bytes] |= (1 << rows_left) - 1;
+                }
+            }
+        })
     }
 }
 
