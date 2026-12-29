@@ -10,11 +10,13 @@ use sql_semantics::facts::added_operators::{
     mapped_rows_stay_in_order,
 };
 use sql_semantics::facts::arrivals::{
-    rows_in, rows_of_one, rows_of_two_lists, rows_of_workers_are_rows_of_batches,
-    taking_in_and_sending_goes_on,
+    each_item_is_in_a_list, rows_in, rows_of_one, rows_of_two_lists,
+    rows_of_workers_are_rows_of_batches, taking_in_and_sending_goes_on,
 };
 use sql_semantics::facts::projected_rows::{project_each, projecting_each_item_projects_all};
-use sql_semantics::facts::row_bags::{fewer_items_have_fewer_rows, rows_of_items, same_rows_of_each};
+use sql_semantics::facts::row_bags::{
+    fewer_items_have_fewer_rows, find_item_with_row, rows_of_items, same_rows_of_each,
+};
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::batch_chain::{
     BatchOrder, adds_operator, are_built_by, can_bring, can_send_batch,
@@ -23,11 +25,13 @@ use sql_semantics::pipeline::chain::{
     BoxedChain, Chain, have_types, operator_can_send, operators_can_send, sends_types,
 };
 use sql_semantics::pipeline::channels::arrives_at_any_worker;
+use sql_semantics::pipeline::column_type::is_null_or_value;
 use sql_semantics::pipeline::map::{can_return, returned_result, sends_results};
 use sql_semantics::pipeline::operator::{Taken, all_rows, items_sent, items_taken};
 use sql_semantics::query::{arrive_in_order, is_an_answer, rows_of_workers};
 use sql_semantics::sql::expression::Expression;
-use sql_semantics::sql::operator::{evaluate_each, project};
+use sql_semantics::sql::join::product;
+use sql_semantics::sql::operator::{evaluate_each, filter, project};
 use sql_semantics::sql::order::{Answers, project_in_order};
 use sql_semantics::sql::value::{Row, Rows};
 use vstd::prelude::*;
@@ -55,6 +59,98 @@ pub open spec fn sends_in_order(
     &&& sends_types(chain, types)
     &&& forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
         chain.can_send(sent, true) ==> is_an_answer(sent, answers)
+}
+
+/// Whether `chain`, whenever it is finished, has sent the values of `expressions` on the rows
+/// that `input` has sent when it is finished. This also says what `chain` sends if `input`
+/// does not send the same rows every time.
+pub open spec fn sends_projected(
+    chain: RecordBatchOperatorSpec,
+    input: RecordBatchOperatorSpec,
+    expressions: Seq<Expression>,
+) -> bool {
+    forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+        chain.can_send(sent, true) ==> exists|taken: Seq<Seq<RecordBatch>>| #[trigger]
+            input.can_send(taken, true) && rows_of_workers(sent) == project(
+                rows_of_workers(taken),
+                expressions,
+            )
+}
+
+/// Whether `chain`, whenever it is finished, has sent those of the rows that `input` has sent
+/// when it is finished which pass `conditions`.
+pub open spec fn sends_filtered(
+    chain: RecordBatchOperatorSpec,
+    input: RecordBatchOperatorSpec,
+    conditions: Seq<Expression>,
+) -> bool {
+    forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+        chain.can_send(sent, true) ==> exists|taken: Seq<Seq<RecordBatch>>| #[trigger]
+            input.can_send(taken, true) && rows_of_workers(sent) == filter(
+                rows_of_workers(taken),
+                conditions,
+            )
+}
+
+/// Whether `chain`, whenever it is finished, has sent the values of `outputs` on the pairs that
+/// pass `conditions`, of a row that `first` has sent when it is finished and a row that `second`
+/// has.
+pub open spec fn sends_joined(
+    chain: RecordBatchOperatorSpec,
+    first: RecordBatchOperatorSpec,
+    second: RecordBatchOperatorSpec,
+    conditions: Seq<Expression>,
+    outputs: Seq<Expression>,
+) -> bool {
+    forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+        chain.can_send(sent, true) ==> exists|
+            first_taken: Seq<Seq<RecordBatch>>,
+            second_taken: Seq<Seq<RecordBatch>>,
+        |
+            {
+                &&& #[trigger] first.can_send(first_taken, true)
+                &&& #[trigger] second.can_send(second_taken, true)
+                &&& rows_of_workers(sent) == project(
+                    filter(
+                        product(rows_of_workers(first_taken), rows_of_workers(second_taken)),
+                        conditions,
+                    ),
+                    outputs,
+                )
+            }
+}
+
+/// Whether `row` has a value of each of `types`, or NULL.
+pub open spec fn has_values_of(row: Row, types: Seq<Type>) -> bool {
+    &&& row.len() == types.len()
+    &&& forall|column: int|
+        0 <= column < types.len() ==> is_null_or_value(row, column, #[trigger] types[column])
+}
+
+/// Every row of batches has values of the types of their columns.
+pub proof fn sent_rows_have_the_types(sent: Seq<Seq<RecordBatch>>, types: Seq<Type>)
+    requires
+        have_types(sent, types),
+    ensures
+        forall|row: Row| #[trigger]
+            rows_of_workers(sent).count(row) > 0 ==> has_values_of(row, types),
+{
+    assert forall|row: Row| #[trigger] rows_of_workers(sent).count(row) > 0 implies has_values_of(
+        row,
+        types,
+    ) by {
+        rows_of_workers_are_rows_of_batches(sent);
+        let all = sent.flatten_alt();
+        let i = find_item_with_row(all, rows_in(), row);
+        each_item_is_in_a_list(sent, i);
+        let batch = all[i];
+        assert(batch.column_types() == types);
+        assert(batch.rows().to_multiset().count(row) > 0);
+        assert(batch.rows().contains(row));
+        let position = batch.rows().index_of(row);
+        assert(batch.rows()[position] == row);
+        batch.values_have_their_types();
+    }
 }
 
 /// A finished chain has brought all rows.
@@ -232,6 +328,7 @@ pub proof fn mapped_rows_are_projected<
     ensures
         mapped.worker_count() == chain.worker_count(),
         sends_types(mapped, result_types),
+        sends_projected(mapped, chain, expressions),
         forall|rows: Rows| #[trigger]
             sends_exactly(chain, rows, types) ==> sends_exactly(
                 mapped,
@@ -311,16 +408,14 @@ pub proof fn mapped_rows_are_projected<
         }
     }
     // The rows without an order.
-    assert forall|rows: Rows| #[trigger] sends_exactly(chain, rows, types) implies sends_exactly(
-        mapped,
-        project(rows, expressions),
-        result_types,
-    ) by {
-        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            mapped.can_send(sent, true) implies rows_of_workers(sent) == project(
-            rows,
+    assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] mapped.can_send(sent, true) implies exists|
+        taken: Seq<Seq<RecordBatch>>,
+    | #[trigger]
+        chain.can_send(taken, true) && rows_of_workers(sent) == project(
+            rows_of_workers(taken),
             expressions,
         ) by {
+        {
             let taken = choose|taken: Seq<Seq<RecordBatch>>|
                 {
                     &&& taken.len() == chain.worker_count()
@@ -346,6 +441,27 @@ pub proof fn mapped_rows_are_projected<
             projecting_each_item_projects_all(all, rows_in(), expressions);
             rows_of_workers_are_rows_of_batches(taken);
             assert(rows_of_workers(sent) =~= rows_of_items(all, mapped_rows));
+            assert(chain.can_send(taken, true) && rows_of_workers(sent) == project(
+                rows_of_workers(taken),
+                expressions,
+            ));
+        }
+    }
+    assert forall|rows: Rows| #[trigger] sends_exactly(chain, rows, types) implies sends_exactly(
+        mapped,
+        project(rows, expressions),
+        result_types,
+    ) by {
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            mapped.can_send(sent, true) implies rows_of_workers(sent) == project(
+            rows,
+            expressions,
+        ) by {
+            let taken = choose|taken: Seq<Seq<RecordBatch>>| #[trigger]
+                chain.can_send(taken, true) && rows_of_workers(sent) == project(
+                    rows_of_workers(taken),
+                    expressions,
+                );
         }
     }
     // The rows in an order.

@@ -3,7 +3,7 @@
 
 use super::kit_rows::{
     batches_have_the_types, evaluate_all, mapped_rows_are_projected, maps_batches, sends_exactly,
-    sends_in_order,
+    sends_in_order, sends_projected,
 };
 use arrow_array::RecordBatch;
 use dispatch::{RecordBatchOperatorSpec, UnaryResult};
@@ -39,6 +39,7 @@ pub fn pick_columns_of(
         picked.worker_count() == chain.worker_count(),
         picked.is_in_order() == chain.is_in_order(),
         sends_types(picked, pick_columns(types, columns@)),
+        sends_projected(picked, chain, read_columns(columns@)),
         forall|rows: Rows| #[trigger]
             sends_exactly(chain, rows, types) ==> sends_exactly(
                 picked,

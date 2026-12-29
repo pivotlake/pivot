@@ -14,12 +14,14 @@ use super::kit_join_order::{
     rows_are_joined_one_by_one, select_row,
 };
 use super::kit_pick::pick_columns_of;
-use super::kit_rows::sends_exactly;
+use super::kit_rows::{has_values_of, sends_exactly, sends_joined, sent_rows_have_the_types};
+use arrow_array::RecordBatch;
 use dispatch::RecordBatchOperatorSpec;
 use planner::types::Type;
 use sql_semantics::facts::properties::project_adds_a_row;
 use sql_semantics::pipeline::batch::{has_columns, pick_columns};
-use sql_semantics::pipeline::chain::{Chain, sends_types};
+use sql_semantics::pipeline::chain::{Chain, have_types, sends_types};
+use sql_semantics::query::rows_of_workers;
 use sql_semantics::sql::expression::Expression;
 use sql_semantics::sql::join::product;
 use sql_semantics::sql::operator::{
@@ -54,7 +56,7 @@ spec fn create_before_each(rows: Rows, create: spec_fn(Row, Row) -> Rows) -> spe
 }
 
 /// A function that creates the rows of two others for each row creates the rows of both.
-proof fn for_each_row_creates_both(
+pub proof fn for_each_row_creates_both(
     input: Rows,
     create: spec_fn(Row) -> Rows,
     first: spec_fn(Row) -> Rows,
@@ -233,7 +235,7 @@ pub open spec fn first_side_first(first_count: nat, second_count: nat) -> Seq<us
 }
 
 /// Two values match in either order.
-proof fn values_match_either_way(value: Value, other: Value)
+pub proof fn values_match_either_way(value: Value, other: Value)
     ensures
         values_match(value, other) == values_match(other, value),
 {
@@ -335,10 +337,9 @@ pub proof fn sides_of_join_can_be_swapped(
     );
 }
 
-/// The same rows as `join_on_equal_columns(first, second, ..)`, for inputs whose rows have as
-/// many columns as their types say: `project(filter(product(first, second), equal_columns(..)),
-/// joined_columns(..))`. It keeps all rows of `first` in memory, so that should be the smaller
-/// input.
+/// The same rows as `join_on_equal_columns(first, second, ..)`:
+/// `project(filter(product(first, second), equal_columns(..)), joined_columns(..))`. It keeps
+/// all rows of `first` in memory, so that should be the smaller input.
 pub fn join_keeping_first(
     first: RecordBatchOperatorSpec,
     second: RecordBatchOperatorSpec,
@@ -361,6 +362,13 @@ pub fn join_keeping_first(
             joined,
             pick_columns(first_types@, first_output@) + pick_columns(second_types@, second_output@),
         ),
+        sends_joined(
+            joined,
+            first,
+            second,
+            equal_columns(first_keys@, first_types.len() as int, second_keys@),
+            joined_columns(first_output@, first_types.len() as int, second_output@),
+        ),
         forall|first_rows: Rows, second_rows: Rows|
             #![trigger
                 sends_exactly(first, first_rows, first_types@),
@@ -369,8 +377,6 @@ pub fn join_keeping_first(
             {
                 &&& sends_exactly(first, first_rows, first_types@)
                 &&& sends_exactly(second, second_rows, second_types@)
-                &&& have_width(first_rows, first_types.len() as int)
-                &&& have_width(second_rows, second_types.len() as int)
             } ==> sends_exactly(
                 joined,
                 project(
@@ -429,6 +435,66 @@ pub fn join_keeping_first(
     }
     let joined = pick_columns_of(swapped, order, Ghost(swapped_types));
     proof {
+        let conditions = equal_columns(keys.0, widths.0, keys.1);
+        let outputs = joined_columns(output.0, widths.0, output.1);
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] joined.can_send(sent, true) implies exists|
+            first_taken: Seq<Seq<RecordBatch>>,
+            second_taken: Seq<Seq<RecordBatch>>,
+        |
+            {
+                &&& #[trigger] first.can_send(first_taken, true)
+                &&& #[trigger] second.can_send(second_taken, true)
+                &&& rows_of_workers(sent) == project(
+                    filter(
+                        product(rows_of_workers(first_taken), rows_of_workers(second_taken)),
+                        conditions,
+                    ),
+                    outputs,
+                )
+            } by {
+            let swapped_sent = choose|taken: Seq<Seq<RecordBatch>>| #[trigger]
+                swapped.can_send(taken, true) && rows_of_workers(sent) == project(
+                    rows_of_workers(taken),
+                    read_columns(first_side_first(first_count as nat, second_count as nat)),
+                );
+            let (second_taken, first_taken) = choose|
+                second_taken: Seq<Seq<RecordBatch>>,
+                first_taken: Seq<Seq<RecordBatch>>,
+            |
+                {
+                    &&& #[trigger] second.can_send(second_taken, true)
+                    &&& #[trigger] first.can_send(first_taken, true)
+                    &&& rows_of_workers(swapped_sent) == project(
+                        filter(
+                            product(rows_of_workers(second_taken), rows_of_workers(first_taken)),
+                            equal_columns(keys.1, widths.1, keys.0),
+                        ),
+                        joined_columns(output.1, widths.1, output.0),
+                    )
+                };
+            let (first_rows, second_rows) = (
+                rows_of_workers(first_taken),
+                rows_of_workers(second_taken),
+            );
+            assert(have_types(first_taken, first_types@));
+            assert(have_types(second_taken, second_types@));
+            sent_rows_have_the_types(first_taken, first_types@);
+            sent_rows_have_the_types(second_taken, second_types@);
+            assert(have_width(first_rows, widths.0)) by {
+                assert forall|row: Row| #[trigger] first_rows.count(row) > 0 implies row.len()
+                    == widths.0 by {
+                    assert(has_values_of(row, first_types@));
+                }
+            }
+            assert(have_width(second_rows, widths.1)) by {
+                assert forall|row: Row| #[trigger] second_rows.count(row) > 0 implies row.len()
+                    == widths.1 by {
+                    assert(has_values_of(row, second_types@));
+                }
+            }
+            sides_of_join_can_be_swapped(first_rows, second_rows, widths, keys, output);
+            assert(first.can_send(first_taken, true) && second.can_send(second_taken, true));
+        }
         assert forall|first_rows: Rows, second_rows: Rows|
             #![trigger
                 sends_exactly(first, first_rows, first_types@),
@@ -437,22 +503,35 @@ pub fn join_keeping_first(
             {
                 &&& sends_exactly(first, first_rows, first_types@)
                 &&& sends_exactly(second, second_rows, second_types@)
-                &&& have_width(first_rows, widths.0)
-                &&& have_width(second_rows, widths.1)
             } implies sends_exactly(
             joined,
-            project(
-                filter(product(first_rows, second_rows), equal_columns(keys.0, widths.0, keys.1)),
-                joined_columns(output.0, widths.0, output.1),
-            ),
+            project(filter(product(first_rows, second_rows), conditions), outputs),
             joined_types,
         ) by {
-            let swapped_rows = project(
-                filter(product(second_rows, first_rows), equal_columns(keys.1, widths.1, keys.0)),
-                joined_columns(output.1, widths.1, output.0),
-            );
-            assert(sends_exactly(swapped, swapped_rows, swapped_types));
-            sides_of_join_can_be_swapped(first_rows, second_rows, widths, keys, output);
+            assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+                joined.can_send(sent, true) implies rows_of_workers(sent) == project(
+                filter(product(first_rows, second_rows), conditions),
+                outputs,
+            ) by {
+                let (first_taken, second_taken) = choose|
+                    first_taken: Seq<Seq<RecordBatch>>,
+                    second_taken: Seq<Seq<RecordBatch>>,
+                |
+                    {
+                        &&& #[trigger] first.can_send(first_taken, true)
+                        &&& #[trigger] second.can_send(second_taken, true)
+                        &&& rows_of_workers(sent) == project(
+                            filter(
+                                product(
+                                    rows_of_workers(first_taken),
+                                    rows_of_workers(second_taken),
+                                ),
+                                conditions,
+                            ),
+                            outputs,
+                        )
+                    };
+            }
         }
     }
     joined

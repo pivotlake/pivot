@@ -9,7 +9,7 @@ use super::kit_bound::{
     SMALL_DECIMAL_LIMIT, can_be_checked, count_rows_up_to, has_small_decimals, is_small,
     is_wide_decimal, sends_at_most, sends_small_decimals,
 };
-use super::kit_rows::sends_exactly;
+use super::kit_rows::{has_values_of, sends_exactly, sent_rows_have_the_types};
 use arrow_array::RecordBatch;
 use dispatch::{
     AggregationKind, AggregationSlot, Distinct, Dynamic, RecordBatchOperatorSpec, RowKeyExtractor,
@@ -17,10 +17,6 @@ use dispatch::{
 };
 use planner::types::{Type, physical_arrow_type};
 use sql_semantics::facts::aggregated_values::one_right_value_makes_one_right_output;
-use sql_semantics::facts::arrivals::{
-    each_item_is_in_a_list, rows_in, rows_of_workers_are_rows_of_batches,
-};
-use sql_semantics::facts::row_bags::find_item_with_row;
 use sql_semantics::pipeline::batch::{Batch, has_columns, pick_columns};
 use sql_semantics::pipeline::chain::{Chain, have_types, sends_types};
 use sql_semantics::pipeline::column_type::{has_digits, is_null_or_value, pivot_type};
@@ -209,39 +205,6 @@ pub open spec fn can_be_group_keys(types: Seq<Type>, keys: Seq<usize>) -> bool {
     &&& keys.len() > 0
     &&& has_columns(types, keys)
     &&& forall|i: int| 0 <= i < keys.len() ==> can_be_written(types[#[trigger] keys[i] as int])
-}
-
-/// Whether `row` has a value of each of `types`, or NULL.
-pub open spec fn has_values_of(row: Row, types: Seq<Type>) -> bool {
-    &&& row.len() == types.len()
-    &&& forall|column: int|
-        0 <= column < types.len() ==> is_null_or_value(row, column, #[trigger] types[column])
-}
-
-/// Every row of batches has values of the types of their columns.
-pub proof fn sent_rows_have_the_types(sent: Seq<Seq<RecordBatch>>, types: Seq<Type>)
-    requires
-        have_types(sent, types),
-    ensures
-        forall|row: Row| #[trigger]
-            rows_of_workers(sent).count(row) > 0 ==> has_values_of(row, types),
-{
-    assert forall|row: Row| #[trigger] rows_of_workers(sent).count(row) > 0 implies has_values_of(
-        row,
-        types,
-    ) by {
-        rows_of_workers_are_rows_of_batches(sent);
-        let all = sent.flatten_alt();
-        let i = find_item_with_row(all, rows_in(), row);
-        each_item_is_in_a_list(sent, i);
-        let batch = all[i];
-        assert(batch.column_types() == types);
-        assert(batch.rows().to_multiset().count(row) > 0);
-        assert(batch.rows().contains(row));
-        let position = batch.rows().index_of(row);
-        assert(batch.rows()[position] == row);
-        batch.values_have_their_types();
-    }
 }
 
 /// How many digits a decimal can have that is small.

@@ -1,9 +1,9 @@
 //! The values that the kit calculates with, one row at a time: how it reads them from the
 //! columns of a batch, and how it writes them to a new column.
 //!
-//! It reads and writes booleans, whole numbers of up to 64 bits, dates, decimals and floats of
-//! 64 bits. A column of another type can pass through a step, but an expression that reads it
-//! fails the query.
+//! It reads and writes booleans, whole numbers of up to 64 bits, dates, decimals, floats of 64
+//! bits and text, and reads whole numbers of 128 bits. A column of another type can pass through
+//! a step, but an expression that reads it fails the query.
 
 use arrow_array::{ArrayRef, RecordBatch};
 use dispatch::UnaryError;
@@ -21,7 +21,7 @@ verus! {
 
 /// A value of SQL, as the kit holds it while it calculates.
 #[derive(Clone, Copy)]
-pub enum ExecValue {
+pub enum ExecValue<'a> {
     Null,
     Boolean(bool),
     Integer(i128),
@@ -29,9 +29,11 @@ pub enum ExecValue {
     Date(i32),
     Decimal { digits: i128, scale: i8 },
     Float(f64),
+    /// The bytes of a text, which a column of a batch or an expression holds.
+    Text(&'a [u8]),
 }
 
-impl View for ExecValue {
+impl<'a> View for ExecValue<'a> {
     type V = Value;
 
     open spec fn view(&self) -> Value {
@@ -45,11 +47,12 @@ impl View for ExecValue {
                 scale: *scale as int,
             },
             ExecValue::Float(value) => Value::Float(*value),
+            ExecValue::Text(bytes) => Value::Text(bytes@),
         }
     }
 }
 
-impl ExecValue {
+impl<'a> ExecValue<'a> {
     pub fn is_null(&self) -> (is_null: bool)
         ensures
             is_null == (self@ == Value::Null),
@@ -84,6 +87,8 @@ pub enum ReadColumn<'a> {
     Date(Column<'a, Days>),
     Decimal(Column<'a, Decimal>),
     Float64(Column<'a, f64>),
+    Int128(Column<'a, i128>),
+    Text(Column<'a, &'a [u8]>),
 }
 
 impl<'a> ReadColumn<'a> {
@@ -99,6 +104,8 @@ impl<'a> ReadColumn<'a> {
             ReadColumn::Date(column) => column@.len(),
             ReadColumn::Decimal(column) => column@.len(),
             ReadColumn::Float64(column) => column@.len(),
+            ReadColumn::Int128(column) => column@.len(),
+            ReadColumn::Text(column) => column@.len(),
         }
     }
 
@@ -114,6 +121,8 @@ impl<'a> ReadColumn<'a> {
             ReadColumn::Date(column) => value_or_null(column@[row]),
             ReadColumn::Decimal(column) => value_or_null(column@[row]),
             ReadColumn::Float64(column) => value_or_null(column@[row]),
+            ReadColumn::Int128(column) => value_or_null(column@[row]),
+            ReadColumn::Text(column) => value_or_null(column@[row]),
         }
     }
 
@@ -127,7 +136,7 @@ impl<'a> ReadColumn<'a> {
     }
 
     /// The value of a row. Fails for a column that the kit does not read.
-    pub fn read(&'a self, row: u32) -> (result: Result<ExecValue, UnaryError>)
+    pub fn read(&'a self, row: u32) -> (result: Result<ExecValue<'a>, UnaryError>)
         requires
             !(self is Unread) ==> row < self.len(),
         ensures
@@ -183,6 +192,18 @@ impl<'a> ReadColumn<'a> {
                     None => ExecValue::Null,
                 },
             ),
+            ReadColumn::Int128(column) => Ok(
+                match column.read(row) {
+                    Some(value) => ExecValue::Integer(value),
+                    None => ExecValue::Null,
+                },
+            ),
+            ReadColumn::Text(column) => Ok(
+                match column.read(row) {
+                    Some(bytes) => ExecValue::Text(bytes),
+                    None => ExecValue::Null,
+                },
+            ),
         }
     }
 }
@@ -211,6 +232,8 @@ fn open_column<'a>(batch: &RecordBatch, column: usize, column_type: &Type) -> (r
         Type::Int64 => Ok(ReadColumn::Int64(batch.read_column::<i64>(column))),
         Type::Date => Ok(ReadColumn::Date(batch.read_column::<Days>(column))),
         Type::Float64 => Ok(ReadColumn::Float64(batch.read_column::<f64>(column))),
+        Type::Int128 => Ok(ReadColumn::Int128(batch.read_column::<i128>(column))),
+        Type::Utf8 => Ok(ReadColumn::Text(batch.read_column::<&[u8]>(column))),
         Type::Decimal { precision, scale } => {
             if *precision > 18 {
                 Ok(ReadColumn::Decimal(batch.read_column::<Decimal>(column)))
@@ -268,7 +291,7 @@ pub fn copy_types(types: &Vec<Type>) -> (copy: Vec<Type>)
 }
 
 /// A new column that values are written to, one row after the other.
-pub enum WriteColumn {
+pub enum WriteColumn<'a> {
     Boolean(ColumnBuilder<'static, bool>),
     Int32(ColumnBuilder<'static, i32>),
     Int64(ColumnBuilder<'static, i64>),
@@ -276,9 +299,10 @@ pub enum WriteColumn {
     /// Decimals with this many digits after the point.
     Decimal(ColumnBuilder<'static, Decimal>, i8),
     Float64(ColumnBuilder<'static, f64>),
+    Text(ColumnBuilder<'a, &'a [u8]>),
 }
 
-impl WriteColumn {
+impl<'a> WriteColumn<'a> {
     /// The values written so far.
     pub open spec fn values(&self) -> Seq<Value> {
         match self {
@@ -288,6 +312,7 @@ impl WriteColumn {
             WriteColumn::Date(builder) => builder@,
             WriteColumn::Decimal(builder, _) => builder@,
             WriteColumn::Float64(builder) => builder@,
+            WriteColumn::Text(builder) => builder@,
         }
     }
 
@@ -300,6 +325,7 @@ impl WriteColumn {
             WriteColumn::Date(builder) => builder.capacity(),
             WriteColumn::Decimal(builder, _) => builder.capacity(),
             WriteColumn::Float64(builder) => builder.capacity(),
+            WriteColumn::Text(builder) => builder.capacity(),
         }
     }
 
@@ -311,6 +337,7 @@ impl WriteColumn {
             WriteColumn::Date(builder) => builder.column_type(),
             WriteColumn::Decimal(builder, _) => builder.column_type(),
             WriteColumn::Float64(builder) => builder.column_type(),
+            WriteColumn::Text(builder) => builder.column_type(),
         }
     }
 
@@ -318,7 +345,7 @@ impl WriteColumn {
     /// new column of decimals has.
     pub open spec fn can_write(column_type: Type) -> bool {
         match column_type {
-            Type::Boolean | Type::Int32 | Type::Int64 | Type::Date | Type::Float64 => true,
+            Type::Boolean | Type::Int32 | Type::Int64 | Type::Date | Type::Float64 | Type::Utf8 => true,
             Type::Decimal { precision, scale } => precision == 38 && 0 <= scale <= 38,
             _ => false,
         }
@@ -346,6 +373,7 @@ impl WriteColumn {
             Type::Float64 => Ok(
                 WriteColumn::Float64(ColumnBuilder::<f64>::new(allocator, capacity)),
             ),
+            Type::Utf8 => Ok(WriteColumn::Text(ColumnBuilder::<&[u8]>::new(allocator, capacity))),
             Type::Decimal { precision, scale } => {
                 if *precision == 38 && 0 <= *scale && *scale <= 38 {
                     Ok(
@@ -363,7 +391,7 @@ impl WriteColumn {
     }
 
     /// The column with one more value. Fails if the value is not one of the type of the column.
-    pub fn push(self, allocator: &mut SlabAllocator, value: ExecValue) -> (result: Result<
+    pub fn push(self, allocator: &mut SlabAllocator, value: ExecValue<'a>) -> (result: Result<
         Self,
         UnaryError,
     >)
@@ -437,6 +465,14 @@ impl WriteColumn {
                 builder.push(allocator, Some(value))?;
                 Ok(WriteColumn::Float64(builder))
             },
+            (WriteColumn::Text(mut builder), ExecValue::Null) => {
+                builder.push(allocator, None)?;
+                Ok(WriteColumn::Text(builder))
+            },
+            (WriteColumn::Text(mut builder), ExecValue::Text(bytes)) => {
+                builder.push(allocator, Some(bytes))?;
+                Ok(WriteColumn::Text(builder))
+            },
             _ => Err(create_error("a value is not of the type of its column")),
         }
     }
@@ -453,13 +489,14 @@ impl WriteColumn {
             WriteColumn::Date(builder) => builder.finish(),
             WriteColumn::Decimal(builder, _) => builder.finish(),
             WriteColumn::Float64(builder) => builder.finish(),
+            WriteColumn::Text(builder) => builder.finish(),
         }
     }
 }
 
 /// Reads a constant of the query that is a whole number of 32 bits or NULL, like an argument of
 /// the function.
-pub fn read_int32_constant(constants: &RecordBatch, column: usize) -> (value: ExecValue)
+pub fn read_int32_constant(constants: &RecordBatch, column: usize) -> (value: ExecValue<'static>)
     requires
         constants.rows().len() == 1,
         column < constants.column_types().len(),
@@ -476,7 +513,7 @@ pub fn read_int32_constant(constants: &RecordBatch, column: usize) -> (value: Ex
 }
 
 /// The same for a whole number of 64 bits.
-pub fn read_int64_constant(constants: &RecordBatch, column: usize) -> (value: ExecValue)
+pub fn read_int64_constant(constants: &RecordBatch, column: usize) -> (value: ExecValue<'static>)
     requires
         constants.rows().len() == 1,
         column < constants.column_types().len(),

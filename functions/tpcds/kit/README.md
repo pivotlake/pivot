@@ -1,9 +1,10 @@
 # The plan kit
 
 Proved wrappers around pivot's own operators, for the part of a plan that works on few rows: the
-joins with small filtered tables, the projections with arithmetic, the sort and the limit that
-come after the aggregate that does the work. With the kit such a tail is written by mirroring the
-definition of the plan node by node, and its proof is one assertion per node.
+joins with small filtered tables, the aggregates, the projections with arithmetic, the unions,
+the sort and the limit. With the kit such a part is written by mirroring the definition of the
+plan node by node, and its proof is one assertion per node. A whole plan can be written with it
+(`brand_sales_in_month` is one), but its scan reads every row of a table.
 
 Pivot only takes `answer_plan.rs` and the files under `answer_plan/`, so the kit is copied into
 each function unchanged: `cp functions/tpcds/kit/kit_*.rs <function>/answer_plan/` and a `mod`
@@ -25,6 +26,18 @@ A step ensures `forall rows: sends_exactly(input, rows, types) ==> sends_exactly
 ghost arguments. The types of the columns are part of both facts because every step needs them
 to read its input.
 
+Three more facts are for chains that do not send the same rows every time, and for sums:
+
+- `sends_projected(chain, input, expressions)`, `sends_filtered(chain, input, conditions)` and
+  `sends_joined(chain, first, second, conditions, outputs)`: every time `chain` is finished, it
+  has sent the projection, the filter or the join of the rows that its inputs sent that time.
+  `pick_columns_of`, `compute_rows`, `keep_rows`, `join_on_equal_columns` and `join_keeping_first`
+  ensure them next to the fact above.
+- `sends_all_but(chain, all, is_lost, types)`: every time `chain` is finished, it has sent the
+  rows `all` except for some of those for which `is_lost` is true (see "Fewer rows" below).
+- `sends_at_most(chain, most)` and `sends_small_decimals(chain, columns)`: what the guard in
+  front of a sum has checked. Only `group_rows` and `aggregate_all_rows` use them.
+
 ## The modules
 
 | File | Step | Node of the plan | Rests on |
@@ -35,12 +48,19 @@ to read its input.
 | `kit_filter.rs` | `keep_rows(chain, conditions, types)` | `filter(rows, conditions)` | `pipeline::row_filter::filter` |
 | `kit_compute.rs` | `compute_rows(chain, outputs, types, result_types)` | `project` / `project_in_order` of any expressions; keeps the order. An output that is only a column is handed on as it is, whatever its type | `pipeline::map::project`, `ColumnBuilder` |
 | `kit_join.rs` | `join_on_equal_columns(probe, build, types, keys, outputs)`; `keys_are_compared`, `columns_are_kept`, `one_key_matches`, `two_keys_match` | `project(filter(product(probe, build), equal_columns(..)), joined_columns(..))`; what its conditions and outputs are on a row of each input | `pipeline::join::join`, inner |
+| `kit_join_sides.rs` | `join_keeping_first(first, second, types, keys, outputs)`; `swapped_join_returns_the_same`, `sides_of_join_can_be_swapped` | the same node as `join_on_equal_columns(first, second, ..)`, but the first input is the one kept in memory; a join returns the rows of the join with swapped sides, once its columns are put back in order | `join_on_equal_columns`, `pick_columns_of` |
+| `kit_join_kinds.rs` | `keep_rows_with_match`, `keep_rows_without_match`, `left_join_on_equal_columns` | `project(semi_join(rows, others, equal_columns(..)), read_columns(output))`, the same with `anti_join`, and `project(left_join(rows, others, equal_columns(..), n), joined_columns(..))` | `pipeline::join::join` with `ProbeSemi`, `ProbeAnti`, `ProbeOuter` |
+| `kit_lost_rows.rs` | `has_all_but`, `sends_all_but`; `join_loses_no_other_rows`, `join_with_lost_loses_no_other_rows`, `join_misses_no_row`, `join_with_lost_misses_no_row`, `filter_loses_no_other_rows`, `projection_loses_no_other_rows`, `all_rows_are_sent`, `rows_never_lost_are_sent`, `more_rows_can_be_lost` | lemmas only: a chain that left out rows which a later join drops still gives the rows of the plan | the per-run facts of `kit_rows` |
+| `kit_bound.rs` | `count_rows_up_to(chain, most, checked, types)` | no node: the rows as they are, but the query fails if a worker gets more than `most` rows, or a decimal of 18 digits or more in the columns `checked` | a `Unary` operator of its own |
+| `kit_group.rs` | `group_rows(chain, keys, functions, types)`, `distinct_rows(chain, keys, types)`, `aggregate_all_rows(chain, functions, types)` with `GroupFunction::{CountStar, Count, Sum, Min, Max}` of a column | `aggregate(rows, read_columns(keys), functions)`, with keys and functions, with keys only (a `DISTINCT`), and without keys (one row) | `group_by_aggregate` with `RowKeyExtractor`, `aggregate` |
+| `kit_group_columns.rs` | `aggregate_reads_computed_columns`, `aggregate_reads_projection`, `distinct_is_an_aggregate` | lemmas only: an aggregate whose keys and arguments are expressions is `group_rows` after a `compute_rows` of these expressions; `distinct(rows)` is `distinct_rows` over all columns | the definition of `aggregate` |
+| `kit_union.rs` | `unite_rows(first, second, types)` | `union_all(first, second)` | `RecordBatchOperatorSpec::union_all` |
 | `kit_join_order.rs` | `joins_can_be_regrouped`, `projected_rows_have_all_columns` | `(first JOIN second) JOIN third` returns the rows of `first JOIN (second JOIN third)` if both return the same for every three rows | the definitions of `product`, `filter`, `project` |
 | `kit_order.rs` | `sort_rows`, `sort_and_limit_rows` | `sort(rows, keys)`, `limit(sort(rows, keys), count, offset)` | `order_by`, `order_by_limit_offset` |
 | `kit_share.rs` | `share_rows(source, reader_count)`, `run_with_source(shared, chain)` | a part of the plan that is read more than once | `share_batches`, `SharedBatches::run_with` |
 | `kit_value.rs` | `ExecValue`, `ReadColumn`, `WriteColumn`, `read_int32_constant`, `read_int64_constant`, `read_count_constant` (for `LIMIT` and `OFFSET`) | the values of SQL at run time, read from and written to columns | `Column::read`, `ColumnBuilder` |
-| `kit_scalar.rs` | `compare_values`, `calculate_values`, `cast_value`, `round_value`, `negate_condition` | `compare`, `calculate`, `cast`, `round_number`, `not` | `sql::float`, `calculations` |
-| `kit_expression.rs` | `ExecExpression` with `column`, `constant`, `compare`, `not`, `is_null`, `arithmetic`, `cast`, `round` | an `Expression` of the plan, which is its view; `evaluate` returns what the plan's `evaluate` says | `kit_scalar` |
+| `kit_scalar.rs` | `compare_values`, `calculate_values`, `cast_value`, `round_value`, `negate_condition` | `compare`, `calculate`, `cast`, `round_number`, `not`, for whole numbers, decimals, floats and text | `sql::float`, `calculations` |
+| `kit_expression.rs` | `ExecExpression` with `column`, `constant`, `text`, `compare`, `and`, `or`, `not`, `is_null`, `case`, `coalesce`, `fail_if`, `arithmetic`, `cast`, `round` | an `Expression` of the plan, which is its view; `evaluate` returns what the plan's `evaluate` says | `kit_scalar` |
 
 ## How a tail is mirrored
 
@@ -74,24 +94,77 @@ each input, both orders return the same row or none (`rows_of_first_two_joined` 
 and `columns_are_kept`, which turn the conditions and outputs into values of the three rows,
 and `projected_rows_have_all_columns`, which says how many columns the rows of an input have.
 
+## Aggregates
+
+`group_rows` is pivot's `GROUP BY` on columns. An aggregate of the plan whose keys or arguments
+are expressions (a `CASE`, a product) is mirrored in two steps: `compute_rows` of the key and
+argument expressions, then `group_rows` over the computed columns, and one call of
+`aggregate_reads_computed_columns`, which says that this is the aggregate of the plan. The lemma
+holds for `CountStar`, `Count`, `Sum` and `SumOfDecimals`. An `AVG` is a `Sum` and a `Count` in
+the plan, divided by a later projection.
+
+Pivot's `GROUP BY` adds decimals up in 128 bits and has to know that no sum needs more than 38
+digits, at any time. So when a function sums decimals, the step puts `count_rows_up_to` in
+front: it takes the decimals of a column to have as many digits as the type says, but at most
+18, and fails the query if all workers together could get more than 10^(38 - digits) rows, or
+if a column of more than 18 digits has a value of 18 digits or more. Columns of up to 18 digits
+are not read for this. Sums of whole numbers come back as `Int128`, counts as `Int64`, sums of
+decimals as `Decimal(38, scale)`.
+
+## Fewer rows
+
+A scan may leave out rows of a big table that a later join of the plan drops anyway. It cannot
+say `sends_exactly`, because which rows it leaves out can differ from run to run. It says
+`sends_all_but(scan, all, is_lost, types)` with a predicate of its own, like "the key in column
+1 matches no row of the items". Each step up to the join that drops the lost rows is then one
+lemma call:
+
+- a join whose other input the lost rows can still match: `join_loses_no_other_rows` (the lost
+  rows are in the first input of the product) or `join_with_lost_loses_no_other_rows` (in the
+  second). It asks that a lost row which passes the conditions with a row of the other input
+  makes a row for which the next predicate, `is_lost_after`, is true, and gives `sends_all_but`
+  of the plan's join with that predicate;
+- a filter or a projection: `filter_loses_no_other_rows`, `projection_loses_no_other_rows`;
+- the join that no lost row passes: `join_misses_no_row` / `join_with_lost_misses_no_row`. It
+  gives `sends_exactly` of the plan's join, and the plan goes on as usual.
+
+The premise of a join's lemma is shown with `keys_are_compared`, `one_key_matches` and
+`columns_are_kept`, as for `joins_can_be_regrouped`.
+
 ## Limits
 
 A step fails the query with an error, and never returns other rows, where the kit cannot do
 what the plan says:
 
-- Values: booleans, whole numbers of up to 64 bits, dates, decimals and floats of 64 bits. No
-  text, timestamps, intervals or floats of 32 bits. Columns of those types pass through scans,
-  picks, filters, joins, sorts and `compute_rows` (as an output that is only the column), but an
-  expression cannot calculate with them.
-- Comparisons: whole numbers, booleans, dates, decimals of one scale. No floats and no text.
+- Values: booleans, whole numbers of up to 64 bits (read: also of 128), dates, decimals, floats
+  of 64 bits and text. No timestamps, intervals or floats of 32 bits. Columns of those types
+  pass through scans, picks, filters, joins, sorts and `compute_rows` (as an output that is only
+  the column), but an expression cannot calculate with them.
+- Comparisons: whole numbers, booleans, dates, decimals of one scale (the definition has no
+  value for two scales: a plan casts first), floats of 64 bits, text.
 - Arithmetic: whole numbers of up to 62 bits (add, subtract, multiply, remainder by a positive
-  number) and floats of 64 bits. No decimals.
-- Casts: whole number to whole number, whole number or decimal to float of 64 bits.
+  number), decimals (add and subtract up to 2^125, multiply up to 2^62 each, and a scale is
+  raised by at most 18 digits), floats of 64 bits. Decimals are not divided: plans divide
+  floats.
+- Casts: whole number to whole number, decimal or float; decimal to decimal, whole number or
+  float; float to decimal. Not float to whole number.
 - Rounding: floats of 64 bits.
-- No `AND`, `OR`, `CASE`, `COALESCE`, `IN` or calls of functions in an expression. Several
-  conditions of one filter are an `AND`.
+- `AND` and `OR` evaluate all their operands, and fail the query if one is no boolean. `CASE`
+  and `COALESCE` stop at the first that counts. A plan has no `IN` and no `BETWEEN`: it has an
+  `OR` of comparisons and an `AND` of two.
+- No calls of pivot's functions (`Expression::Call`), which is how a plan casts a decimal of 38
+  digits to a float. No `FLOOR`, `LIKE`, or functions on text.
 - `compute_rows` fails for a batch of more than 131072 rows if it has to calculate a column,
   because that is the most a new column can have. Pivot's joins and scans send smaller batches.
-- Joins: inner, on equal columns, without other conditions. The order of a join's rows is not
-  known, so a sort comes after it.
-- No `union_all`, aggregate, window or `DISTINCT`.
+- Joins: on equal columns, without other conditions: inner, semi, anti and left. No join with
+  a condition that is no equality, no cross join, no mark join. The order of a join's rows is
+  not known, so a sort comes after it.
+- Aggregates: `CountStar`, `Count`, `Sum`, `Min`, `Max` of a column; group keys of whole
+  numbers, decimals or text (not dates, booleans, floats). No `SumOfFloats`, `First`,
+  `AnyValue` (the plans with `aggregate_to_any`), no `CountDistinct`. `Min` and `Max` of an
+  expression are not covered by the lemma of `kit_group_columns`. A sum of decimals fails the
+  query for the row counts and values described under "Aggregates".
+- Fewer rows: lost rows in one input of a join at a time, and not under an aggregate or a
+  union: a join has to give `sends_exactly` first.
+- `unite_rows` takes two chains; a union of three is two calls.
+- No window. There is no limit without a sort: every `limit` of a plan is over a `sort`.

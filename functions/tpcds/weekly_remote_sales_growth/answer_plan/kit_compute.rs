@@ -3,7 +3,7 @@
 use super::kit_expression::{ExecExpression, expression_views};
 use super::kit_rows::{
     batches_have_the_types, evaluate_all, mapped_rows_are_projected, maps_batches, sends_exactly,
-    sends_in_order,
+    sends_in_order, sends_projected,
 };
 use super::kit_value::{ReadColumn, WriteColumn, copy_types, hold_rows, open_columns};
 use arrow_array::{ArrayRef, RecordBatch};
@@ -58,7 +58,7 @@ fn is_same_plain_type(first: &Type, second: &Type) -> (is_same: bool)
 /// columns are `columns`. Fails for a batch with more rows than a new column can have.
 fn compute_column<'a>(
     columns: &'a Vec<ReadColumn<'a>>,
-    output: &ExecExpression,
+    output: &'a ExecExpression,
     row_count: u32,
     result_type: &Type,
     allocator: &mut SlabAllocator,
@@ -228,6 +228,7 @@ pub fn compute_rows(
         computed.worker_count() == chain.worker_count(),
         computed.is_in_order() == chain.is_in_order(),
         sends_types(computed, result_types@),
+        sends_projected(computed, chain, expression_views(outputs@)),
         forall|rows: Rows| #[trigger]
             sends_exactly(chain, rows, types@) ==> sends_exactly(
                 computed,

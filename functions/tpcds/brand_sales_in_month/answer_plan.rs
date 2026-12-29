@@ -19,7 +19,6 @@ use self::kit_expression::{column, compare, constant, expression_views};
 use self::kit_filter::keep_rows;
 use self::kit_group::{GroupFunction, group_functions, group_rows, group_types};
 use self::kit_join::{equal_columns, join_on_equal_columns, joined_columns};
-use self::kit_join_order::projected_rows_have_all_columns;
 use self::kit_join_sides::join_keeping_first;
 use self::kit_order::{sort_and_limit_rows, sort_keys};
 use self::kit_pick::pick_columns_of;
@@ -154,11 +153,6 @@ pub fn answer_plan(
         assert(joined_columns(kept@, 3, kept_of_sales@) =~= brand_day_and_price());
         assert(pick_columns(item_types@, kept@) + pick_columns(sale_types@, kept_of_sales@)
             =~= sold_types@);
-        projected_rows_have_all_columns(
-            filter(project(all_tables[0], key_manager_and_brand()), has_manager(given)),
-            key_and_brand(),
-        );
-        projected_rows_have_all_columns(all_tables[1], day_item_and_price());
     }
     let sold = join_keeping_first(
         items,

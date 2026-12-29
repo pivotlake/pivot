@@ -1,7 +1,7 @@
 //! The step of a plan that keeps the rows that pass conditions: a `filter`.
 
 use super::kit_expression::{ExecExpression, expression_views};
-use super::kit_rows::{batches_have_the_types, sends_exactly};
+use super::kit_rows::{batches_have_the_types, sends_exactly, sends_filtered};
 use super::kit_value::{copy_types, hold_rows, open_columns};
 use arrow_array::RecordBatch;
 use dispatch::{RecordBatchOperatorSpec, RowDelivery, RowSelection, SelectionScratch, UnaryResult};
@@ -163,6 +163,7 @@ pub fn keep_rows(
     ensures
         kept.worker_count() == chain.worker_count(),
         sends_types(kept, types@),
+        sends_filtered(kept, chain, expression_views(conditions@)),
         forall|rows: Rows| #[trigger]
             sends_exactly(chain, rows, types@) ==> sends_exactly(
                 kept,
@@ -218,20 +219,38 @@ pub fn keep_rows(
             selected_rows(select, batch, rows);
         }
         a_filter_sends_passing_rows(kept, chain, (builder, RowDelivery::Coalesced), keep, keep);
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] kept.can_send(sent, true) implies exists|
+            taken: Seq<Seq<RecordBatch>>,
+        | #[trigger]
+            chain.can_send(taken, true) && rows_of_workers(sent) == filter(
+                rows_of_workers(taken),
+                views,
+            ) by {
+            let taken = choose|taken: Seq<Seq<RecordBatch>>|
+                {
+                    let (all, passing) = (rows_of_workers(taken), rows_of_workers(sent));
+                    &&& taken.len() == chain.worker_count()
+                    &&& #[trigger] chain.can_send(taken, true)
+                    &&& passing.subset_of(all.filter(keep))
+                    &&& all.filter(keep).subset_of(passing)
+                };
+            let rows = rows_of_workers(taken);
+            assert(rows_of_workers(sent) =~= rows.filter(keep));
+            assert(rows.filter(keep) =~= filter(rows, views));
+            assert(chain.can_send(taken, true) && rows_of_workers(sent) == filter(
+                rows_of_workers(taken),
+                views,
+            ));
+        }
         assert forall|rows: Rows| #[trigger] sends_exactly(chain, rows, row_types) implies
             sends_exactly(kept, filter(rows, views), row_types) by {
             assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
                 kept.can_send(sent, true) implies rows_of_workers(sent) == filter(rows, views) by {
-                let taken = choose|taken: Seq<Seq<RecordBatch>>|
-                    {
-                        let (all, passing) = (rows_of_workers(taken), rows_of_workers(sent));
-                        &&& taken.len() == chain.worker_count()
-                        &&& #[trigger] chain.can_send(taken, true)
-                        &&& passing.subset_of(all.filter(keep))
-                        &&& all.filter(keep).subset_of(passing)
-                    };
-                assert(rows_of_workers(sent) =~= rows.filter(keep));
-                assert(rows.filter(keep) =~= filter(rows, views));
+                let taken = choose|taken: Seq<Seq<RecordBatch>>| #[trigger]
+                    chain.can_send(taken, true) && rows_of_workers(sent) == filter(
+                        rows_of_workers(taken),
+                        views,
+                    );
             }
         }
     }

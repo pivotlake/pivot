@@ -1,14 +1,20 @@
 //! What SQL calculates from values: each function here returns what the definition of a plan
 //! says for its values, or fails the query where the kit cannot calculate that.
 //!
-//! - Comparisons: whole numbers, booleans, dates, and decimals of one scale.
-//! - Arithmetic: whole numbers (not too large to multiply in 128 bits) and floats of 64 bits.
-//! - Casts: between whole numbers, and of whole numbers and decimals to floats of 64 bits.
+//! - Comparisons: whole numbers, booleans, dates, decimals of one scale, floats of 64 bits and
+//!   text.
+//! - Arithmetic: whole numbers and decimals (not too large to add or multiply in 128 bits) and
+//!   floats of 64 bits. Decimals are not divided: a plan divides floats.
+//! - Casts: between whole numbers, decimals and floats of 64 bits, but not of a float to a whole
+//!   number.
 //! - Rounding: floats of 64 bits.
 
 use super::kit_value::ExecValue;
 use dispatch::UnaryError;
-use sql_semantics::calculations::{convert_decimal, round_float_to_places};
+use sql_semantics::calculations::{
+    convert_decimal, convert_to_decimal, divide_and_round, find_power_of_ten,
+    round_float_to_places,
+};
 use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::sql::expression::{CompareType, compare, is_comparison_true, not};
 use sql_semantics::sql::float::{
@@ -16,8 +22,11 @@ use sql_semantics::sql::float::{
     subtract_floats,
 };
 use sql_semantics::sql::number::{
-    ArithmeticOperator, NumberType, calculate, calculate_exactly, cast, round_number, wrap_around,
+    ArithmeticOperator, NumberType, add_zeros, calculate, calculate_exactly, cast,
+    divide_towards_zero, round_number, wrap_around,
 };
+use sql_semantics::sql::value::{Value, are_bytes_before, find_place_of_float};
+use vstd::arithmetic::power::{lemma_pow0, pow};
 use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse};
 use vstd::prelude::*;
 
@@ -83,9 +92,62 @@ fn check_comparison(compare_type: CompareType, is_less: bool, is_equal: bool) ->
     }
 }
 
+/// Where a float is in the order that SQL has all floats in.
+fn find_place(value: f64) -> (place: i128)
+    ensures
+        place == find_place_of_float(value),
+{
+    let bits = value.to_bits();
+    if bits >= 0x8000_0000_0000_0000 {
+        -1 - ((bits - 0x8000_0000_0000_0000) as i128)
+    } else {
+        bits as i128
+    }
+}
+
+/// Whether `left` sorts before `right` byte by byte, and whether both are the same.
+fn compare_bytes(left: &[u8], right: &[u8]) -> (order: (bool, bool))
+    ensures
+        order.0 == are_bytes_before(left@, right@),
+        order.1 == (left@ == right@),
+{
+    let mut same: usize = 0;
+    assert(left@.skip(0) =~= left@ && right@.skip(0) =~= right@);
+    while same < left.len() && same < right.len() && left[same] == right[same]
+        invariant
+            same <= left.len(),
+            same <= right.len(),
+            forall|i: int| 0 <= i < same ==> left@[i] == right@[i],
+            are_bytes_before(left@, right@) == are_bytes_before(
+                left@.skip(same as int),
+                right@.skip(same as int),
+            ),
+        decreases left.len() - same,
+    {
+        proof {
+            let (left_rest, right_rest) = (left@.skip(same as int), right@.skip(same as int));
+            assert(left_rest[0] == right_rest[0]);
+            assert(left_rest.drop_first() =~= left@.skip(same + 1));
+            assert(right_rest.drop_first() =~= right@.skip(same + 1));
+        }
+        same += 1;
+    }
+    let ghost (left_rest, right_rest) = (left@.skip(same as int), right@.skip(same as int));
+    if same == left.len() || same == right.len() {
+        assert(left_rest.len() == 0 || right_rest.len() == 0);
+        if left.len() == right.len() {
+            assert(left@ =~= right@);
+        }
+        (left.len() < right.len(), left.len() == right.len())
+    } else {
+        assert(left_rest[0] == left@[same as int] && right_rest[0] == right@[same as int]);
+        (left[same] < right[same], false)
+    }
+}
+
 /// `left compare_type right`, which is NULL if one side is.
 pub fn compare_values(left: ExecValue, compare_type: CompareType, right: ExecValue) -> (result:
-    Result<ExecValue, UnaryError>)
+    Result<ExecValue<'static>, UnaryError>)
     ensures
         result matches Ok(value) ==> value@ == compare(left@, compare_type, right@),
 {
@@ -112,12 +174,20 @@ pub fn compare_values(left: ExecValue, compare_type: CompareType, right: ExecVal
                 Err(create_error("the kit does not compare decimals of different scales"))
             }
         },
+        (ExecValue::Float(left), ExecValue::Float(right)) => {
+            let (left, right) = (find_place(left), find_place(right));
+            Ok(ExecValue::Boolean(check_comparison(compare_type, left < right, left == right)))
+        },
+        (ExecValue::Text(left), ExecValue::Text(right)) => {
+            let (is_before, is_same) = compare_bytes(left, right);
+            Ok(ExecValue::Boolean(check_comparison(compare_type, is_before, is_same)))
+        },
         _ => Err(create_error("the kit does not compare values of these types")),
     }
 }
 
 /// `NOT value`
-pub fn negate_condition(value: ExecValue) -> (result: Result<ExecValue, UnaryError>)
+pub fn negate_condition(value: ExecValue) -> (result: Result<ExecValue<'static>, UnaryError>)
     ensures
         result matches Ok(negated) ==> negated@ == not(value@),
 {
@@ -235,13 +305,135 @@ fn wrap_integer(value: i128, smallest: i128, largest: i128) -> (result: Result<i
     }
 }
 
+/// Digits up to this number can be multiplied in 128 bits.
+const FEW_DIGITS: i128 = 0x4000_0000_0000_0000;
+
+/// Digits up to this number can be added in 128 bits.
+const MANY_DIGITS: i128 = 0x2000_0000_0000_0000_0000_0000_0000_0000;
+
+/// `digits` followed by `count` zeros. Fails for a negative count, and for more digits than
+/// the kit multiplies.
+fn add_zeros_to(digits: i128, count: i64) -> (result: Result<i128, UnaryError>)
+    ensures
+        result matches Ok(longer) ==> count >= 0 && longer == add_zeros(digits as int, count as int),
+{
+    if count == 0 {
+        proof {
+            lemma_pow0(10);
+        }
+        return Ok(digits);
+    }
+    if count < 0 || count > 18 || digits < -FEW_DIGITS || digits > FEW_DIGITS {
+        return Err(create_error("a decimal has too many digits for the kit to change its scale"));
+    }
+    let power = find_power_of_ten(count as u32);
+    assert(-(FEW_DIGITS * 0x7fff_ffff_ffff_ffff) <= digits * power <= FEW_DIGITS
+        * 0x7fff_ffff_ffff_ffff) by (nonlinear_arith)
+        requires
+            -FEW_DIGITS <= digits <= FEW_DIGITS,
+            0 < power <= 0x7fff_ffff_ffff_ffff,
+    ;
+    assert(FEW_DIGITS * 0x7fff_ffff_ffff_ffff < i128::MAX) by (compute);
+    Ok(digits * power)
+}
+
+/// The exact result of a calculation with the digits of decimals, where `None` stands for
+/// NULL. Fails for more digits than the kit calculates with, and for the remainder of a
+/// division by a negative number.
+fn calculate_digits(left: i128, operator: &ArithmeticOperator, right: i128) -> (result: Result<
+    Option<i128>,
+    UnaryError,
+>)
+    ensures
+        result matches Ok(exact) ==> calculate_exactly(left as int, *operator, right as int)
+            == match exact {
+            Some(exact) => Some(exact as int),
+            None => None,
+        },
+{
+    match operator {
+        ArithmeticOperator::Add => {
+            if left < -MANY_DIGITS || left > MANY_DIGITS || right < -MANY_DIGITS || right
+                > MANY_DIGITS {
+                return Err(create_error("a decimal has too many digits for the kit to add"));
+            }
+            assert(calculate_exactly(left as int, *operator, right as int) == Some(left + right));
+            Ok(Some(left + right))
+        },
+        ArithmeticOperator::Subtract => {
+            if left < -MANY_DIGITS || left > MANY_DIGITS || right < -MANY_DIGITS || right
+                > MANY_DIGITS {
+                return Err(create_error("a decimal has too many digits for the kit to subtract"));
+            }
+            Ok(Some(left - right))
+        },
+        ArithmeticOperator::Multiply => {
+            if left < -FEW_DIGITS || left > FEW_DIGITS || right < -FEW_DIGITS || right
+                > FEW_DIGITS {
+                return Err(create_error("a decimal has too many digits for the kit to multiply"));
+            }
+            assert(-(FEW_DIGITS * FEW_DIGITS) <= left * right <= FEW_DIGITS * FEW_DIGITS)
+                by (nonlinear_arith)
+                requires
+                    -FEW_DIGITS <= left <= FEW_DIGITS,
+                    -FEW_DIGITS <= right <= FEW_DIGITS,
+            ;
+            assert(FEW_DIGITS * FEW_DIGITS == 0x1000_0000_0000_0000_0000_0000_0000_0000)
+                by (compute);
+            Ok(Some(left * right))
+        },
+        ArithmeticOperator::Remainder => {
+            if right == 0 {
+                Ok(None)
+            } else if right < 0 || left == i128::MIN {
+                Err(create_error("the kit does not divide by a negative number"))
+            } else if left < 0 {
+                let rest = (-left) % right;
+                assert(rest == (-(left as int)) % (right as int));
+                assert(calculate_exactly(left as int, *operator, right as int) == Some(
+                    -(rest as int),
+                ));
+                Ok(Some(-rest))
+            } else {
+                assert(calculate_exactly(left as int, *operator, right as int) == Some(
+                    (left % right) as int,
+                ));
+                Ok(Some(left % right))
+            }
+        },
+        ArithmeticOperator::Divide => Err(create_error("decimals are not divided")),
+    }
+}
+
+/// A decimal with `digits`, if a type with `precision` digits has it.
+fn create_decimal_value(digits: i128, precision: u8, scale: u8) -> (result: Result<
+    ExecValue<'static>,
+    UnaryError,
+>)
+    ensures
+        result matches Ok(value) ==> {
+            &&& -pow(10, precision as nat) < digits < pow(10, precision as nat)
+            &&& value@ == (Value::Decimal { digits: digits as int, scale: scale as int })
+        },
+{
+    if precision > 38 || scale > 38 {
+        return Err(create_error("the kit does not have decimals of this type"));
+    }
+    let limit = find_power_of_ten(precision as u32);
+    if -limit < digits && digits < limit {
+        Ok(ExecValue::Decimal { digits, scale: scale as i8 })
+    } else {
+        Err(create_error("a number has more digits than the decimal it is cast to"))
+    }
+}
+
 /// `left operator right` with a result of type `result_type`, which is NULL if one side is.
 pub fn calculate_values(
     left: ExecValue,
     operator: &ArithmeticOperator,
     right: ExecValue,
     result_type: ExecNumberType,
-) -> (result: Result<ExecValue, UnaryError>)
+) -> (result: Result<ExecValue<'static>, UnaryError>)
     ensures
         result matches Ok(value) ==> value@ == calculate(left@, *operator, right@, result_type@),
 {
@@ -265,6 +457,26 @@ pub fn calculate_values(
                 None => Ok(ExecValue::Null),
             }
         },
+        (
+            ExecValue::Decimal { digits: left, scale: left_scale },
+            ExecValue::Decimal { digits: right, scale: right_scale },
+            ExecNumberType::Decimal { precision: _, scale },
+        ) => {
+            if scale > 38 {
+                return Err(create_error("the kit does not have decimals of this type"));
+            }
+            let (left, right) = match operator {
+                ArithmeticOperator::Multiply => (left, right),
+                _ => (
+                    add_zeros_to(left, scale as i64 - left_scale as i64)?,
+                    add_zeros_to(right, scale as i64 - right_scale as i64)?,
+                ),
+            };
+            match calculate_digits(left, operator, right)? {
+                Some(digits) => Ok(ExecValue::Decimal { digits, scale: scale as i8 }),
+                None => Ok(ExecValue::Null),
+            }
+        },
         (ExecValue::Float(left), ExecValue::Float(right), ExecNumberType::Double) => Ok(
             ExecValue::Float(
                 match operator {
@@ -282,7 +494,7 @@ pub fn calculate_values(
 
 /// `CAST(value AS target)`
 pub fn cast_value(value: ExecValue, target: ExecNumberType) -> (result: Result<
-    ExecValue,
+    ExecValue<'static>,
     UnaryError,
 >)
     ensures
@@ -309,13 +521,63 @@ pub fn cast_value(value: ExecValue, target: ExecNumberType) -> (result: Result<
             }
         },
         (ExecValue::Float(value), ExecNumberType::Double) => Ok(ExecValue::Float(value)),
+        (ExecValue::Integer(value), ExecNumberType::Decimal { precision, scale }) => {
+            let digits = add_zeros_to(value, scale as i64)?;
+            create_decimal_value(digits, precision, scale)
+        },
+        (
+            ExecValue::Decimal { digits, scale: old_scale },
+            ExecNumberType::Decimal { precision, scale },
+        ) => {
+            if old_scale as i64 <= scale as i64 {
+                let digits = add_zeros_to(digits, scale as i64 - old_scale as i64)?;
+                create_decimal_value(digits, precision, scale)
+            } else if old_scale as i64 - scale as i64 <= 38 && digits > i128::MIN {
+                let dropped = find_power_of_ten((old_scale as i64 - scale as i64) as u32);
+                create_decimal_value(divide_and_round(digits, dropped), precision, scale)
+            } else {
+                Err(create_error("the kit does not cast a decimal of this scale"))
+            }
+        },
+        (ExecValue::Decimal { digits, scale }, ExecNumberType::Integer { smallest, largest }) => {
+            if scale < 0 || scale > 38 || digits == i128::MIN {
+                return Err(create_error("the kit does not cast a decimal of this scale"));
+            }
+            let divisor = find_power_of_ten(scale as u32);
+            let whole = if digits < 0 {
+                -((-digits) / divisor)
+            } else {
+                digits / divisor
+            };
+            assert(whole == divide_towards_zero(digits as int, divisor as int));
+            if smallest <= whole && whole <= largest {
+                Ok(ExecValue::Integer(whole))
+            } else {
+                Err(create_error("a number is too large for the type it is cast to"))
+            }
+        },
+        (ExecValue::Decimal { digits, scale }, ExecNumberType::HugeInteger) => {
+            if scale < 0 || scale > 38 || digits == i128::MIN {
+                return Err(create_error("the kit does not cast a decimal of this scale"));
+            }
+            Ok(ExecValue::Integer(divide_and_round(digits, find_power_of_ten(scale as u32))))
+        },
+        (ExecValue::Float(value), ExecNumberType::Decimal { precision, scale }) => {
+            if precision > 38 || scale > 38 {
+                return Err(create_error("the kit does not have decimals of this type"));
+            }
+            match convert_to_decimal(value, precision as u32, scale as u32) {
+                Some(digits) => Ok(ExecValue::Decimal { digits, scale: scale as i8 }),
+                None => Err(create_error("a float has more digits than the decimal it is cast to")),
+            }
+        },
         _ => Err(create_error("the kit does not cast a value of this type to that type")),
     }
 }
 
 /// `ROUND(value, places)` with a result of type `result_type`.
 pub fn round_value(value: ExecValue, places: i32, result_type: ExecNumberType) -> (result: Result<
-    ExecValue,
+    ExecValue<'static>,
     UnaryError,
 >)
     ensures
