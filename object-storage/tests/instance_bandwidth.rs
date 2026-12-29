@@ -7,30 +7,57 @@ use object_storage::{
     look_up_instance_bandwidth,
 };
 
-/// Serve a metadata service that hands out a session token and then names
+/// Serve the EC2 metadata service: it hands out a session token and then names
 /// `instance_type` to the request carrying it. Returns its endpoint.
-fn spawn_metadata_service(instance_type: &'static str) -> String {
+fn spawn_ec2_metadata_service(instance_type: &'static str) -> String {
+    spawn_metadata_service(move |request| {
+        if request[0].starts_with("PUT /latest/api/token") {
+            ("200 OK", "session-token")
+        } else if request.iter().any(|line| line.ends_with("session-token")) {
+            ("200 OK", instance_type)
+        } else {
+            ("401 Unauthorized", "")
+        }
+    })
+}
+
+/// Serve the GCE metadata service: it has no session token to hand out, and
+/// names `machine_type` to a request that asks for Google's metadata. Returns
+/// its endpoint.
+fn spawn_gce_metadata_service(machine_type: &'static str) -> String {
+    spawn_metadata_service(move |request| {
+        if !request[0].starts_with("GET ") {
+            ("405 Method Not Allowed", "")
+        } else if request[0].starts_with("GET /computeMetadata/v1/instance/machine-type ")
+            && request.iter().any(|line| line == "Metadata-Flavor: Google")
+        {
+            ("200 OK", machine_type)
+        } else {
+            ("403 Forbidden", "")
+        }
+    })
+}
+
+/// Serve two requests, each with the status and body `respond` gives for its
+/// request line and headers. Returns the endpoint.
+fn spawn_metadata_service(
+    respond: impl Fn(&[String]) -> (&'static str, &'static str) + Send + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
 
     thread::spawn(move || {
         for stream in listener.incoming().take(2) {
             let mut stream = stream.unwrap();
-            let head: Vec<String> = BufReader::new(&stream)
+            let request: Vec<String> = BufReader::new(&stream)
                 .lines()
                 .map(Result::unwrap)
                 .take_while(|line| !line.is_empty())
                 .collect();
-            let body = if head[0].starts_with("PUT /latest/api/token") {
-                "session-token"
-            } else if head.iter().any(|line| line.ends_with("session-token")) {
-                instance_type
-            } else {
-                ""
-            };
+            let (status, body) = respond(&request);
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -62,6 +89,19 @@ fn a_bursting_instance_type_has_a_baseline_below_its_burst() {
 }
 
 #[test]
+fn a_gce_machine_type_has_its_published_bandwidth() {
+    let bandwidth = find_instance_type_bandwidth("c4-standard-16").unwrap();
+
+    assert_eq!(
+        bandwidth,
+        InstanceBandwidth {
+            baseline_bits_per_second: 23_000_000_000,
+            burst_bits_per_second: 23_000_000_000,
+        }
+    );
+}
+
+#[test]
 fn an_unknown_instance_type_is_an_error() {
     let result = find_instance_type_bandwidth("z99.huge");
 
@@ -72,12 +112,21 @@ fn an_unknown_instance_type_is_an_error() {
 }
 
 #[test]
-fn the_bandwidth_is_looked_up_from_the_metadata_service() {
-    let endpoint = spawn_metadata_service("c8g.4xlarge");
+fn the_bandwidth_is_looked_up_from_the_ec2_metadata_service() {
+    let endpoint = spawn_ec2_metadata_service("c8g.4xlarge");
 
     let bandwidth = look_up_instance_bandwidth(&endpoint).unwrap();
 
     assert_eq!(bandwidth.baseline_bits_per_second, 7_500_000_000);
+}
+
+#[test]
+fn the_bandwidth_is_looked_up_from_the_gce_metadata_service() {
+    let endpoint = spawn_gce_metadata_service("projects/123/machineTypes/n2-standard-32");
+
+    let bandwidth = look_up_instance_bandwidth(&endpoint).unwrap();
+
+    assert_eq!(bandwidth.baseline_bits_per_second, 32_000_000_000);
 }
 
 #[test]
