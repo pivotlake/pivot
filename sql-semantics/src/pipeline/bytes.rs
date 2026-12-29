@@ -59,6 +59,19 @@ pub fn read_u32(bytes: &[u8], start: usize) -> (number: u32)
     trusted_body!(u32::from_le(unsafe { bytes.as_ptr().add(start).cast::<u32>().read_unaligned() }))
 }
 
+/// The same for 2 bytes.
+#[verifier::external_body]
+#[inline(always)]
+pub fn read_u16(bytes: &[u8], start: usize) -> (number: u16)
+    requires
+        start + 2 <= bytes.len(),
+    ensures
+        number == number_of(bytes@.subrange(start as int, start + 2)),
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(u16::from_le(unsafe { bytes.as_ptr().add(start).cast::<u16>().read_unaligned() }))
+}
+
 /// The same for 8 bytes.
 #[verifier::external_body]
 #[inline(always)]

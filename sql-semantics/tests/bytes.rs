@@ -1,8 +1,8 @@
 //! Hashes and compares texts, and reads numbers out of bytes.
 
 use sql_semantics::pipeline::bytes::{
-    are_same_bytes, hash_bytes, read_reversed_u64, read_reversed_u128, read_u32, read_u64,
-    write_u64,
+    are_same_bytes, hash_bytes, read_reversed_u64, read_reversed_u128, read_u16, read_u32,
+    read_u64, write_u64,
 };
 use sql_semantics::scan::decoding::signed_numbers::read_signed_number_at;
 use std::collections::HashSet;
@@ -39,6 +39,7 @@ fn numbers_are_read_from_any_place() {
         let number = u64::from_le_bytes(from_start[..8].try_into().unwrap());
         assert_eq!(read_u64(&bytes, start), number);
         assert_eq!(read_u32(&bytes, start), number as u32);
+        assert_eq!(read_u16(&bytes, start), number as u16);
     }
 }
 
