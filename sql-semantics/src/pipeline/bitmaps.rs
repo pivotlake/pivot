@@ -149,6 +149,11 @@ pub assume_specification[ BitmapBuilder::len ](builder: &BitmapBuilder) -> (len:
         len == builder.values().len(),
 ;
 
+pub assume_specification[ BitmapBuilder::is_empty ](builder: &BitmapBuilder) -> (is_empty: bool)
+    ensures
+        is_empty == (builder.values().len() == 0),
+;
+
 /// Adds `count` bits of `src`, from the one at `src_bit` on.
 pub assume_specification[ BitmapBuilder::append_bits ](
     builder: &mut BitmapBuilder,

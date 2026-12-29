@@ -24,7 +24,7 @@ use crate::scan::decoding::marks::read_marks;
 use crate::scan::decoding::marks::{marks_count_values, values_of_two_parts, zero_has_no_marks};
 use crate::scan::decoding::one_bit_levels::read_one_bit_marks;
 use crate::scan::decoding::page_parts::count_bits;
-use crate::scan::decoding::runs::{RunReader, fill_places};
+use crate::scan::decoding::runs::{Run, RunReader, fill_places};
 use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
 use crate::scan::decoding::texts::has_buffers_of;
@@ -57,8 +57,8 @@ pub struct OpenPage {
     /// The level that a row with a value has. It is 0 if no value can be missing.
     max_level: u16,
     levels: Ghost<Seq<nat>>,
-    /// If a value can be missing, this has a bit for each row, which is set if the row has one.
-    marks: SlabColumn<u8>,
+    /// Has a bit for each row, which is set if the row has a value. `None` if all rows have one.
+    marks: Option<SlabColumn<u8>>,
     value_bytes: SplitBytes,
     values: ValueReader,
     /// How many rows were read or left out.
@@ -93,7 +93,13 @@ impl OpenPage {
         &&& self.has_encoding_of(self.page.bytes())
         &&& self.values.is_in(self.value_bytes.bytes())
         &&& self.values.done() == count_values(self.levels@, max_level, self.done as nat)
-        &&& max_level > 0 ==> self.has_marks_of_levels()
+        &&& max_level == 0 ==> self.marks is None
+        &&& max_level > 0 ==> are_marks_of(
+            self.marks,
+            self.levels@,
+            max_level,
+            self.row_count as nat,
+        )
     }
 
     /// If the page has positions in a dictionary, the encoding has the bytes of that.
@@ -116,17 +122,11 @@ impl OpenPage {
     }
 
     pub proof fn all_have_values_without_levels(&self)
+        requires
+            self.is_valid(),
         ensures
             self.max_level() == 0 ==> forall|row: int| #[trigger] self.has_value(row),
     {
-    }
-
-    closed spec fn has_marks_of_levels(&self) -> bool {
-        &&& self.row_count <= self.levels@.len()
-        &&& self.row_count <= 8 * self.marks.values().len()
-        &&& forall|row: int|
-            0 <= row < self.row_count ==> #[trigger] is_bit_set(self.marks.values(), row) == (
-            self.levels@[row] == self.max_level)
     }
 
     pub closed spec fn page(&self) -> StoredPage {
@@ -154,7 +154,7 @@ impl OpenPage {
     }
 
     pub closed spec fn has_value(&self, row: int) -> bool {
-        self.max_level == 0 || is_bit_set(self.marks.values(), row)
+        self.marks matches Some(marks) ==> is_bit_set(marks.values(), row)
     }
 
     /// The value of the page's row at `row`.
@@ -213,7 +213,7 @@ impl OpenPage {
         let bytes = open_bytes(allocator, encoded, buffers, physical_type)?;
         let (levels, value_bytes) = split_levels(&bytes, max_level)?;
         let marks = if max_level == 0 {
-            create_slab_column(allocator, 0)?
+            None
         } else {
             mark_values(allocator, &levels, max_level, row_count)?
         };
@@ -271,6 +271,15 @@ impl OpenPage {
         self.done < self.row_count
     }
 
+    /// Whether it is known without looking at each row that all of them have a value.
+    pub fn have_all_values(&self) -> (have_all: bool)
+        ensures
+            have_all ==> forall|row: int| #[trigger] self.has_value(row),
+            !have_all && self.is_valid() ==> self.max_level() > 0,
+    {
+        self.marks.is_none()
+    }
+
     /// How many of the next `count` rows have a value.
     fn count_next_values(&self, count: usize) -> (value_count: usize)
         requires
@@ -283,21 +292,21 @@ impl OpenPage {
                 self.max_level as nat,
                 (self.done + count) as nat,
             ),
-            self.max_level > 0 ==> value_count == count_set_bits(
-                self.marks.values(),
-                self.done as int,
-                count as nat,
-            ),
-            self.max_level == 0 ==> value_count == count,
+            value_count == self.count_marked(count as nat),
     {
-        if self.max_level == 0 {
+        let Some(marks) = &self.marks else {
+            proof {
+                let max_level = self.max_level as nat;
+                all_rows_are_counted(self.levels@, max_level, self.done as nat);
+                all_rows_are_counted(self.levels@, max_level, (self.done + count) as nat);
+            }
             return count;
-        }
+        };
         proof {
             let max_level = self.max_level as nat;
             let left = self.levels@.skip(self.done as int);
             marks_count_values(
-                self.marks.values(),
+                marks.values(),
                 self.done as int,
                 left,
                 max_level,
@@ -305,7 +314,7 @@ impl OpenPage {
             );
             values_of_two_parts(self.levels@, max_level, self.done as nat, count as nat);
         }
-        count_set(self.marks.as_slice(), self.done, count)
+        count_set(marks.as_slice(), self.done, count)
     }
 
     /// Which value the row after the next `i` has.
@@ -316,21 +325,10 @@ impl OpenPage {
             self.done() + count <= self.page().row_count(),
         ensures
             self.has_value(self.done + i) ==> {
-                let earlier = if self.max_level == 0 {
-                    i
-                } else {
-                    count_set_bits(self.marks.values(), self.done as int, i as nat) as int
-                };
-                &&& self.max_level > 0 ==> earlier < count_set_bits(
-                    self.marks.values(),
-                    self.done as int,
-                    count as nat,
-                )
-                &&& self.max_level > 0 && count_set_bits(
-                    self.marks.values(),
-                    self.done as int,
-                    count as nat,
-                ) == count ==> earlier == i
+                let earlier = self.count_marked(i as nat);
+                let all = self.count_marked(count as nat);
+                &&& earlier < all
+                &&& all == count ==> earlier == i
                 &&& self.value(column_type, self.done + i) == encoded_value(
                     self.value_bytes(),
                     self.encoding(),
@@ -341,14 +339,14 @@ impl OpenPage {
             },
             !self.has_value(self.done + i) ==> {
                 &&& self.value(column_type, self.done + i) == Some(Value::Null)
-                &&& count_set_bits(self.marks.values(), self.done as int, count as nat) < count
+                &&& self.count_marked(count as nat) < count
             },
     {
         hide(encoded_value);
-        if self.max_level > 0 {
-            let max_level = self.max_level as nat;
+        let max_level = self.max_level as nat;
+        if let Some(marks) = self.marks {
             let left = self.levels@.skip(self.done as int);
-            let marks = self.marks.values();
+            let marks = marks.values();
             marks_count_values(marks, self.done as int, left, max_level, i as nat);
             values_of_two_parts(self.levels@, max_level, self.done as nat, i as nat);
             assert(is_bit_set(marks, self.done + i) == (self.levels@[self.done + i] == max_level));
@@ -357,6 +355,17 @@ impl OpenPage {
             } else {
                 other_rows_are_not_counted(marks, self.done as int, i, count);
             }
+        } else {
+            all_rows_are_counted(self.levels@, max_level, self.done as nat);
+            all_rows_are_counted(self.levels@, max_level, (self.done + i) as nat);
+        }
+    }
+
+    /// How many of the next `count` rows have a value.
+    closed spec fn count_marked(&self, count: nat) -> nat {
+        match self.marks {
+            Some(marks) => count_set_bits(marks.values(), self.done as int, count),
+            None => count,
         }
     }
 
@@ -427,8 +436,11 @@ impl OpenPage {
         self.values.read(&self.value_bytes, column_type, dictionary, dense, buffers)?;
         let ghost read = places@;
         let zero = T::create_zero();
-        if value_count < len {
-            expand_present(places, value_count, self.marks.as_slice(), self.done, zero);
+        match &self.marks {
+            Some(marks) if value_count < len => {
+                expand_present(places, value_count, marks.as_slice(), self.done, zero);
+            },
+            _ => {},
         }
         proof {
             let stored_as = StoredAs { physical_type: self.values.physical_type(), column_type };
@@ -443,11 +455,7 @@ impl OpenPage {
                 old(self).next_row_has_value(*column_type, i, len as int);
                 let has_value = old(self).has_value(self.done + i);
                 if has_value {
-                    let earlier = if self.max_level == 0 {
-                        i
-                    } else {
-                        count_set_bits(self.marks.values(), self.done as int, i as nat) as int
-                    };
+                    let earlier = old(self).count_marked(i as nat) as int;
                     assert(places[i] == read[earlier]);
                     assert(read.take(value_count as int)[earlier] == read[earlier]);
                     assert(read[earlier].value_in(*column_type, buffers) == value_of_page(
@@ -504,8 +512,11 @@ impl OpenPage {
         let value_count = self.count_next_values(count);
         self.values.append_booleans(&self.value_bytes, booleans, value_count)?;
         let ghost dense = booleans.values();
-        if value_count < count {
-            booleans.expand_present(count, value_count, self.marks.as_slice(), self.done);
+        match &self.marks {
+            Some(marks) if value_count < count => {
+                booleans.expand_present(count, value_count, marks.as_slice(), self.done);
+            },
+            _ => {},
         }
         proof {
             assert(dense.take(before.len() as int) =~= before);
@@ -522,11 +533,7 @@ impl OpenPage {
             ) by {
                 old(self).next_row_has_value(Type::Boolean, i, count as int);
                 if old(self).has_value(self.done + i) {
-                    let earlier = if self.max_level == 0 {
-                        i
-                    } else {
-                        count_set_bits(self.marks.values(), self.done as int, i as nat) as int
-                    };
+                    let earlier = old(self).count_marked(i as nat) as int;
                     assert(booleans.values()[before.len() + i] == dense[before.len() + earlier]);
                 }
             }
@@ -552,10 +559,9 @@ impl OpenPage {
             count as nat,
             |i: int| self.has_value(first + i),
         );
-        if self.max_level == 0 {
-            marks.append_run(true, count);
-        } else {
-            marks.append_bits(self.marks.as_slice(), first, count);
+        match &self.marks {
+            Some(of_page) => marks.append_bits(of_page.as_slice(), first, count),
+            None => marks.append_run(true, count),
         }
         proof {
             assert(marks.values() =~= expected);
@@ -610,26 +616,87 @@ fn split_levels(page: &SplitBytes, max_level: u16) -> (result: Result<
     Ok((levels, page.skip(4 + len)))
 }
 
-/// Marks each of the first `row_count` rows that has a value. Fails if there are less levels.
-fn mark_values(
-    allocator: &mut SlabAllocator,
-    level_bytes: &[u8],
-    max_level: u16,
-    row_count: usize,
-) -> (result: Result<SlabColumn<u8>, UnaryError>)
-    requires
-        max_level > 0,
-        row_count <= u32::MAX,
-    ensures
-        result matches Ok(marks) ==> {
-            let levels = page_levels(level_bytes@, max_level as nat);
-            &&& row_count <= levels.len()
+/// Whether `marks` say which of the first `row_count` rows have a value.
+spec fn are_marks_of(
+    marks: Option<SlabColumn<u8>>,
+    levels: Seq<nat>,
+    max_level: nat,
+    row_count: nat,
+) -> bool {
+    &&& row_count <= levels.len()
+    &&& match marks {
+        Some(marks) => {
             &&& row_count <= 8 * marks.values().len()
             &&& forall|row: int|
                 0 <= row < row_count ==> #[trigger] is_bit_set(marks.values(), row) == (levels[row]
                     == max_level)
         },
+        None => forall|row: int| 0 <= row < row_count ==> #[trigger] levels[row] == max_level,
+    }
+}
+
+proof fn all_rows_are_counted(levels: Seq<nat>, max_level: nat, row_count: nat)
+    requires
+        max_level > 0 ==> forall|row: int|
+            0 <= row < row_count ==> #[trigger] levels[row] == max_level,
+    ensures
+        count_values(levels, max_level, row_count) == row_count,
+    decreases row_count,
 {
+    if row_count > 0 {
+        all_rows_are_counted(levels, max_level, (row_count - 1) as nat);
+    }
+}
+
+/// Whether one run says that all of the first `row_count` rows have a value.
+fn do_levels_have_all_values(
+    level_bytes: &[u8],
+    max_level: u16,
+    row_count: usize,
+) -> (result: Result<bool, UnaryError>)
+    requires
+        max_level > 0,
+    ensures
+        result matches Ok(have_all) && have_all ==> are_marks_of(
+            None,
+            page_levels(level_bytes@, max_level as nat),
+            max_level as nat,
+            row_count as nat,
+        ),
+{
+    if row_count == 0 {
+        return Ok(true);
+    }
+    let mut reader = RunReader::new(level_bytes, count_bits(max_level));
+    let first_run = reader.read_run(level_bytes, row_count)?;
+    Ok(
+        matches!(first_run, Some(Run::Repeated { number, count })
+            if number == max_level as u32 && count == row_count),
+    )
+}
+
+/// Marks each of the first `row_count` rows that has a value, if not all of them have one. Fails if
+/// there are less levels.
+fn mark_values(
+    allocator: &mut SlabAllocator,
+    level_bytes: &[u8],
+    max_level: u16,
+    row_count: usize,
+) -> (result: Result<Option<SlabColumn<u8>>, UnaryError>)
+    requires
+        max_level > 0,
+        row_count <= u32::MAX,
+    ensures
+        result matches Ok(marks) ==> are_marks_of(
+            marks,
+            page_levels(level_bytes@, max_level as nat),
+            max_level as nat,
+            row_count as nat,
+        ),
+{
+    if do_levels_have_all_values(level_bytes, max_level, row_count)? {
+        return Ok(None);
+    }
     // There is room for one more word than the marks need.
     let byte_count = row_count / 8 + 16;
     let mut column = create_slab_column(allocator, byte_count)?;
@@ -640,7 +707,7 @@ fn mark_values(
             reveal_with_fuel(bits_for, 2);
         }
         read_one_bit_marks(&mut reader, level_bytes, marks, row_count)?;
-        return Ok(column);
+        return Ok(Some(column));
     }
     fill_places(marks, 0);
     proof {
@@ -657,7 +724,7 @@ fn mark_values(
     proof {
         assert(column.values() =~= marked);
     }
-    Ok(column)
+    Ok(Some(column))
 }
 
 /// The bytes of a page that can be read here.

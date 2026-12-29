@@ -10,6 +10,7 @@ pub mod open_page;
 pub mod page_values;
 pub mod ranges;
 pub mod row_groups;
+pub mod row_marks;
 pub mod table;
 pub mod value_reader;
 pub mod variants;

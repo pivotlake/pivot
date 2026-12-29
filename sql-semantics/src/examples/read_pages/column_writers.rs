@@ -10,6 +10,7 @@ use super::open_page::is_row;
 use super::page_values::HeldValue;
 #[cfg(verus_only)]
 use super::page_values::StoredAs;
+use super::row_marks::RowMarks;
 #[cfg(verus_only)]
 use super::value_reader::is_dictionary_of;
 #[cfg(verus_only)]
@@ -46,39 +47,20 @@ pub struct ValueWriter<'a, T: HeldValue> {
     column_type: &'a Type,
     dictionary: Option<&'a ValueTable<T>>,
     values: SlabColumn<T>,
-    /// Which rows are not NULL, if some can be.
-    marks: Option<BitmapBuilder>,
+    marks: RowMarks,
     /// The pages that have the longer texts.
     buffers: Vec<Bytes>,
-    capacity: Ghost<nat>,
-    max_level: Ghost<u16>,
     physical_type: Ghost<PhysicalType>,
     /// The bytes that the dictionary was read from.
     dictionary_bytes: Ghost<Seq<u8>>,
 }
 
-/// Whether there is a mark for each of the rows, if one can be NULL.
-spec fn are_marks_for(marks: Option<BitmapBuilder>, max_level: u16, row_count: nat, capacity: nat) -> bool {
-    match marks {
-        Some(marks) => {
-            &&& max_level > 0
-            &&& marks.values().len() == row_count
-            &&& marks.capacity() == capacity
-        },
-        None => max_level == 0,
-    }
-}
-
 impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
     closed spec fn is_valid(&self) -> bool {
         &&& T::is_for(*self.column_type)
-        &&& self.values.values().len() <= self.capacity@ == self.values.capacity()
-        &&& are_marks_for(
-            self.marks,
-            self.max_level@,
-            self.values.values().len(),
-            self.capacity@,
-        )
+        &&& self.marks.is_valid()
+        &&& self.marks.row_count() == self.values.values().len()
+        &&& self.marks.capacity() == self.values.capacity()
         &&& self.dictionary matches Some(dictionary) ==> {
             &&& dictionary.is_valid()
             &&& is_dictionary_of(
@@ -95,7 +77,7 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
     }
 
     closed spec fn capacity(&self) -> nat {
-        self.capacity@
+        self.marks.capacity()
     }
 
     closed spec fn column_type(&self) -> Type {
@@ -103,7 +85,7 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
     }
 
     closed spec fn can_write(&self, page: OpenPage) -> bool {
-        &&& page.max_level() == self.max_level@
+        &&& page.max_level() == self.marks.max_level()
         &&& page.physical_type() == self.physical_type@
         &&& page.encoding() matches ValueEncoding::Dictionary(bytes) ==> bytes
             == self.dictionary_bytes@
@@ -112,7 +94,7 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
     closed spec fn has_row(&self, i: int, value: Option<Value>) -> bool {
         is_row(
             self.values.values()[i],
-            has_mark(self.marks, i),
+            self.marks.has_value(i),
             value,
             *self.column_type,
             bytes_of_buffers(self.buffers@),
@@ -130,9 +112,7 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
         let places = self.values.spare_mut(count);
         page.read(self.column_type, self.dictionary, places, &mut self.buffers)?;
         let ghost read = places@;
-        if let Some(marks) = &mut self.marks {
-            page.append_marks(first, count, marks);
-        }
+        self.marks.append(page, first, count);
         proof {
             let buffers = bytes_of_buffers(self.buffers@);
             let more = buffers.skip(buffers_before.len() as int);
@@ -150,13 +130,9 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
                 #[trigger] page_before.value(*self.column_type, page_before.done() + i),
             ) by {
                 assert(self.values.values()[before.row_count() + i] == read[i]);
-                assert(has_mark(self.marks, before.row_count() + i) == page_before.has_value(
+                assert(self.marks.has_value(before.row_count() + i) == page_before.has_value(
                     page_before.done() + i,
-                )) by {
-                    if self.marks is None {
-                        page_before.all_have_values_without_levels();
-                    }
-                }
+                ));
             }
             if let Some(dictionary) = self.dictionary {
                 let stored_as = StoredAs {
@@ -185,7 +161,7 @@ impl<'a, T: HeldValue> ValueWriter<'a, T> {
         physical_type: PhysicalType,
         dictionary: Seq<u8>,
     ) -> bool {
-        &&& self.max_level@ == max_level
+        &&& self.marks.max_level() == max_level
         &&& self.physical_type@ == physical_type
         &&& self.dictionary_bytes@ == dictionary
     }
@@ -244,7 +220,7 @@ impl<'a, T: HeldValue> ValueWriter<'a, T> {
             },
     {
         let values = create_slab_column(allocator, capacity)?;
-        let marks = create_marks(allocator, capacity, max_level);
+        let marks = RowMarks::new(allocator, capacity, max_level);
         let (values_of_dictionary, buffers) = match dictionary {
             Some(dictionary) => (Some(dictionary.get_values()), dictionary.create_buffers()),
             None => (None, Vec::new()),
@@ -256,8 +232,6 @@ impl<'a, T: HeldValue> ValueWriter<'a, T> {
                 values,
                 marks,
                 buffers,
-                capacity: Ghost(capacity as nat),
-                max_level: Ghost(max_level),
                 physical_type,
                 dictionary_bytes,
             },
@@ -287,16 +261,23 @@ impl<'a, T: HeldValue> ValueWriter<'a, T> {
             assert forall|row: int|
                 #![trigger values[row]]
                 0 <= row < values.len() implies {
-                &&& has_mark(self.marks, row) ==> values[row].value_in(*self.column_type, buffers)
+                &&& self.marks.has_value(row) ==> values[row].value_in(*self.column_type, buffers)
                     == Some(rows@[row])
-                &&& !has_mark(self.marks, row) ==> values[row].can_be_unmarked(buffers) && rows@[row]
-                    == Value::Null
+                &&& !self.marks.has_value(row) ==> {
+                    &&& values[row].can_be_unmarked(buffers)
+                    &&& rows@[row] == Value::Null
+                }
             } by {
                 assert(self.has_row(row, Some(rows@[row])));
             }
         }
-        let column = T::create_column(self.values, self.buffers, self.marks, self.column_type)?;
+        let marks = self.marks.finish();
+        let column = T::create_column(self.values, self.buffers, marks, self.column_type)?;
         proof {
+            assert forall|row: int| 0 <= row < rows@.len() implies #[trigger] column.values()[row]
+                == rows@[row] by {
+                assert(has_mark(marks, row) == self.marks.has_value(row));
+            }
             assert(column.values() =~= rows@);
         }
         Ok(column)
@@ -306,21 +287,14 @@ impl<'a, T: HeldValue> ValueWriter<'a, T> {
 /// Writes a column of booleans.
 pub struct BooleanWriter {
     values: BitmapBuilder,
-    /// Which rows are not NULL, if some can be.
-    marks: Option<BitmapBuilder>,
-    capacity: Ghost<nat>,
-    max_level: Ghost<u16>,
+    marks: RowMarks,
 }
 
 impl ColumnWriter for BooleanWriter {
     closed spec fn is_valid(&self) -> bool {
-        &&& self.values.values().len() <= self.capacity@ == self.values.capacity()
-        &&& are_marks_for(
-            self.marks,
-            self.max_level@,
-            self.values.values().len(),
-            self.capacity@,
-        )
+        &&& self.marks.is_valid()
+        &&& self.marks.row_count() == self.values.values().len()
+        &&& self.marks.capacity() == self.values.capacity()
     }
 
     closed spec fn row_count(&self) -> nat {
@@ -328,7 +302,7 @@ impl ColumnWriter for BooleanWriter {
     }
 
     closed spec fn capacity(&self) -> nat {
-        self.capacity@
+        self.marks.capacity()
     }
 
     closed spec fn column_type(&self) -> Type {
@@ -336,12 +310,12 @@ impl ColumnWriter for BooleanWriter {
     }
 
     closed spec fn can_write(&self, page: OpenPage) -> bool {
-        page.max_level() == self.max_level@
+        page.max_level() == self.marks.max_level()
     }
 
     closed spec fn has_row(&self, i: int, value: Option<Value>) -> bool {
         value == Some(
-            if has_mark(self.marks, i) {
+            if self.marks.has_value(i) {
                 Value::Boolean(self.values.values()[i])
             } else {
                 Value::Null
@@ -354,9 +328,7 @@ impl ColumnWriter for BooleanWriter {
         let ghost before = *self;
         let ghost page_before = *page;
         page.append_booleans(&mut self.values, count)?;
-        if let Some(marks) = &mut self.marks {
-            page.append_marks(first, count, marks);
-        }
+        self.marks.append(page, first, count);
         proof {
             let values = self.values.values();
             assert forall|i: int, value: Option<Value>|
@@ -370,13 +342,9 @@ impl ColumnWriter for BooleanWriter {
                 before.row_count() + i,
                 #[trigger] page_before.value(Type::Boolean, page_before.done() + i),
             ) by {
-                assert(has_mark(self.marks, before.row_count() + i) == page_before.has_value(
+                assert(self.marks.has_value(before.row_count() + i) == page_before.has_value(
                     page_before.done() + i,
-                )) by {
-                    if self.marks is None {
-                        page_before.all_have_values_without_levels();
-                    }
-                }
+                ));
             }
         }
         Ok(())
@@ -385,7 +353,7 @@ impl ColumnWriter for BooleanWriter {
 
 impl BooleanWriter {
     pub closed spec fn is_for(&self, max_level: u16) -> bool {
-        self.max_level@ == max_level
+        self.marks.max_level() == max_level
     }
 
     pub proof fn can_write_pages_of(&self, page: OpenPage, max_level: u16)
@@ -419,9 +387,7 @@ impl BooleanWriter {
     {
         BooleanWriter {
             values: BitmapBuilder::with_capacity(allocator, capacity),
-            marks: create_marks(allocator, capacity, max_level),
-            capacity: Ghost(capacity as nat),
-            max_level: Ghost(max_level),
+            marks: RowMarks::new(allocator, capacity, max_level),
         }
     }
 
@@ -435,30 +401,17 @@ impl BooleanWriter {
             column.values() == rows@,
             column.column_type() == Type::Boolean,
     {
-        let column = create_boolean_column(self.values, self.marks);
+        let marks = self.marks.finish();
+        let column = create_boolean_column(self.values, marks);
         proof {
             assert forall|i: int| 0 <= i < rows@.len() implies #[trigger] column.values()[i]
                 == rows@[i] by {
                 assert(self.has_row(i, Some(rows@[i])));
+                assert(has_mark(marks, i) == self.marks.has_value(i));
             }
             assert(column.values() =~= rows@);
         }
         column
-    }
-}
-
-fn create_marks(allocator: &mut SlabAllocator, capacity: usize, max_level: u16) -> (marks: Option<
-    BitmapBuilder,
->)
-    requires
-        capacity <= MAX_NEW_ROWS,
-    ensures
-        are_marks_for(marks, max_level, 0, capacity as nat),
-{
-    if max_level == 0 {
-        None
-    } else {
-        Some(BitmapBuilder::with_capacity(allocator, capacity))
     }
 }
 

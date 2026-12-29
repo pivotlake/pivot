@@ -270,6 +270,27 @@ fn reads_pages_with_differences_and_runs() {
     }
 }
 
+/// The first pages of each batch have all of their values, and the later ones do not.
+#[test]
+fn reads_batches_that_start_without_nulls() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let has_value = |row: usize| row % 8_192 < 5_000 || !row.is_multiple_of(3);
+    let numbers = (0..ROW_COUNT).map(|row| has_value(row).then_some(row as i64));
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter(numbers));
+    let booleans = cast(&numbers, &DataType::Boolean).unwrap();
+    let columns = vec![(Type::Int64, numbers), (Type::Boolean, booleans)];
+    let (rows, types) = create_batch(columns, true);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        properties
+            .set_data_page_row_count_limit(1_000)
+            .set_write_batch_size(1_000)
+    });
+
+    assert_reads_table(&dispatch, &table, &types);
+
+    dispatch.exit();
+}
+
 /// Numbers whose differences take each number of bits up to 64.
 #[test]
 fn reads_differences_of_any_size() {
