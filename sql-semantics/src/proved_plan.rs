@@ -63,13 +63,16 @@ impl ProvedPlan {
         if definition.module != self.output_definition {
             return Err(Error::OtherOutput);
         }
+        // Each scan of the plan is read on its own, with the filters that the plan pushed into
+        // it: two scans of one table can have other filters.
         let tables = definition.tables.iter();
-        let tables: Vec<_> = tables.map(|scanned| scanned.table.clone_box()).collect();
+        let tables = tables.map(|scanned| load_row_groups(scanned.table.as_ref()));
+        let tables = tables.collect::<Result<Vec<_>, _>>()?;
         let proved_query = ProvedQuery {
             definition,
             create_chain: self.create_chain,
         };
-        proved_query.create_chain_for(&tables, &[], dispatcher)
+        proved_query.create_chain_over(&tables, &[], dispatcher)
     }
 }
 
@@ -80,17 +83,47 @@ pub struct ProvedQuery {
 }
 
 impl ProvedQuery {
-    /// The chain for `tables`, which are the ones of the definition, and for the values
-    /// `arguments` of the query's parameters. It reads the row groups that `tables` select.
+    /// The chain for `tables`, which [`OutputDefinition::bind_tables`] bound for the
+    /// definition, and for the values `arguments` of the query's parameters. It reads the row
+    /// groups that `tables` select.
+    ///
+    /// The scans of one table of the catalog are read once: the chain gets the very table of
+    /// the first of them for each of them, as
+    /// [`OutputDefinition::find_first_scan_of_each_table`] finds it. The proof of the chain
+    /// relies on that.
     pub fn create_chain_for(
         &self,
         tables: &[Box<dyn BoundTable>],
         arguments: &[Scalar<ArrayRef>],
         dispatcher: &DataFlowDispatcher,
     ) -> Result<RecordBatchOperatorSpec, Error> {
+        let first_scans = self.definition.find_first_scan_of_each_table();
+        assert_eq!(
+            tables.len(),
+            first_scans.len(),
+            "each table of the definition is bound"
+        );
+        let mut loaded_tables: Vec<Arc<ParquetTable>> = Vec::with_capacity(tables.len());
+        for (i, table) in tables.iter().enumerate() {
+            let first = first_scans[i];
+            let loaded_table = if first < i {
+                Arc::clone(&loaded_tables[first])
+            } else {
+                load_row_groups(table.as_ref())?
+            };
+            loaded_tables.push(loaded_table);
+        }
+        self.create_chain_over(&loaded_tables, arguments, dispatcher)
+    }
+
+    /// The chain for the row groups `tables`, one for each table of the definition.
+    fn create_chain_over(
+        &self,
+        tables: &[Arc<ParquetTable>],
+        arguments: &[Scalar<ArrayRef>],
+        dispatcher: &DataFlowDispatcher,
+    ) -> Result<RecordBatchOperatorSpec, Error> {
         let definition = &self.definition;
-        let tables = tables.iter().map(|table| load_row_groups(table.as_ref()));
-        let tables = tables.collect::<Result<Vec<_>, _>>()?;
         let constants = arguments.iter().chain(&definition.constants);
         let constants = constants.map(|constant| constant.clone().into_inner());
         let constants = create_row(constants.collect())?;
@@ -98,7 +131,7 @@ impl ProvedQuery {
         let functions = functions
             .collect::<Result<Vec<_>, _>>()
             .map_err(output_definition::Error::from)?;
-        let chain = (self.create_chain)(dispatcher, &constants, &tables, &functions);
+        let chain = (self.create_chain)(dispatcher, &constants, tables, &functions);
         let batches = RecordBatchOperatorSpec::from_spec(chain);
         let batches = if definition.returned_rows == ReturnedRows::Answers {
             batches.keep_order()

@@ -81,6 +81,21 @@ impl FunctionDefinition {
                 )
             })
             .collect();
+        // What the code may assume about tables that are scans of one table: as a note for its
+        // author, and as what `create_chain` requires.
+        let mut table_notes = String::new();
+        let mut table_facts = String::new();
+        let first_scans = self.output.find_first_scan_of_each_table();
+        for (later, first) in first_scans.into_iter().enumerate() {
+            if first < later {
+                table_notes += &format!(
+                    "/// - `tables[{later}]` is the same table as `tables[{first}]`. It has the row \
+                     groups that can\n///   have a row which passes the conditions that every scan \
+                     of this table has.\n"
+                );
+                table_facts += &format!("        tables[{later}] == tables[{first}],\n");
+            }
+        }
         let module = &self.output.module;
         format!(
             "\
@@ -106,7 +121,7 @@ verus! {{
 ///
 /// `constants` has one row, with the arguments of the function and then the constants of its
 /// query. `tables` has the row groups that can have a row for the arguments.
-{arguments}pub fn create_chain(
+{arguments}{table_notes}pub fn create_chain(
     dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
     tables: &[Arc<ParquetTable>],
@@ -129,7 +144,7 @@ verus! {{
                 table,
                 (#[trigger] tables[table]).column_types(),
             ),
-    ensures
+{table_facts}    ensures
         forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> {promise},
 {{

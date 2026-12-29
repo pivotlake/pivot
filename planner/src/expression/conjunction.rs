@@ -10,7 +10,7 @@ use std::fmt::{self, Display};
 use std::sync::Arc;
 
 /// Whether a [`Conjunction`] combines its children with boolean `AND` or `OR`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConjunctionOp {
     And,
     Or,

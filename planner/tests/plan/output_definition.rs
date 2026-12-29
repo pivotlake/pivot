@@ -651,6 +651,21 @@ fn defines_a_function_the_same_while_its_table_grows(mut testing_planner: Testin
 }
 
 #[rstest]
+fn finds_the_first_scan_of_each_table(mut testing_planner: TestingPlanner) {
+    let numbers: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let columns = ["a", "b"].map(|name| (name, Type::Int64, numbers.clone()));
+    testing_planner.add_table("l", &columns);
+    testing_planner.add_table("r", &columns);
+    let sql = "SELECT a FROM l WHERE b = $1 UNION ALL SELECT a FROM r WHERE b = $1
+        UNION ALL SELECT b FROM l WHERE a > $1";
+    let plan = testing_planner.plan_function(sql, &["BIGINT"]).unwrap();
+
+    let definition = plan.define_output().unwrap();
+
+    assert_eq!(definition.find_first_scan_of_each_table(), [0, 1, 0]);
+}
+
+#[rstest]
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 
