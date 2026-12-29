@@ -79,7 +79,7 @@ proof fn an_entry_is_its_key(dictionary: Seq<u8>, place: nat)
 }
 
 /// A page with positions in a dictionary has the key of an entry where it has its position.
-proof fn a_position_is_the_key_of_its_entry(value_bytes: Seq<u8>, dictionary: Seq<u8>, i: nat)
+pub proof fn a_position_is_the_key_of_its_entry(value_bytes: Seq<u8>, dictionary: Seq<u8>, i: nat)
     requires
         i < page_positions(value_bytes).len(),
         page_positions(value_bytes)[i as int] * 4 + 4 <= dictionary.len(),
@@ -98,7 +98,7 @@ proof fn a_position_is_the_key_of_its_entry(value_bytes: Seq<u8>, dictionary: Se
 }
 
 /// A page with differences has the keys that its numbers are.
-proof fn a_number_is_its_key(value_bytes: Seq<u8>, numbers: Seq<u64>, i: nat)
+pub proof fn a_number_is_its_key(value_bytes: Seq<u8>, numbers: Seq<u64>, i: nat)
     requires
         numbers_from_differences(value_bytes) matches Some((all, _)) && all == numbers,
         i < numbers.len(),
@@ -127,7 +127,7 @@ fn has_mark_at(marks: &[u8], bit: usize) -> (is_set: bool)
 
 /// The key of the entry at `place` of a dictionary.
 #[inline(always)]
-fn read_entry(dictionary: &[u8], place: usize) -> (key: i32)
+pub fn read_entry(dictionary: &[u8], place: usize) -> (key: i32)
     requires
         place * 4 + 4 <= dictionary.len(),
     ensures
@@ -1706,7 +1706,7 @@ impl OpenKeyPage {
 }
 
 /// No other page has the row.
-proof fn a_page_has_the_value(stored: StoredColumn<'_>, i: int, position: int)
+pub proof fn a_page_has_the_value(stored: StoredColumn<'_>, i: int, position: int)
     requires
         are_in_order(stored.pages()@),
         0 <= i < stored.pages().len(),

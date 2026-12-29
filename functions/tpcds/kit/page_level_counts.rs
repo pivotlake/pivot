@@ -412,6 +412,7 @@ pub fn read_packed_levels(bytes: &[u8], next: usize, to: usize) -> (result: (usi
 }
 
 /// Counts the levels that are one, at the places from `from` up to `to`.
+#[inline]
 pub fn count_packed_ones(bytes: &[u8], from: usize, to: usize) -> (ones: usize)
     requires
         from <= to <= u32::MAX,

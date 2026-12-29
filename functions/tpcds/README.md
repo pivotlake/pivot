@@ -30,7 +30,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | Function | Query | Before | With the function | Answers |
 | --- | --- | --- | --- | --- |
 | `evening_store_visits` | q96 | 0.85 s | 0.66 s | the same row; also for other arguments (0.78 s → 0.69 s) |
-| `evening_store_visits_by_selection` | q96 | 0.85 s | 0.36 s | the same row; the same function on the selective scan |
+| `evening_store_visits_by_selection` | q96 | 0.85 s | 0.31 s | the same row; the same function on the selective scan |
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
