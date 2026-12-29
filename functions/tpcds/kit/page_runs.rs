@@ -70,7 +70,7 @@ impl<'a> RunsLeft<'a> {
                     &&& final(self).bytes@.len() < old(self).bytes@.len()
                     &&& old(self).numbers() == run.numbers(old(self).width) + final(self).numbers()
                     &&& run.is_complete(old(self).width)
-                    &&& run matches Run::Packed { bytes, .. } ==> is_end_of(
+                    &&& run matches Run::Packed { bytes, first, .. } ==> first == 0 && is_end_of(
                         bytes@,
                         old(self).bytes@,
                     )
@@ -124,7 +124,7 @@ impl<'a> RunsLeft<'a> {
         proof {
             assert(self.bytes@ =~= all.skip(all.len() - self.bytes@.len()));
         }
-        Ok(Some(Run::Packed { bytes, count: count * 8 }))
+        Ok(Some(Run::Packed { bytes, first: 0, count: count * 8 }))
     }
 }
 
@@ -141,7 +141,8 @@ impl RunPlace {
     pub open spec fn is_place_of(self, run: Run<'_>, all: Seq<u8>) -> bool {
         match run {
             Run::Repeated { number, count } => self == (RunPlace::Repeated { number, count }),
-            Run::Packed { bytes, count } => {
+            Run::Packed { bytes, first, count } => {
+                &&& first == 0
                 &&& self matches RunPlace::Packed { bytes_left, count: place_count }
                 &&& bytes_left == bytes@.len()
                 &&& place_count == count
@@ -172,13 +173,13 @@ impl RunPlace {
 #[inline(always)]
 pub fn find_run_place(run: Run<'_>, all: Ghost<Seq<u8>>) -> (place: RunPlace)
     requires
-        run matches Run::Packed { bytes, .. } ==> is_end_of(bytes@, all@),
+        run matches Run::Packed { bytes, first, .. } ==> first == 0 && is_end_of(bytes@, all@),
     ensures
         place.is_place_of(run, all@),
 {
     match run {
         Run::Repeated { number, count } => RunPlace::Repeated { number, count },
-        Run::Packed { bytes, count } => RunPlace::Packed { bytes_left: bytes.len(), count },
+        Run::Packed { bytes, count, .. } => RunPlace::Packed { bytes_left: bytes.len(), count },
     }
 }
 
@@ -194,6 +195,7 @@ pub fn find_run_at<'a>(all: &'a [u8], place: RunPlace) -> (run: Run<'a>)
         RunPlace::Repeated { number, count } => Run::Repeated { number, count },
         RunPlace::Packed { bytes_left, count } => Run::Packed {
             bytes: find_end(all, bytes_left),
+            first: 0,
             count,
         },
     }

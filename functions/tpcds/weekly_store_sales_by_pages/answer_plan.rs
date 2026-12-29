@@ -5,6 +5,7 @@
 mod date_lookup;
 mod group_sums;
 mod merge_sums;
+mod page_column_rows;
 mod page_columns;
 mod page_cursor;
 mod page_level_counts;

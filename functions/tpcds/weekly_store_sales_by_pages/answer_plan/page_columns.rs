@@ -1,8 +1,9 @@
 //! Reads one column of a range of rows from its stored pages, row by row or many rows that are
 //! alike at once, and says of each row what the table has there.
 //!
-//! `find_positions` says where the rows of a range are in their row group. `open_page` finds
-//! the page of a column that has a row, and `ColumnPage::read_from` goes through its rows: a row
+//! `page_ranges::find_positions` says where the rows of a range are in their row group.
+//! `keep_page` finds the page of a column that has a row, and `ColumnPage::read_from` goes
+//! through its rows: a row
 //! is NULL, or its value has a place, see `page_cursor`. `ColumnPage::entries` has the values
 //! by their places, for a column that is stored with 32 bits a value.
 
@@ -16,7 +17,7 @@ use sql_semantics::pipeline::ring_memory::{
     SlabAllocator, SlabValues, create_slab_column, numbers_can_have_any_bits,
 };
 use sql_semantics::scan::decoding::differences::read_numbers_from_differences;
-use sql_semantics::scan::decoding::joined_buffers::{JoinedBytes, join_buffers};
+use sql_semantics::scan::decoding::joined_buffers::join_buffers;
 use sql_semantics::scan::decoding::page_parts::find_page_parts;
 use sql_semantics::scan::delta_encoding::numbers_from_differences;
 use sql_semantics::scan::page_encoding::{
@@ -25,7 +26,8 @@ use sql_semantics::scan::page_encoding::{
 };
 use sql_semantics::scan::scan_operators::RowsToDecode;
 use sql_semantics::scan::stored_pages::{
-    are_in_order, encoded_page, has_page_with, has_position, has_values_of, joined, page_with,
+    are_in_order, buffer_bytes, encoded_page, has_page_with, has_position, has_values_of, joined,
+    page_with,
     range_is_from_table, stored_at, stored_value_of, type_in_range, value_in_table,
 };
 use sql_semantics::scan::table_reads::{ReadRequest, RequestedRow, can_be_read, is_from_table};
@@ -209,73 +211,6 @@ impl Entries<'_> {
     }
 }
 
-/// The rows of a range follow each other in their row group, from `first` on.
-pub open spec fn has_positions_from(range: DecodeRange, first: int, count: int) -> bool {
-    &&& count == range.requested_rows().len()
-    &&& 0 <= first
-    &&& first + count <= range.request().row_group_rows().len()
-    &&& first + count <= usize::MAX
-    &&& forall|i: int|
-        0 <= i < count ==> #[trigger] range.request().positions[range.first_row() + i] == first + i
-}
-
-/// Where the first row of a range is in its row group, and how many rows the range has. Fails
-/// if its rows do not follow each other there.
-pub fn find_positions(range: &DecodeRange) -> (result: Result<(usize, usize), UnaryError>)
-    ensures
-        result matches Ok((first, count)) ==> has_positions_from(*range, first as int, count as int),
-{
-    proof {
-        range_is_from_table(range);
-    }
-    let rows = range.rows_of_request();
-    let count = (rows.end - rows.start) as usize;
-    if count == 0 {
-        return Ok((0, 0));
-    }
-    let first = match range.metadata().selection() {
-        RowSelection::All => rows.start as usize,
-        RowSelection::Range(selected) => {
-            let Some(first) = selected.start.checked_add(rows.start) else {
-                return Err(create_error("a row is not in its row group"));
-            };
-            first as usize
-        },
-        RowSelection::Indices(_) => {
-            return Err(create_error("the rows of a range do not follow each other"));
-        },
-    };
-    if first > usize::MAX - count {
-        return Err(create_error("a row group has more rows than can be counted"));
-    }
-    proof {
-        let request = range.request();
-        assert(request.positions[range.first_row() + count - 1] == first + count - 1);
-    }
-    Ok((first, count))
-}
-
-/// A row of a range has what the table has at its position, in each column.
-pub proof fn a_row_has_the_values_of_its_position(range: DecodeRange, i: int, column: int)
-    requires
-        0 <= i < range.requested_rows().len(),
-        0 <= column < range.request().columns.len(),
-    ensures
-        range.requested_rows()[i][column] == value_in_table(
-            range,
-            column,
-            range.request().positions[range.first_row() + i],
-        ),
-{
-    range_is_from_table(&range);
-    let requested = RequestedRow {
-        request: range.request(),
-        index: range.first_row() + i,
-        row: range.requested_rows()[i],
-    };
-    assert(is_from_table(requested));
-}
-
 /// The buffers that the bytes of a page are in.
 pub open spec fn buffers_of(page: PageBytes<'_>) -> Seq<Bytes> {
     match page {
@@ -305,26 +240,10 @@ fn find_buffers<'a>(page: PageBytes<'a>) -> (buffers: Option<&'a [Bytes]>)
     }
 }
 
-/// A copy of `bytes` that is not borrowed.
-fn copy_bytes(allocator: &mut SlabAllocator, bytes: &[u8]) -> (result: Result<
-    SlabColumn<u8>,
-    UnaryError,
->)
-    ensures
-        result matches Ok(copy) ==> copy.values() == bytes@,
-{
-    let mut copy = create_slab_column(allocator, bytes.len())?;
-    copy.spare_mut(bytes.len()).copy_from_slice(bytes);
-    proof {
-        assert(copy.values() =~= bytes@);
-    }
-    Ok(copy)
-}
-
 /// The values of a kept page.
 pub enum KeptValues {
-    /// A copy of the entries of the dictionary that the values are positions in.
-    Dictionary(SlabColumn<u8>),
+    /// The entries of the dictionary that the values are positions in.
+    Dictionary(Bytes),
     /// They follow each other in the page, from this byte on.
     InPage { values_start: usize },
     /// The numbers that were read from the differences between them.
@@ -336,8 +255,8 @@ pub enum KeptValues {
 /// rows that have rows of the page, whichever of them is taken first.
 pub struct KeptPage {
     pub page: Arc<StoredPage>,
-    /// The bytes of the page in one piece, if the page has them in several.
-    pub joined: Option<SlabColumn<u8>>,
+    /// The bytes of the page in one piece. They are copied only if the page has them in several.
+    pub joined: Bytes,
     pub values: KeptValues,
     pub max_level: u16,
     pub physical_type: PhysicalType,
@@ -370,10 +289,10 @@ impl KeptPage {
     pub closed spec fn is_right(&self) -> bool {
         let stored = self.stored();
         &&& self.first_row <= self.end
-        &&& (self.joined matches Some(copy) ==> copy.values() == self.bytes())
+        &&& buffer_bytes(self.joined) == self.bytes()
         &&& match self.values {
             KeptValues::Dictionary(entries) => stored.encoding == ValueEncoding::Dictionary(
-                entries.values(),
+                buffer_bytes(entries),
             ),
             KeptValues::InPage { values_start } => {
                 &&& stored.encoding == ValueEncoding::Plain
@@ -439,31 +358,19 @@ impl KeptPage {
     }
 
     /// The page with its bytes in one piece, to read rows from.
-    pub fn open<'p>(
-        &'p self,
-        allocator: &mut SlabAllocator,
-        range: Ghost<DecodeRange>,
-        column: Ghost<int>,
-    ) -> (result: Result<ColumnPage<'p>, UnaryError>)
+    pub fn open<'p>(&'p self, range: Ghost<DecodeRange>, column: Ghost<int>) -> (page: ColumnPage<'p>)
         requires
             self.is_page_of(range@, column@),
         ensures
-            result matches Ok(page) ==> {
-                &&& page.is_page_of(range@, column@)
-                &&& page.is_view_of(*self)
-            },
+            page.is_page_of(range@, column@),
+            page.is_view_of(*self),
     {
-        let bytes = match &self.joined {
-            Some(copy) => JoinedBytes::InPlace(copy.as_slice()),
-            None => {
-                let Some(buffers) = find_buffers(self.page.bytes()) else {
-                    return Err(create_error("the values of a page cannot be read"));
-                };
-                join_buffers(allocator, buffers)?
-            },
-        };
+        let bytes: &[u8] = &self.joined;
         let values = match &self.values {
-            KeptValues::Dictionary(entries) => PageValues::Dictionary(entries.as_slice()),
+            KeptValues::Dictionary(entries) => {
+                let entries: &[u8] = entries;
+                PageValues::Dictionary(entries)
+            },
             KeptValues::InPage { values_start } => PageValues::InPage {
                 values_start: *values_start,
             },
@@ -491,7 +398,7 @@ impl KeptPage {
                 assert(page.says_at(position) == self.says_at(position));
             }
         }
-        Ok(page)
+        page
     }
 }
 
@@ -509,7 +416,7 @@ pub enum PageValues<'p> {
 
 /// One page of a column, with its bytes in one piece.
 pub struct ColumnPage<'p> {
-    pub bytes: JoinedBytes<'p>,
+    pub bytes: &'p [u8],
     pub values: PageValues<'p>,
     pub max_level: u16,
     pub physical_type: PhysicalType,
@@ -609,7 +516,7 @@ impl<'a> ColumnPage<'a> {
         match self.values {
             PageValues::Dictionary(entries) => Entries::FourBytes(entries),
             PageValues::InPage { values_start } => {
-                let bytes = self.bytes.as_slice();
+                let bytes = self.bytes;
                 let values = vstd::slice::slice_subrange(bytes, values_start, bytes.len());
                 proof {
                     assert(values@ =~= bytes@.skip(values_start as int));
@@ -642,7 +549,7 @@ impl<'a> ColumnPage<'a> {
             PageValues::Dictionary(_) => true,
             _ => false,
         };
-        let mut rows = PageCursor::new(self.bytes.as_slice(), self.max_level, is_dictionary)?;
+        let mut rows = PageCursor::new(self.bytes, self.max_level, is_dictionary)?;
         rows.skip_rows(position - self.first_row)?;
         Ok(self.read_with(rows, position, range, column))
     }
@@ -675,7 +582,7 @@ impl<'a> ColumnPage<'a> {
             _ => false,
         };
         let rows = PageCursor::restore(
-            self.bytes.as_slice(),
+            self.bytes,
             self.max_level,
             is_dictionary,
             place.rows,
@@ -808,7 +715,8 @@ fn keep_page_at(
     let Some(buffers) = find_buffers(page_bytes) else {
         return Err(create_error("the values of a page cannot be read"));
     };
-    let bytes = join_buffers(allocator, buffers)?;
+    let joined = join_buffers(allocator, buffers)?;
+    let bytes: &[u8] = &joined;
     let ghost (encoded_bytes, encoding) = match encoded_page(page_bytes, stored.dictionary_page()) {
         Some(encoded) => encoded,
         None => (bytes@, ValueEncoding::Plain),
@@ -818,19 +726,17 @@ fn keep_page_at(
             let Some(dictionary) = stored.dictionary_page() else {
                 return Err(create_error("a page needs a dictionary that is not there"));
             };
-            let entries = join_buffers(allocator, &dictionary.buffers)?;
-            KeptValues::Dictionary(copy_bytes(allocator, entries.as_slice())?)
+            KeptValues::Dictionary(join_buffers(allocator, &dictionary.buffers)?)
         },
         PageBytes::Plain(_) => {
-            let all = bytes.as_slice();
-            let parts = find_page_parts(all, max_level)?;
+            let parts = find_page_parts(bytes, max_level)?;
             proof {
-                values_end_the_page(all@, max_level as nat);
+                values_end_the_page(bytes@, max_level as nat);
             }
-            KeptValues::InPage { values_start: all.len() - parts.values.len() }
+            KeptValues::InPage { values_start: bytes.len() - parts.values.len() }
         },
         PageBytes::DeltaBinaryPacked(_) => {
-            let parts = find_page_parts(bytes.as_slice(), max_level)?;
+            let parts = find_page_parts(bytes, max_level)?;
             KeptValues::Numbers(
                 read_numbers_from_differences(allocator, parts.values, u32::MAX as usize)?.numbers,
             )
@@ -841,10 +747,6 @@ fn keep_page_at(
     assert(encoded_page(page_bytes, stored.dictionary_page()) is Some);
     assert(encoded_page(page_bytes, stored.dictionary_page()) == Some((encoded_bytes, encoding)));
     assert(encoded_bytes == bytes@);
-    let joined = match bytes {
-        JoinedBytes::Copied(copy) => Some(copy),
-        JoinedBytes::InPlace(_) => None,
-    };
     let page = KeptPage {
         page: Arc::clone(&pages[i]),
         joined,

@@ -22,7 +22,7 @@ use sql_semantics::pipeline::channels::{
     Channels, WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker,
 };
 use sql_semantics::pipeline::operator::{
-    OperatorDefinition, UnaryFactorySpec, UnarySpec, builds, is_proved,
+    OperatorDefinition, UnaryFactorySpec, UnarySpec, builds, create_error, is_proved,
 };
 use sql_semantics::scan::parquet_table::{Table, has_readable_columns};
 use sql_semantics::scan::predicate::conditions_of;
@@ -31,11 +31,17 @@ use sql_semantics::scan::scan_operators::{
     PageOfRequest, RowsToDecode, are_pages_of, cuts_requests, range_cutter_is_proved,
     requests_of_pages, rows_of_range, rows_of_ranges,
 };
-use sql_semantics::scan::table_reads::{Request, RequestedRow, arrive_once, can_be_read, requests_of};
+use sql_semantics::scan::stored_pages::{range_is_from_table, value_in_table};
+use sql_semantics::scan::table_reads::{
+    ReadRequest, Request, RequestedRow, arrive_once, can_be_read, is_from_table, requests_of,
+};
 use sql_semantics::sql::value::{Row, Rows};
-use dispatch::{DataFlowDispatcher, UnaryFactory, return_to_worker_mpsc, stealable_fifo};
+use dispatch::{
+    DataFlowDispatcher, UnaryError, UnaryFactory, return_to_worker_mpsc, stealable_fifo,
+};
 use parquet_engine::{
-    DecodeRange, DecompressedPage, ParquetTable, RangeCutterFactory, WorkerAllocator,
+    DecodeRange, DecompressedPage, ParquetTable, RangeCutterFactory, RowSelection,
+    WorkerAllocator,
 };
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -581,6 +587,73 @@ pub fn read_ranges_with<T: Send + 'static, F: UnaryFactory<DecodeRange, T>>(
         }
     }
     items
+}
+
+/// The rows of a range follow each other in their row group, from `first` on.
+pub open spec fn has_positions_from(range: DecodeRange, first: int, count: int) -> bool {
+    &&& count == range.requested_rows().len()
+    &&& 0 <= first
+    &&& first + count <= range.request().row_group_rows().len()
+    &&& first + count <= usize::MAX
+    &&& forall|i: int|
+        0 <= i < count ==> #[trigger] range.request().positions[range.first_row() + i] == first + i
+}
+
+/// Where the first row of a range is in its row group, and how many rows the range has. Fails
+/// if its rows do not follow each other there.
+pub fn find_positions(range: &DecodeRange) -> (result: Result<(usize, usize), UnaryError>)
+    ensures
+        result matches Ok((first, count)) ==> has_positions_from(*range, first as int, count as int),
+{
+    proof {
+        range_is_from_table(range);
+    }
+    let rows = range.rows_of_request();
+    let count = (rows.end - rows.start) as usize;
+    if count == 0 {
+        return Ok((0, 0));
+    }
+    let first = match range.metadata().selection() {
+        RowSelection::All => rows.start as usize,
+        RowSelection::Range(selected) => {
+            let Some(first) = selected.start.checked_add(rows.start) else {
+                return Err(create_error("a row is not in its row group"));
+            };
+            first as usize
+        },
+        RowSelection::Indices(_) => {
+            return Err(create_error("the rows of a range do not follow each other"));
+        },
+    };
+    if first > usize::MAX - count {
+        return Err(create_error("a row group has more rows than can be counted"));
+    }
+    proof {
+        let request = range.request();
+        assert(request.positions[range.first_row() + count - 1] == first + count - 1);
+    }
+    Ok((first, count))
+}
+
+/// A row of a range has what the table has at its position, in each column.
+pub proof fn a_row_has_the_values_of_its_position(range: DecodeRange, i: int, column: int)
+    requires
+        0 <= i < range.requested_rows().len(),
+        0 <= column < range.request().columns.len(),
+    ensures
+        range.requested_rows()[i][column] == value_in_table(
+            range,
+            column,
+            range.request().positions[range.first_row() + i],
+        ),
+{
+    range_is_from_table(&range);
+    let requested = RequestedRow {
+        request: range.request(),
+        index: range.first_row() + i,
+        row: range.requested_rows()[i],
+    };
+    assert(is_from_table(requested));
 }
 
 } // verus!

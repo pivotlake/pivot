@@ -11,13 +11,12 @@ use super::sale_rows::{
     sale_types, sale_without_date_is_left_out, sales_on_days,
 };
 use super::slots::{MAX_SLOT_COUNT, SALE_MARK, find_slot, slot_value};
-use super::page_columns::{
-    ColumnCursor, ColumnPage, ColumnPlace, Entries, KeptPage,
-    a_row_has_the_values_of_its_position, find_positions, has_positions_from, keep_page,
-};
+use super::page_columns::{ColumnCursor, ColumnPage, ColumnPlace, Entries, KeptPage, keep_page};
 use super::page_cursor::place_at_bit;
 use super::page_level_counts::has_bit;
-use super::page_ranges::is_range_of;
+use super::page_ranges::{
+    a_row_has_the_values_of_its_position, find_positions, has_positions_from, is_range_of,
+};
 use super::sale_rows::sale_columns;
 use sql_semantics::examples::read_pages::row_groups::request_row_group;
 use sql_semantics::examples::read_pages::has_rows_of_types;
@@ -1055,7 +1054,7 @@ fn keep_column(
     };
     let page = keep_page(allocator, stored, position, Ghost(*range), Ghost(column as int))?;
     let place = {
-        let opened = page.open(allocator, Ghost(*range), Ghost(column as int))?;
+        let opened = page.open(Ghost(*range), Ghost(column as int));
         let cursor = opened.read_from(page.first_row, Ghost(*range), Ghost(column as int))?;
         cursor.place()
     };
@@ -1145,9 +1144,9 @@ fn add_sales_of_pages(
     let ghost rows = range.requested_rows();
     let position = first + row;
     let (end, date_place, store_place, price_place) = {
-        let date_page = kept.dates.page.open(allocator, Ghost(*range), Ghost(0))?;
-        let store_page = kept.stores.page.open(allocator, Ghost(*range), Ghost(1))?;
-        let price_page = kept.prices.page.open(allocator, Ghost(*range), Ghost(2))?;
+        let date_page = kept.dates.page.open(Ghost(*range), Ghost(0));
+        let store_page = kept.stores.page.open(Ghost(*range), Ghost(1));
+        let price_page = kept.prices.page.open(Ghost(*range), Ghost(2));
         let mut sale_dates = go_on_with_sale_column(
             &date_page,
             kept.dates.place,

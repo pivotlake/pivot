@@ -134,7 +134,10 @@ impl<'a> PositionCursor<'a> {
         &&& self.width <= MAX_WIDTH
         &&& self.reader.width == self.width
         &&& is_end_of(self.reader.bytes@, self.value_bytes@)
-        &&& (self.run matches Run::Packed { bytes, .. } ==> is_end_of(bytes@, self.value_bytes@))
+        &&& (self.run matches Run::Packed { bytes, first, .. } ==> first == 0 && is_end_of(
+            bytes@,
+            self.value_bytes@,
+        ))
         &&& self.run.is_complete(self.width)
         &&& self.run_start <= self.next <= self.run_end
         &&& self.run_end - self.run_start == self.run.numbers(self.width).len()
@@ -298,7 +301,7 @@ impl<'a> PositionCursor<'a> {
         }
         match self.run {
             Run::Repeated { number, .. } => number,
-            Run::Packed { bytes, count } => {
+            Run::Packed { bytes, count, .. } => {
                 let place = self.next - self.run_start;
                 proof {
                     assert((place + 1) * self.width <= count * self.width) by (nonlinear_arith)
@@ -428,7 +431,7 @@ impl<'a> PositionCursor<'a> {
                         let ghost places_before = places@;
                         let position = match run {
                             Run::Repeated { number, .. } => number,
-                            Run::Packed { bytes, count: in_run } => {
+                            Run::Packed { bytes, count: in_run, .. } => {
                                 let place = next - run_start;
                                 proof {
                                     assert((place + 1) * width <= in_run * width)

@@ -128,7 +128,10 @@ impl<'a> LevelCursor<'a> {
         &&& self.values <= self.row
         &&& self.reader.width == 1
         &&& is_end_of(self.reader.bytes@, self.level_bytes@)
-        &&& (self.run matches Run::Packed { bytes, .. } ==> is_end_of(bytes@, self.level_bytes@))
+        &&& (self.run matches Run::Packed { bytes, first, .. } ==> first == 0 && is_end_of(
+            bytes@,
+            self.level_bytes@,
+        ))
         &&& if self.max_level == 0 {
             &&& self.values == self.row
             &&& self.run matches Run::Repeated { number, .. } && number == 1
@@ -382,7 +385,7 @@ impl<'a> LevelCursor<'a> {
         }
         let is_present = match self.run {
             Run::Repeated { number, .. } => number == 1,
-            Run::Packed { bytes, count } => {
+            Run::Packed { bytes, count, .. } => {
                 let place = self.row - self.run_start;
                 read_packed_number(bytes, 1, place) == 1
             },
@@ -529,7 +532,7 @@ impl<'a> LevelCursor<'a> {
                 }
                 (count, bits)
             },
-            Run::Packed { bytes, count: all } => {
+            Run::Packed { bytes, count: all, .. } => {
                 let place = self.row - self.run_start;
                 let (end, bits) = read_packed_levels(bytes, place, place + limit);
                 proof {
@@ -726,7 +729,7 @@ impl<'a> LevelCursor<'a> {
         }
         let is_present = match self.run {
             Run::Repeated { number, .. } => number == 1,
-            Run::Packed { bytes, count } => {
+            Run::Packed { bytes, count, .. } => {
                 let place = self.row - self.run_start;
                 read_packed_number(bytes, 1, place) == 1
             },
@@ -802,7 +805,7 @@ impl<'a> LevelCursor<'a> {
                         0
                     }
                 },
-                Run::Packed { bytes, count: run_len } => {
+                Run::Packed { bytes, count: run_len, .. } => {
                     let place = self.row - self.run_start;
                     let ones = count_packed_ones(bytes, place, place + part);
                     proof {
