@@ -41,6 +41,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_on_web` | q11 | 14.65 s | 0.89 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.82 s | the same 100 rows in the same order; also for another month (3.31 s → 0.78 s) |
 | `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
+| `customers_by_sales_after_returns` | q93 | 1.42 s | 1.15 s | the same 100 rows in the same order; also for another reason (1.43 s → 1.15 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -143,4 +144,10 @@ Notes:
   It takes 0.108 s where the plain scan took 0.73 s; pivot's plan takes 0.048 s, because it does
   not ask for the row groups of other months at all, while the selective scan still asks for
   every row group and only skips decoding them.
+- `customers_by_sales_after_returns` is a whole plan on the kit: the returns with the reason are
+  read first, the selective scan sends the sales whose ticket has such a return, and the join,
+  the CASE, the sums and the sort run on pivot's own operators. It reads only the ticket column
+  for every sale, and that read is a third of its time; a fifth is the test of each ticket in a
+  table of flags of 30 MB for each worker, and a sixth the returns, which are read twice (once
+  for the keys, once for the join).
 
