@@ -1,6 +1,6 @@
 //! Decodes all columns of a range.
 
-use super::column_readers::KeptColumn;
+use super::column_readers::{DecoderMemory, KeptColumn};
 use super::columns::RowsToRead;
 #[cfg(verus_only)]
 use super::columns::has_stored_values;
@@ -11,7 +11,6 @@ use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, read_types};
 #[cfg(verus_only)]
@@ -21,6 +20,7 @@ use crate::scan::stored_pages::{range_is_from_table, value_in_table};
 #[cfg(verus_only)]
 use crate::scan::table_reads::{ReadRequest, RequestedRow, is_from_table};
 use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::SchemaRef;
 use dispatch::UnaryError;
 use parquet_engine::{DecodeRange, RowSelection};
 use planner::types::Type;
@@ -60,8 +60,9 @@ pub open spec fn are_all_valid(kept: Seq<KeptParts>) -> bool {
 
 /// Reads `count` rows of `range`, from the one at `start` on. `kept` has something for each column.
 pub fn read_rows(
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     kept: &mut Vec<KeptParts>,
+    last_schema: &mut Option<SchemaRef>,
     range: &DecodeRange,
     column_types: &Vec<Type>,
     start: usize,
@@ -118,11 +119,11 @@ pub fn read_rows(
                 0 <= c < columns.len() ==> is_column_of(*range, c, rows, #[trigger] columns[c]),
     {
         let column_type = &column_types[column];
-        let values = read_column(allocator, &mut kept[column], range, column, column_type, rows)?;
+        let values = read_column(memory, &mut kept[column], range, column, column_type, rows)?;
         columns.push(values);
     }
     let ghost read = columns@;
-    let batch = RecordBatch::create(columns);
+    let batch = RecordBatch::create_with_last_schema(columns, last_schema);
     proof {
         assert forall|c: int| 0 <= c < read.len() implies #[trigger] batch.column_types()[c]
             == column_types[c] by {
@@ -148,7 +149,7 @@ pub fn read_rows(
 
 /// Reads the values that `column` of `range` has in `rows`.
 fn read_column(
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     kept: &mut KeptParts,
     range: &DecodeRange,
     column: usize,
@@ -170,10 +171,10 @@ fn read_column(
         },
 {
     if let Some(stored) = range.stored_column(column) {
-        kept.column.read(allocator, stored, column_type, rows)
+        kept.column.read(memory, stored, column_type, rows)
     } else if let Some(stored) = range.stored_variant(column) {
         let to_read = VariantToRead { stored, column_type, rows };
-        let values = to_read.read(allocator, &mut kept.variant)?;
+        let values = to_read.read(memory, &mut kept.variant)?;
         proof {
             assert forall|i: int| 0 <= i < rows.len() implies #[trigger] value_in_table(
                 *range,

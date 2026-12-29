@@ -3,7 +3,6 @@
 //! A date, a point in time and a decimal are read as the integers that Arrow holds for them.
 
 use crate::calculations::find_power_of_ten;
-use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
@@ -11,7 +10,7 @@ use crate::pipeline::column_type::{HasColumnType, has_digits, is_narrow_decimal}
 #[cfg(verus_only)]
 use crate::pipeline::column_value::ColumnValue;
 use crate::pipeline::new_column::{
-    ArrowNumber, create_column, create_column_with_nulls, create_decimal_column,
+    ArrowNumber, create_column, create_column_with_nulls, create_decimal_column, reinterpret_values,
 };
 #[cfg(verus_only)]
 use crate::pipeline::new_column::{has_mark, most_digits, values_or_nulls};
@@ -25,7 +24,7 @@ use crate::scan::page_encoding::{value_of_32_bits, value_of_64_bits, value_of_di
 use crate::sql::float::{float_of_bits, single_of_bits};
 #[cfg(verus_only)]
 use crate::sql::value::Value;
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::ArrayRef;
 use dispatch::UnaryError;
 use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use parquet_engine::PhysicalType;
@@ -148,13 +147,24 @@ pub trait HeldNumber: Copy + Sized {
             is_stored_as(value_of_long(bits, stored@.0, stored@.1), value.held(), stored@.1),
     ;
 
+    /// Whether a column of `column_type` is read as this type, and its values can be stored as the
+    /// bytes of their digits.
+    spec fn are_digits_in(column_type: Type) -> bool;
+
+    fn are_digits(column_type: &Type) -> (are_digits: bool)
+        ensures
+            are_digits == Self::are_digits_in(*column_type),
+    ;
+
     /// The value of a decimal column with these digits, if there is one.
-    fn of_digits(digits: i128, column_type: &Type) -> (value: Option<Self>)
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> (value: Option<Self>)
+        requires
+            Self::are_digits_in(column_type@),
         ensures
             value matches Some(value) ==> is_stored_as(
-                value_of_digits(digits as int, *column_type),
+                value_of_digits(digits as int, column_type@),
                 value.held(),
-                *column_type,
+                column_type@,
             ),
     ;
 
@@ -233,16 +243,9 @@ fn create_column_of<T: Copy + ArrowNumber<'static>>(
     proof {
         assert(held.values() =~= held_values);
     }
-    let batch = RecordBatch::create(vec![held]);
-    let batch = batch.reinterpret_column(0, column_type.clone())?;
-    let column = batch.column(0).clone();
+    let column = reinterpret_values(&held, column_type)?;
     proof {
-        assert(column.values() =~= expected) by {
-            assert forall|row: int| 0 <= row < expected.len() implies #[trigger] column.values()[row]
-                == expected[row] by {
-                assert(batch.rows()[row][0] == read_held(held.values()[row], *column_type));
-            }
-        }
+        assert(column.values() =~= expected);
     }
     Ok(column)
 }
@@ -297,7 +300,15 @@ macro_rules! hold_short_integers {
                 0
             }
 
-            fn of_digits(digits: i128, column_type: &Type) -> Option<$integer> {
+            open spec fn are_digits_in(column_type: Type) -> bool {
+                false
+            }
+
+            fn are_digits(column_type: &Type) -> bool {
+                false
+            }
+
+            fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<$integer> {
                 None
             }
 
@@ -369,7 +380,15 @@ impl HeldNumber for u64 {
         bits
     }
 
-    fn of_digits(digits: i128, column_type: &Type) -> Option<u64> {
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        false
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        false
+    }
+
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<u64> {
         None
     }
 
@@ -434,12 +453,20 @@ impl HeldNumber for i64 {
         bits as i64
     }
 
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        is_narrow_decimal(column_type)
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        matches!(column_type, Type::Decimal { precision, .. } if *precision <= 18)
+    }
+
     #[inline(always)]
-    fn of_digits(digits: i128, column_type: &Type) -> Option<i64> {
-        match column_type {
-            Type::Decimal { precision, .. } if *precision <= 18 && i64::MIN as i128 <= digits
-                && digits <= i64::MAX as i128 => Some(digits as i64),
-            _ => None,
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<i64> {
+        if i64::MIN as i128 <= digits && digits <= i64::MAX as i128 {
+            Some(digits as i64)
+        } else {
+            None
         }
     }
 
@@ -485,6 +512,22 @@ impl HeldNumber for i64 {
     }
 }
 
+proof fn high_half_is_a_part(number: i128)
+    ensures
+        ({
+            let high = (number >> 64) as i64;
+            high * 0x1_0000_0000_0000_0000 <= number < (high + 1) * 0x1_0000_0000_0000_0000
+        }),
+{
+    let high = (number >> 64) as i64;
+    let low = number as u64;
+    assert(number == high * 0x1_0000_0000_0000_0000 + low) by (bit_vector)
+        requires
+            high == (number >> 64) as i64,
+            low == number as u64,
+    ;
+}
+
 impl HeldNumber for i128 {
     open spec fn held(self) -> Value {
         self.sql_value()
@@ -528,13 +571,21 @@ impl HeldNumber for i128 {
         bits as i64 as i128
     }
 
-    #[inline(always)]
-    fn of_digits(digits: i128, column_type: &Type) -> Option<i128> {
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        column_type is Int128 || column_type is Decimal && !is_narrow_decimal(column_type)
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
         match column_type {
-            Type::Decimal { precision, .. } if *precision > 18 => Some(digits),
-            Type::Int128 => Some(digits),
-            _ => None,
+            Type::Decimal { precision, .. } => *precision > 18,
+            Type::Int128 => true,
+            _ => false,
         }
+    }
+
+    #[inline(always)]
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<i128> {
+        Some(digits)
     }
 
     fn do_fit(numbers: &[i128], column_type: &Type) -> bool {
@@ -546,6 +597,36 @@ impl HeldNumber for i128 {
             return false;
         }
         let limit = find_power_of_ten(precision as u32);
+        // The more significant half of a number is enough to see that it is far from the limit.
+        let high_limit = (limit >> 64) as i64;
+        let (mut smallest, mut largest) = (0i64, 0i64);
+        for i in 0..numbers.len()
+            invariant
+                forall|j: int|
+                    0 <= j < i ==> smallest <= ((#[trigger] numbers[j]) >> 64) as i64 <= largest,
+        {
+            let high = (numbers[i] >> 64) as i64;
+            smallest = if high < smallest {
+                high
+            } else {
+                smallest
+            };
+            largest = if high > largest {
+                high
+            } else {
+                largest
+            };
+        }
+        if -(high_limit as i128) < smallest as i128 && largest < high_limit {
+            proof {
+                high_half_is_a_part(limit);
+                assert forall|j: int| 0 <= j < numbers.len() implies -limit < #[trigger] numbers[j]
+                    < limit by {
+                    high_half_is_a_part(numbers[j]);
+                }
+            }
+            return true;
+        }
         let mut do_fit = true;
         for i in 0..numbers.len()
             invariant
@@ -608,7 +689,15 @@ impl HeldNumber for f32 {
         0.0
     }
 
-    fn of_digits(digits: i128, column_type: &Type) -> Option<f32> {
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        false
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        false
+    }
+
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<f32> {
         None
     }
 
@@ -664,7 +753,15 @@ impl HeldNumber for f64 {
         f64::from_bits(bits)
     }
 
-    fn of_digits(digits: i128, column_type: &Type) -> Option<f64> {
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        false
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        false
+    }
+
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<f64> {
         None
     }
 

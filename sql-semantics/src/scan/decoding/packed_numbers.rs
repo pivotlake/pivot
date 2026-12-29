@@ -295,6 +295,19 @@ pub fn unpack_numbers(bytes: &[u8], width: u32, first: usize, numbers: &mut [u32
             ),
 {
     let len = numbers.len();
+    if width == 0 {
+        for i in 0..len
+            invariant
+                len == numbers.len() == old(numbers).len(),
+                forall|earlier: int| 0 <= earlier < i ==> #[trigger] numbers[earlier] == 0,
+        {
+            numbers[i] = 0;
+        }
+        proof {
+            numbers_without_bits_are_zeros(bytes@);
+        }
+        return ;
+    }
     // Those up to the start of a group.
     let mut done = 0;
     while done < len && !(first + done).is_multiple_of(GROUP_LEN)
@@ -356,6 +369,13 @@ pub fn unpack_numbers(bytes: &[u8], width: u32, first: usize, numbers: &mut [u32
         numbers[done] = read_packed_number(bytes, width, first + done);
         done += 1;
     }
+}
+
+proof fn numbers_without_bits_are_zeros(bytes: Seq<u8>)
+    ensures
+        forall|i: int| #[trigger] packed_number(bytes, 0, i) == 0,
+{
+    lemma2_to64();
 }
 
 proof fn numbers_end_before(count: int, most: int, width: int, bits: int)

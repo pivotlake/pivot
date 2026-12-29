@@ -7,6 +7,8 @@
 //! on that column. Of a text with more than 12 bytes, it only copies where the text is. If a row
 //! is NULL, the first column needs a NULL to take.
 
+#[cfg(not(verus_only))]
+use crate::pipeline::arrow_batch::reinterpret_as_type;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 use crate::pipeline::column::SliceValue;
@@ -24,7 +26,7 @@ use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
-use crate::pipeline::stored_integer::stored_value;
+use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret, stored_value};
 #[cfg(not(verus_only))]
 use crate::pipeline::write_arrow::{
     CreateWriter, WriteColumn, WriteDecimals, create_array, create_array_with_nulls,
@@ -42,6 +44,8 @@ use arrow_array::types::{
 use dispatch::UnaryError;
 use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use planner::types::Type;
+#[cfg(not(verus_only))]
+use planner::types::physical_arrow_type;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -213,6 +217,29 @@ pub fn create_column_with_nulls<'a, T: Copy + ArrowNumber<'a>>(
         column.column_type() == T::column_type(),
 {
     trusted_body!(create_array_with_nulls::<T, T::ArrowType>(values, Some(marks)))
+}
+
+/// The same as `Batch::reinterpret_column` for a column that is not in a batch.
+#[verifier::external_body]
+pub fn reinterpret_values(column: &ArrayRef, column_type: &Type) -> (result: Result<
+    ArrayRef,
+    UnaryError,
+>)
+    requires
+        can_be_reinterpreted(column.column_type(), *column_type),
+    ensures
+        result matches Ok(changed) ==> {
+            &&& changed.values() == column.values().map_values(
+                |value: Value| reinterpret(value, column.column_type(), *column_type),
+            )
+            &&& changed.column_type() == *column_type
+        },
+{
+    trusted_body!(
+        reinterpret_as_type(column, &physical_arrow_type(column_type)).map_err(
+            |error| UnaryError::Operator(error.into()),
+        )
+    )
 }
 
 /// A type that Arrow holds the digits of decimals as.

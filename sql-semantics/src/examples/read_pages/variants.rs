@@ -4,7 +4,7 @@
 //! encoding. This reads the columns that the path leads to, and finds the rest of the path in the
 //! bytes of each variant. Pivot casts the values that are not simple to cast.
 
-use super::column_readers::KeptColumn;
+use super::column_readers::{DecoderMemory, KeptColumn};
 use super::columns::RowsToRead;
 #[cfg(verus_only)]
 use super::columns::has_stored_values;
@@ -160,7 +160,7 @@ impl<'a> VariantToRead<'a> {
 
     /// Decodes the values. Fails if one is an object some of whose fields are stored apart: nothing
     /// here puts those together.
-    pub fn read(&self, allocator: &mut SlabAllocator, kept: &mut KeptVariant) -> (result: Result<
+    pub fn read(&self, memory: &mut DecoderMemory, kept: &mut KeptVariant) -> (result: Result<
         ArrayRef,
         UnaryError,
     >)
@@ -177,9 +177,9 @@ impl<'a> VariantToRead<'a> {
             },
     {
         let (node, start) = find_node(&self.stored.node, self.stored.path);
-        let metadata = self.read_bytes(allocator, &mut kept.metadata, &self.stored.metadata)?;
-        let encoded = self.read_bytes(allocator, &mut kept.encoded, &node.value)?;
-        let typed = self.read_typed_values(allocator, &mut kept.typed, node, start)?;
+        let metadata = self.read_bytes(memory, &mut kept.metadata, &self.stored.metadata)?;
+        let encoded = self.read_bytes(memory, &mut kept.encoded, &node.value)?;
+        let typed = self.read_typed_values(memory, &mut kept.typed, node, start)?;
         let columns = ColumnsAtPath {
             node,
             start,
@@ -187,9 +187,9 @@ impl<'a> VariantToRead<'a> {
             encoded: open_bytes(&encoded),
             typed,
         };
-        let found = self.find_values(allocator, &columns)?;
+        let found = self.find_values(&mut memory.batches, &columns)?;
         match &columns.typed {
-            Some(typed) => self.join_with_typed(allocator, typed, found),
+            Some(typed) => self.join_with_typed(&mut memory.batches, typed, found),
             None => {
                 proof {
                     assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] self.value(i)
@@ -210,7 +210,7 @@ impl<'a> VariantToRead<'a> {
     /// Reads the values that `node` has without the binary encoding, if it is at the end of the path.
     fn read_typed_values<'b>(
         &self,
-        allocator: &mut SlabAllocator,
+        memory: &mut DecoderMemory,
         kept: &mut KeptColumn,
         node: &'b VariantNode<'_>,
         start: usize,
@@ -230,7 +230,7 @@ impl<'a> VariantToRead<'a> {
         }
         match &node.typed_value {
             Some(TypedValue::Scalar(stored, scalar_type)) => {
-                let values = kept.read(allocator, *stored, scalar_type, self.rows)?;
+                let values = kept.read(memory, *stored, scalar_type, self.rows)?;
                 Ok(Some(TypedColumn { null_rows: NullRows::new(&values), values, scalar_type }))
             },
             Some(TypedValue::Object(_)) => Err(
@@ -243,7 +243,7 @@ impl<'a> VariantToRead<'a> {
     /// Reads a column with binary data, if there is one.
     fn read_bytes(
         &self,
-        allocator: &mut SlabAllocator,
+        memory: &mut DecoderMemory,
         kept: &mut KeptColumn,
         stored: &Option<StoredColumn<'a>>,
     ) -> (result: Result<Option<ArrayRef>, UnaryError>)
@@ -257,7 +257,7 @@ impl<'a> VariantToRead<'a> {
             },
     {
         match stored {
-            Some(stored) => Ok(Some(kept.read(allocator, *stored, &Type::Binary, self.rows)?)),
+            Some(stored) => Ok(Some(kept.read(memory, *stored, &Type::Binary, self.rows)?)),
             None => Ok(None),
         }
     }

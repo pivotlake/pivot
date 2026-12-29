@@ -29,6 +29,22 @@ use vstd::utf8::valid_utf8;
 
 verus! {
 
+/// The memory that a decoder writes to. The allocator of the batches starts over at the same place
+/// once nothing uses the last batch any more, so that this place stays in the cache. What is kept
+/// for the next batches would prevent that.
+pub struct DecoderMemory {
+    pub batches: SlabAllocator,
+    /// For what is kept of a page or a dictionary.
+    pub pages: SlabAllocator,
+}
+
+impl DecoderMemory {
+    /// Only a worker can create one.
+    pub fn create() -> Self {
+        DecoderMemory { batches: SlabAllocator::new(false), pages: SlabAllocator::new(false) }
+    }
+}
+
 /// Reads columns whose values are held as `T`.
 #[verifier::reject_recursive_types(T)]
 struct ColumnReader<T: HeldValue> {
@@ -103,7 +119,7 @@ impl<T: HeldValue> ColumnReader<T> {
 
     fn read(
         &mut self,
-        allocator: &mut SlabAllocator,
+        memory: &mut DecoderMemory,
         stored: StoredColumn<'_>,
         column_type: &Type,
         rows: RowsToRead<'_>,
@@ -118,7 +134,7 @@ impl<T: HeldValue> ColumnReader<T> {
             },
     {
         hide(stored_at);
-        self.open_dictionary(allocator, stored, column_type)?;
+        self.open_dictionary(&mut memory.pages, stored, column_type)?;
         let max_level = stored.max_definition_level();
         let ghost physical_type = stored.physical_type();
         let ghost dictionary_bytes = match dictionary_bytes_of(stored) {
@@ -126,7 +142,7 @@ impl<T: HeldValue> ColumnReader<T> {
             None => Seq::empty(),
         };
         let mut writer = ValueWriter::new(
-            allocator,
+            &mut memory.batches,
             rows.count(),
             max_level,
             column_type,
@@ -141,7 +157,7 @@ impl<T: HeldValue> ColumnReader<T> {
                 writer.can_write_pages_of(page, max_level, physical_type, dictionary_bytes);
             }
         }
-        self.page.read_rows(allocator, stored, rows, &mut writer)?;
+        self.page.read_rows(&mut memory.pages, stored, rows, &mut writer)?;
         self.page.close_finished();
         let ghost values = values_in_rows(stored, *column_type, rows);
         proof {
@@ -185,7 +201,7 @@ proof fn texts_are_utf8(stored: StoredColumn<'_>, column_type: Type, position: i
 /// Reads a column of booleans. Nothing stores these in a dictionary.
 fn read_booleans(
     page: &mut LastPage,
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     stored: StoredColumn<'_>,
     rows: RowsToRead<'_>,
 ) -> (result: Result<ArrayRef, UnaryError>)
@@ -203,7 +219,7 @@ fn read_booleans(
         return Err(create_error("a column of booleans has a dictionary"));
     }
     let max_level = stored.max_definition_level();
-    let mut writer = BooleanWriter::new(allocator, rows.count(), max_level);
+    let mut writer = BooleanWriter::new(&mut memory.batches, rows.count(), max_level);
     proof {
         assert forall|page: OpenPage, i: int|
             0 <= i < stored.pages().len() && #[trigger] is_page_at(page, stored, i) implies
@@ -211,7 +227,7 @@ fn read_booleans(
             writer.can_write_pages_of(page, max_level);
         }
     }
-    page.read_rows(allocator, stored, rows, &mut writer)?;
+    page.read_rows(&mut memory.pages, stored, rows, &mut writer)?;
     page.close_finished();
     let ghost values = values_in_rows(stored, Type::Boolean, rows);
     proof {
@@ -302,7 +318,7 @@ impl TypedReader {
 
     fn read(
         &mut self,
-        allocator: &mut SlabAllocator,
+        memory: &mut DecoderMemory,
         stored: StoredColumn<'_>,
         column_type: &Type,
         rows: RowsToRead<'_>,
@@ -317,19 +333,19 @@ impl TypedReader {
             },
     {
         match self {
-            TypedReader::Boolean(page) => read_booleans(page, allocator, stored, rows),
-            TypedReader::Int8(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::Int16(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::Int32(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::Int64(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::Int128(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::UInt8(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::UInt16(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::UInt32(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::UInt64(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::Float32(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::Float64(reader) => reader.read(allocator, stored, column_type, rows),
-            TypedReader::Text(reader) => reader.read(allocator, stored, column_type, rows),
+            TypedReader::Boolean(page) => read_booleans(page, memory, stored, rows),
+            TypedReader::Int8(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::Int16(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::Int32(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::Int64(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::Int128(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::UInt8(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::UInt16(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::UInt32(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::UInt64(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::Float32(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::Float64(reader) => reader.read(memory, stored, column_type, rows),
+            TypedReader::Text(reader) => reader.read(memory, stored, column_type, rows),
         }
     }
 }
@@ -355,7 +371,7 @@ impl KeptColumn {
     /// Reads what `stored` has in `rows`. Fails if a column of this type is not read here.
     pub fn read(
         &mut self,
-        allocator: &mut SlabAllocator,
+        memory: &mut DecoderMemory,
         stored: StoredColumn<'_>,
         column_type: &Type,
         rows: RowsToRead<'_>,
@@ -379,7 +395,7 @@ impl KeptColumn {
         let Some((_, reader)) = &mut self.reader else {
             return Err(create_error("a column has no reader"));
         };
-        reader.read(allocator, stored, column_type, rows)
+        reader.read(memory, stored, column_type, rows)
     }
 }
 

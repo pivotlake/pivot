@@ -20,9 +20,8 @@ use parquet_variant_compute::{VariantArray, cast_to_variant};
 use parquet_variant_json::VariantToJson;
 use planner::types::Type;
 use serde_json::{Map, Value as Json};
-use sql_semantics::examples::read_pages::column_readers::KeptColumn;
+use sql_semantics::examples::read_pages::column_readers::{DecoderMemory, KeptColumn};
 use sql_semantics::examples::read_pages::columns::RowsToRead;
-use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::scan::decoding::page_parts::{count_bits, find_page_parts};
 use sql_semantics::scan::decoding::runs::RunReader;
 use std::collections::BTreeMap;
@@ -40,7 +39,7 @@ enum TypedValues {
 }
 
 struct RangeReader {
-    allocator: SlabAllocator,
+    memory: DecoderMemory,
     first_row: u32,
     row_count: usize,
 }
@@ -53,7 +52,7 @@ impl RangeReader {
         };
         let mut column = KeptColumn::create();
         column
-            .read(&mut self.allocator, stored, column_type, rows)
+            .read(&mut self.memory, stored, column_type, rows)
             .unwrap()
     }
 
@@ -162,7 +161,7 @@ impl NodeValues {
 fn join_variants(range: &DecodeRange, column: usize) -> Vec<(i64, Option<Json>)> {
     let rows = range.rows_of_request();
     let mut reader = RangeReader {
-        allocator: SlabAllocator::new(false),
+        memory: DecoderMemory::create(),
         first_row: rows.start,
         row_count: rows.len(),
     };

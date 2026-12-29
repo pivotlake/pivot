@@ -23,7 +23,7 @@ use crate::sql::function::FunctionEvaluator;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, Schema, SchemaRef};
 use dispatch::{UnaryError, VariantExtract};
 use planner::types::Type;
 use std::fmt::Debug;
@@ -38,6 +38,10 @@ pub struct ExRecordBatch(RecordBatch);
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExArrowError(ArrowError);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSchema(Schema);
 
 #[verifier::external_trait_specification]
 pub trait ExArray: Debug + Send + Sync {
@@ -304,6 +308,29 @@ pub trait Batch: Sized {
             ),
     ;
 
+    /// The same for an operator that creates many batches. `last_schema` is what Arrow has about the
+    /// columns of the last one. If the new ones have the same types, this uses it again. If not, it
+    /// is replaced.
+    fn create_with_last_schema(
+        columns: Vec<ArrayRef>,
+        last_schema: &mut Option<SchemaRef>,
+    ) -> (created: Self)
+        requires
+            columns.len() > 0,
+            columns[0].values().len() <= u32::MAX,
+            forall|i: int|
+                0 <= i < columns.len() ==> (#[trigger] columns[i]).values().len()
+                    == columns[0].values().len(),
+        ensures
+            created.rows() == Seq::new(
+                columns[0].values().len(),
+                |row: int| columns@.map_values(|column: ArrayRef| column.values()[row]),
+            ),
+            created.column_types() == columns@.map_values(
+                |column: ArrayRef| column.column_type(),
+            ),
+    ;
+
     /// The rows of all `batches`, one batch after the other.
     fn concat(batches: Vec<Self>) -> (all: Self)
         requires
@@ -375,6 +402,14 @@ impl Batch for RecordBatch {
     #[verifier::external_body]
     fn create(columns: Vec<ArrayRef>) -> Self {
         arrow_batch::create(columns)
+    }
+
+    #[verifier::external_body]
+    fn create_with_last_schema(
+        columns: Vec<ArrayRef>,
+        last_schema: &mut Option<SchemaRef>,
+    ) -> Self {
+        arrow_batch::create_with_last_schema(columns, last_schema)
     }
 
     #[verifier::external_body]
