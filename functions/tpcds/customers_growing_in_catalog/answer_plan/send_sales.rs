@@ -11,7 +11,8 @@ use super::half_amounts::{
     amount_digits, find_hundred, half_amount_of, halve_digits, powers_of_ten_are_known,
 };
 use super::sale_rows::{
-    are_date_rows, dates_in_years, has_amount, is_sale_row, sale_in_year, sale_types,
+    are_date_rows, dates_in_years, has_amount, is_date_row, is_sale_row, sale_in_year,
+    sale_types,
 };
 use super::sale_values::{
     no_sales_have_no_values, one_more_value_is_read, sale_on_its_date_has_a_value,
@@ -459,7 +460,15 @@ fn add_sale_to_sums(
     }
     let ghost mut sent = Seq::<SalesChunk>::empty();
     if is_adding_up {
-        let more = add_sum(buffers, run, Ghost(run_halves), kind, worker_count, sender, Ghost(years))?;
+        let more = add_sum(
+            buffers,
+            run,
+            Ghost(run_halves),
+            kind,
+            worker_count,
+            sender,
+            Ghost(years),
+        )?;
         proof {
             sent = more@;
         }
@@ -1085,9 +1094,7 @@ impl Unary<RecordBatch, SalesChunk> for SendSales {
             return Err(create_error("the dates could not be read"));
         };
         assert(are_date_rows(dates)) by {
-            assert forall|date: Row| #[trigger] dates.count(date) > 0 implies super::sale_rows::is_date_row(
-                date,
-            ) by {
+            assert forall|date: Row| #[trigger] dates.count(date) > 0 implies is_date_row(date) by {
                 assert(self.all_dates@.count(date) > 0);
             }
         }

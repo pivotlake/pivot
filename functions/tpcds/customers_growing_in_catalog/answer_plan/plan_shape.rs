@@ -110,7 +110,8 @@ pub proof fn plan_returns_the_growing_customers(
     requires
         row_groups.len() == 9,
         tables.len() == 9,
-        forall|table: int| 0 <= table < 9 ==> #[trigger] tables[table] == table_rows(row_groups[table]),
+        forall|table: int|
+            0 <= table < 9 ==> #[trigger] tables[table] == table_rows(row_groups[table]),
         totals.len() == 3,
         forall|kind: int|
             0 <= kind < 3 ==> is_right_output(

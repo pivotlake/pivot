@@ -42,7 +42,11 @@ pub open spec fn is_chunk_of(chunk: SalesChunk, kind: int, worker_count: int) ->
 }
 
 /// Whether each chunk is for one of the workers, and has sales of `kind`.
-pub open spec fn are_chunks_of_kind(chunks: Seq<Seq<SalesChunk>>, kind: int, worker_count: int) -> bool {
+pub open spec fn are_chunks_of_kind(
+    chunks: Seq<Seq<SalesChunk>>,
+    kind: int,
+    worker_count: int,
+) -> bool {
     forall|w: int, i: int|
         0 <= w < chunks.len() && 0 <= i < chunks[w].len() ==> is_chunk_of(
             #[trigger] chunks[w][i],

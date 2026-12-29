@@ -65,8 +65,8 @@ use crate::answer_plan::plan_values::{
 };
 use crate::answer_plan::sale_rows::{
     are_date_rows, are_sale_rows, date_types, dates_in_years, dates_in_years_are_date_rows,
-    dates_of_other_years, is_date_row, is_sale_row, sale_types, sales_are_in_the_years_or_not, sales_in_years,
-    sales_of_other_years_are_other_sales, sales_of_two_years_are_sales,
+    dates_of_other_years, is_date_row, is_sale_row, sale_types, sales_are_in_the_years_or_not,
+    sales_in_years, sales_of_other_years_are_other_sales, sales_of_two_years_are_sales,
 };
 use crate::answer_plan::sale_values::{values_in_years, values_on_other_dates_do_not_matter};
 use crate::answer_plan::sales_chunks::{SalesChunk, rows_in_chunk};

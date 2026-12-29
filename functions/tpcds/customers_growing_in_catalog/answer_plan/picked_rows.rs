@@ -383,7 +383,8 @@ proof fn names_of_picked_keys(
         are_customers(customers),
         worker_count > 0,
         picked_has == is_present_at(grows, worker_count, worker),
-        forall|key: int| 0 <= key < key_count() && #[trigger] grows(key) ==> has_customer(customers, key),
+        forall|key: int|
+            0 <= key < key_count() && #[trigger] grows(key) ==> has_customer(customers, key),
     ensures
         project(
             customers.filter(has_picked_key(is_key_picked(grows, worker, worker_count))),

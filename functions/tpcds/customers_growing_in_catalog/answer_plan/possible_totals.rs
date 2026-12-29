@@ -368,9 +368,19 @@ pub proof fn groups_of_items_have_their_totals<T>(
                 evaluate_group_key(groups, row),
             ) == i,
         forall|i: int|
-            0 <= i < items.len() ==> is_right_output(rows_of(#[trigger] items[i]), groups, functions, outputs_of(items[i])),
+            0 <= i < items.len() ==> is_right_output(
+                rows_of(#[trigger] items[i]),
+                groups,
+                functions,
+                outputs_of(items[i]),
+            ),
     ensures
-        is_right_output(rows_of_items(items, rows_of), groups, functions, rows_of_items(items, outputs_of)),
+        is_right_output(
+            rows_of_items(items, rows_of),
+            groups,
+            functions,
+            rows_of_items(items, outputs_of),
+        ),
         forall|row: Row| #[trigger]
             rows_of_items(items, rows_of).count(row) > 0 ==> 0 <= item_of(
                 evaluate_group_key(groups, row),

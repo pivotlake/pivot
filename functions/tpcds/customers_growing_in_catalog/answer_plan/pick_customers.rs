@@ -519,7 +519,13 @@ impl CustomerSums {
             }
     }
 
-    spec fn is_right(&self, chunks: Seq<SalesChunk>, constants: Row, worker: int, worker_count: int) -> bool {
+    spec fn is_right(
+        &self,
+        chunks: Seq<SalesChunk>,
+        constants: Row,
+        worker: int,
+        worker_count: int,
+    ) -> bool {
         let years = plan_years(constants);
         &&& self.store_sums.is_right(
             rows_of_items(chunks, rows_of_kind(0, years)),
@@ -595,8 +601,13 @@ impl CustomerSums {
     }
 
     /// Whether the plan returns the customer with `key`, going by the sums of the worker.
-    fn is_growing(&self, key: u32, values: &PlanValues, worker_count: usize, constants: Ghost<Row>) -> (grows:
-        bool)
+    fn is_growing(
+        &self,
+        key: u32,
+        values: &PlanValues,
+        worker_count: usize,
+        constants: Ghost<Row>,
+    ) -> (grows: bool)
         requires
             worker_count > 0,
             values.is_right(constants@),
@@ -738,7 +749,12 @@ proof fn nothing_is_picked_without_sales(
 }
 
 /// The names of the picked customers of more rows are those of the rows before and of these.
-proof fn more_names_are_picked(earlier: Rows, rows: Seq<Row>, picks: spec_fn(Row) -> bool, positions: Seq<u32>)
+proof fn more_names_are_picked(
+    earlier: Rows,
+    rows: Seq<Row>,
+    picks: spec_fn(Row) -> bool,
+    positions: Seq<u32>,
+)
     requires
         rows.len() <= u32::MAX,
         are_passing_positions(positions, rows, picks, rows.len() as int),
@@ -1121,7 +1137,8 @@ impl Unary<SalesChunk, RecordBatch> for PickCustomers {
                 picks == is_picked(totals_of, self.constants@, worker, worker_count),
                 rows_of == customers_of_width(8),
                 sender.sent() == sent_before + sent,
-                forall|i: int| 0 <= i < sent.len() ==> (#[trigger] sent[i]).column_types() == name_types(),
+                forall|i: int|
+                    0 <= i < sent.len() ==> (#[trigger] sent[i]).column_types() == name_types(),
                 all_rows(sent).to_multiset() == picked_names(
                     rows_of_items(self.customer_batches@.take(b as int), rows_of),
                     picks,
