@@ -18,16 +18,19 @@ use super::mark_with_listed::have_same_values;
 use super::page_key_chains::is_equal_to_a_key;
 use super::page_select_for_plan::{equal_values_have_a_key, has_key_of_no_row, rows_with_keys};
 use super::plan_parts::{
-    JoinedRows, address_and_mark, addresses_with_marks, is_listed_start, listed_starts,
-    sales_on_days, starts_of_query,
+    JoinedRows, address_and_mark, addresses_with_marks, is_counted, is_listed_start,
+    is_sale_to_address, listed_starts, prices_to_addresses, sales_on_days, sales_to_addresses,
+    starts_of_query, zip_and_price, zip_and_price_of_pair, zip_state_mark_and_price,
 };
 use super::row_values::{
-    address_can_be_listed_as_its_marked, can_be_listed, have_values, is_listed_address,
-    is_marked_listed, is_sale_to_listed, is_text_or_null, marked_is_listed_as_its_address,
-    sale_is_listed_as_its_address,
+    address_can_be_listed_as_its_marked, are_values_of_query, can_be_listed, have_values,
+    is_listed_address, is_marked_listed, is_sale_to_listed, is_text_or_null,
+    joined_rows_have_values, marked_is_listed_as_its_address, sale_is_listed_as_its_address,
+    sale_to_listed_is_counted,
 };
-use sql_semantics::sql::join::{find_mark, mark_join};
-use sql_semantics::sql::operator::{evaluate_each, filter, list_rows, passes_all};
+use super::unread_columns::rows_can_be_projected_at_once;
+use sql_semantics::sql::join::{find_mark, mark_join, product};
+use sql_semantics::sql::operator::{evaluate_each, filter, list_rows, passes_all, project};
 use sql_semantics::sql::value::{Row, Rows, Value};
 use vstd::prelude::*;
 
@@ -358,6 +361,57 @@ pub proof fn rows_of_listed_make_the_sales_to_listed(all: JoinedRows, constants:
         kept_sales_are_to_listed(all, constants, joined);
     }
     passing_rows_are_the_filter(kept.sales_to_addresses(), all.sales_to_addresses(), to_listed);
+}
+
+/// Every sale that the joins make of the rows of the first part is counted: the filter of the
+/// plan keeps them all.
+pub proof fn sales_to_listed_are_all_counted(all: JoinedRows, constants: Row)
+    requires
+        have_values(all),
+        are_values_of_query(constants),
+    ensures
+        filter(rows_of_listed(all, constants).sales_to_addresses(), is_counted(constants))
+            == rows_of_listed(all, constants).sales_to_addresses(),
+{
+    let joined_rows = rows_of_listed(all, constants).sales_to_addresses();
+    let counted = filter(joined_rows, is_counted(constants));
+    rows_of_listed_make_the_sales_to_listed(all, constants);
+    joined_rows_have_values(all);
+    filter_has_all_but(joined_rows, is_counted(constants));
+    assert forall|joined: Row| counted.count(joined) == joined_rows.count(joined) by {
+        if joined_rows.count(joined) > counted.count(joined) {
+            assert(all.sales_to_addresses().count(joined) > 0);
+            kept_sales_are_to_listed(all, constants, joined);
+            sale_to_listed_is_counted(joined, constants);
+            assert(fails(is_counted(constants))(joined));
+        }
+    }
+    assert(counted =~= joined_rows);
+}
+
+/// The zips and the prices of the sales to the addresses are the zips and the prices that a
+/// join makes which keeps only these two columns.
+pub proof fn prices_are_of_sales_to_addresses(addresses: Rows, sales: Rows)
+    ensures
+        project(sales_to_addresses(addresses, sales), zip_and_price()) == prices_to_addresses(
+            addresses,
+            sales,
+        ),
+{
+    let pairs = filter(product(addresses, sales), is_sale_to_address());
+    assert forall|pair: Row| #[trigger] pairs.count(pair) > 0 implies evaluate_each(
+        zip_and_price(),
+        evaluate_each(zip_state_mark_and_price(), pair),
+    ) == evaluate_each(zip_and_price_of_pair(), pair) by {
+        assert(evaluate_each(zip_and_price(), evaluate_each(zip_state_mark_and_price(), pair))
+            =~= evaluate_each(zip_and_price_of_pair(), pair));
+    }
+    rows_can_be_projected_at_once(
+        pairs,
+        zip_state_mark_and_price(),
+        zip_and_price(),
+        zip_and_price_of_pair(),
+    );
 }
 
 } // verus!

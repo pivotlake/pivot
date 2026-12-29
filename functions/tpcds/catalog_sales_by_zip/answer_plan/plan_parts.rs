@@ -183,6 +183,16 @@ pub open spec fn sales_to_addresses(addresses: Rows, sales: Rows) -> Rows {
     project(filter(product(addresses, sales), is_sale_to_address()), zip_state_mark_and_price())
 }
 
+/// The zip of an address and the price of a sale after the four columns of the address.
+pub open spec fn zip_and_price_of_pair() -> Seq<Expression> {
+    seq![Expression::Column(1), Expression::Column(5)]
+}
+
+/// The zips and the prices of the sales to the addresses.
+pub open spec fn prices_to_addresses(addresses: Rows, sales: Rows) -> Rows {
+    project(filter(product(addresses, sales), is_sale_to_address()), zip_and_price_of_pair())
+}
+
 /// The rows that the joins of the plan read: the addresses with their marks, the customers,
 /// the sales, and the keys of the days of the quarter.
 pub struct JoinedRows {

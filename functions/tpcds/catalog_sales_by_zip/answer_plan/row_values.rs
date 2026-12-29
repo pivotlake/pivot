@@ -337,6 +337,52 @@ pub proof fn low_price_elsewhere_is_not_counted(joined: Row, constants: Row)
     }
 }
 
+/// A sale to a listed address is counted, whatever its price is.
+pub proof fn sale_to_listed_is_counted(joined: Row, constants: Row)
+    requires
+        joined.len() == 4,
+        is_text_or_null(joined[1]),
+        is_condition(joined[2]),
+        joined[3] is Null || is_price(joined[3]),
+        are_values_of_query(constants),
+        passes_all(is_sale_to_listed(constants), joined),
+    ensures
+        passes_all(is_counted(constants), joined),
+{
+    let states = compared_states(joined[1], constants);
+    let of_states = or(states);
+    let high = compare(joined[3], CompareType::Greater, constants[11]);
+    assert(are_conditions(states));
+    assert(is_condition(of_states));
+    assert(is_condition(high));
+    listed_is_evaluated(joined, 2, 1, constants);
+    price_is_compared(joined, 3, constants);
+    let listed = seq![joined[2], of_states];
+    let counted = seq![joined[2], high, of_states];
+    assert(are_conditions(listed));
+    assert(are_conditions(counted));
+    assert(evaluate(is_counted(constants)[0], joined) == or(counted)) by {
+        reveal_with_fuel(evaluate, 2);
+        reveal_with_fuel(evaluate_operands, 2);
+        listed_states_are_evaluated(joined, 1, constants);
+        assert(evaluate_operands(
+            seq![Expression::Column(2), is_high_price(3, constants), is_listed_state(1, constants)],
+            joined,
+        ) =~= counted);
+    }
+    assert(evaluate(is_sale_to_listed(constants)[0], joined) == Value::Boolean(true));
+    assert(or(listed) == Value::Boolean(true));
+    assert(listed.contains(Value::Boolean(true)));
+    let i = choose|i: int| 0 <= i < listed.len() && listed[i] == Value::Boolean(true);
+    if i == 0 {
+        assert(counted[0] == Value::Boolean(true));
+    } else {
+        assert(counted[2] == Value::Boolean(true));
+    }
+    assert(counted.contains(Value::Boolean(true)));
+    assert(or(counted) == Value::Boolean(true));
+}
+
 /// What the condition on the state is on a row.
 pub proof fn listed_states_are_evaluated(row: Row, state: int, constants: Row)
     ensures

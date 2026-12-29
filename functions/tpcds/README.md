@@ -57,7 +57,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_returning_most_to_stores` | q01 | 0.29 s | 0.094 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
 | `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.28 s | the same row; also for other arguments (0.51 s → 0.33 s) |
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.245 s | the same row; also for other arguments |
-| `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |
+| `catalog_sales_by_zip` | q15 | 0.45 s | 0.12 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.12 s) |
 | `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.11 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.12 s) |
@@ -288,4 +288,8 @@ Notes:
   item is), and the sales of an item with a listed id to any other address (items, then sales
   by item and day, then customers and addresses by key). A call without rows takes 0.055 s, so
   what is left is the nine comparisons on six million addresses and the fixed part of a call.
+- `catalog_sales_by_zip` joins the sales to a listed address with the addresses for the zip and
+  the price only. The plan's join also makes the mark of the address and its state, and the
+  plan then filters by them; a sale to a listed address passes that filter whatever its price
+  is, which is proved, so neither is made (0.17 s to 0.12 s).
 

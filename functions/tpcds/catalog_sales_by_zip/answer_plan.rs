@@ -17,6 +17,7 @@ mod joined_pairs;
 mod kit_bound;
 mod kit_call;
 mod kit_compute;
+mod kit_conditions;
 mod kit_expression;
 mod kit_fail;
 mod kit_filter;
@@ -53,6 +54,7 @@ mod page_select_rows;
 mod page_sparse_keys;
 mod plan_parts;
 mod row_values;
+mod unread_columns;
 
 use self::column_types::{
     address_sale_types, address_types, address_with_start_types, answer_types,
@@ -74,7 +76,7 @@ use self::kit_fail::fail_plan;
 use self::kit_filter::keep_rows;
 use self::kit_group::{GroupFunction, group_functions, group_rows, group_types};
 use self::kit_join::{equal_columns, join_on_equal_columns, joined_columns};
-use self::kit_join_order::projected_rows_have_all_columns;
+use self::kit_join_order::{project_both, projected_rows_have_all_columns};
 use self::kit_join_sides::join_keeping_first;
 use self::kit_order::{sort_and_limit_rows, sort_keys};
 use self::kit_pick::pick_columns_of;
@@ -84,7 +86,8 @@ use self::kit_share::{run_with_source, share_rows};
 use self::kit_union::unite_rows;
 use self::kit_value::{ExecValue, read_count_constant, read_int32_constant};
 use self::listed_addresses::{
-    listed_are_among_those_that_can_be, rows_of_listed, rows_of_listed_make_the_sales_to_listed,
+    listed_are_among_those_that_can_be, prices_are_of_sales_to_addresses, rows_of_listed,
+    rows_of_listed_make_the_sales_to_listed, sales_to_listed_are_all_counted,
 };
 use self::lost_rows_of_filters::{filter_is_in_two_parts, find_source_of_projected};
 use self::mark_with_listed::{
@@ -97,10 +100,11 @@ use self::plan_parts::{
     addresses_with_marks, by_zip, customer_columns, day_columns, days_of_quarter, first_sums_by_zip,
     first_sums_of_plan, is_counted, is_day_of_sale, is_equal, is_high_price, is_in_quarter,
     is_listed_start, is_listed_state, is_sale_to_address, is_sale_to_customer, key_of_day,
-    listed_starts, marked_addresses, rows_of_plan, sale_and_day, sale_columns, sales_on_days,
+    listed_starts, marked_addresses, prices_to_addresses, rows_of_plan, sale_and_day, sale_columns,
+    sales_on_days,
     sales_to_addresses, sales_to_customers, starts_of_query, sum_of_prices, sums_by_zip,
     zip_and_price, zip_and_sum,
-    zip_only, zip_state_mark_and_price,
+    zip_and_price_of_pair, zip_only, zip_state_mark_and_price,
 };
 use self::row_values::{
     are_values_of_query, can_be_listed, have_values, is_counted_elsewhere, is_high_priced_sale, is_listed,
@@ -862,7 +866,44 @@ fn join_addresses_with_sales(
     )
 }
 
-/// The first part: the counted sales to listed addresses. The listed addresses are read twice,
+/// The zips and the prices of the sales to the addresses: the join of the plan with these two
+/// columns only. The addresses are the side that is kept in memory.
+fn join_addresses_with_prices(
+    addresses: RecordBatchOperatorSpec,
+    sales: RecordBatchOperatorSpec,
+    Ghost(address_rows): Ghost<Rows>,
+    Ghost(sale_rows): Ghost<Rows>,
+) -> (joined: RecordBatchOperatorSpec)
+    requires
+        addresses.worker_count() == sales.worker_count(),
+        sends_exactly(addresses, address_rows, marked_address_types()),
+        sends_exactly(sales, sale_rows, customer_sale_types()),
+    ensures
+        joined.worker_count() == sales.worker_count(),
+        sends_exactly(joined, prices_to_addresses(address_rows, sale_rows), zip_and_price_types()),
+{
+    let types = create_marked_address_types();
+    let types_of_sales = create_customer_sale_types();
+    let (keys, keys_of_sales) = (vec![0], vec![0]);
+    let (kept, kept_of_sales) = (vec![1], vec![1]);
+    proof {
+        assert(equal_columns(keys@, 4, keys_of_sales@) =~= is_sale_to_address());
+        assert(joined_columns(kept@, 4, kept_of_sales@) =~= zip_and_price_of_pair());
+        assert(pick_columns(types@, kept@) + pick_columns(types_of_sales@, kept_of_sales@)
+            =~= zip_and_price_types());
+    }
+    join_keeping_first(
+        addresses,
+        sales,
+        (&types, &types_of_sales),
+        (keys, keys_of_sales),
+        (kept, kept_of_sales),
+    )
+}
+
+/// The first part: the zips and the prices of the counted sales to listed addresses. Each of
+/// these sales is counted, so the join keeps only the zip and the price, and the filter of the
+/// plan is not run. The listed addresses are read twice,
 /// by the scan of the customers and by the last join, and so are the customers at them, by the
 /// scan of the sales and by the join with the sales.
 fn find_sales_to_listed(
@@ -881,6 +922,8 @@ fn find_sales_to_listed(
         accepts_functions(functions@),
         are_tables_of_plan(tables@),
         all == rows_of_plan(rows_of_tables(tables@), constants.rows()[0], functions@),
+        have_values(all),
+        are_values_of_query(constants.rows()[0]),
         days_with_keys.worker_count() == worker_count(*dispatcher),
         days_of_sales.worker_count() == worker_count(*dispatcher),
         sends_exactly(days_with_keys, all.days, day_key_types()),
@@ -890,11 +933,14 @@ fn find_sales_to_listed(
             &&& sales.worker_count() == worker_count(*dispatcher)
             &&& sends_exactly(
                 sales,
-                filter(
-                    rows_of_listed(all, constants.rows()[0]).sales_to_addresses(),
-                    is_counted(constants.rows()[0]),
+                project(
+                    filter(
+                        rows_of_listed(all, constants.rows()[0]).sales_to_addresses(),
+                        is_counted(constants.rows()[0]),
+                    ),
+                    zip_and_price(),
                 ),
-                address_sale_types(),
+                zip_and_price_types(),
             )
         },
 {
@@ -914,11 +960,9 @@ fn find_sales_to_listed(
     assert(expression_views(either@) =~= seq![is_one_of(3, starts), is_listed_state(2, given)]);
     let can_be = vec![or(either)];
     let listed = vec![read_listed(constants, 3, 2)?];
-    let counted = vec![read_counted(constants)?];
     proof {
         assert(expression_views(can_be@) =~= can_be_listed(starts, given));
         assert(expression_views(listed@) =~= is_listed_address(given));
-        assert(expression_views(counted@) =~= is_counted(given));
     }
 
     // The listed addresses. The mark is only made for the addresses that can be listed: those
@@ -988,18 +1032,24 @@ fn find_sales_to_listed(
         Ghost(kept.customers),
         Ghost(sales_on_days(kept.sales, all.days)),
     );
-    let to_addresses = join_addresses_with_sales(
+    let prices = join_addresses_with_prices(
         addresses_of_sales,
         to_customers,
         Ghost(kept.addresses),
         Ghost(kept.sales_to_customers()),
     );
-    assert(sends_exactly(to_addresses, kept.sales_to_addresses(), address_sale_types()));
-    let joined_types = create_address_sale_types();
-    let counted_sales = keep_rows(to_addresses, counted, &joined_types);
+    proof {
+        sales_to_listed_are_all_counted(all, given);
+        prices_are_of_sales_to_addresses(kept.addresses, kept.sales_to_customers());
+    }
+    assert(sends_exactly(
+        prices,
+        project(filter(kept.sales_to_addresses(), is_counted(given)), zip_and_price()),
+        zip_and_price_types(),
+    ));
 
     // The customers read the addresses, so the addresses come after them.
-    let with_customers = run_with_source(shared_customers, counted_sales);
+    let with_customers = run_with_source(shared_customers, prices);
     Ok(run_with_source(shared_addresses, with_customers))
 }
 
@@ -1143,7 +1193,7 @@ fn find_high_priced_elsewhere(
 /// The sum of the prices of the counted sales for each zip, and the first of the zips, as many
 /// as the query asks for.
 fn sum_prices_by_zip(
-    counted: RecordBatchOperatorSpec,
+    prices: RecordBatchOperatorSpec,
     constants: &RecordBatch,
     Ghost(rows): Ghost<Rows>,
 ) -> (first: RecordBatchOperatorSpec)
@@ -1151,21 +1201,15 @@ fn sum_prices_by_zip(
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
         accepts_constant_types(constants.column_types()),
-        sends_exactly(counted, rows, address_sale_types()),
+        sends_exactly(prices, project(rows, zip_and_price()), zip_and_price_types()),
     ensures
-        first.worker_count() == counted.worker_count(),
+        first.worker_count() == prices.worker_count(),
         sends_in_order(first, first_sums_by_zip(rows, constants.rows()[0]), answer_types()),
 {
     let ghost given = constants.rows()[0];
     let row_count = read_count_constant(constants, 15);
     let offset = read_count_constant(constants, 16);
-    let columns = vec![0, 3];
     let types = create_zip_and_price_types();
-    proof {
-        assert(read_columns(columns@) =~= zip_and_price());
-        assert(pick_columns(address_sale_types(), columns@) =~= zip_and_price_types());
-    }
-    let prices = pick_columns_of(counted, columns, Ghost(address_sale_types()));
     let keys = vec![0];
     let sums = vec![GroupFunction::Sum(1)];
     proof {
@@ -1271,15 +1315,22 @@ fn answer_in_two_parts(
         days_of_high_priced,
         Ghost(all),
     )?;
+    let columns = vec![0, 3];
     proof {
-        assert(sends_exactly(to_listed, listed_rows, address_sale_types()));
+        assert(sends_exactly(to_listed, project(listed_rows, zip_and_price()), zip_and_price_types()));
         assert(sends_exactly(elsewhere, other_rows, address_sale_types()));
+        assert(read_columns(columns@) =~= zip_and_price());
+        assert(pick_columns(address_sale_types(), columns@) =~= zip_and_price_types());
     }
-    let joined_types = create_address_sale_types();
-    let counted = unite_rows(to_listed, elsewhere, &joined_types);
+    let prices_elsewhere = pick_columns_of(elsewhere, columns, Ghost(address_sale_types()));
+    let types = create_zip_and_price_types();
+    let prices = unite_rows(to_listed, prices_elsewhere, &types);
     let ghost counted_rows = filter(all.sales_to_addresses(), is_counted(given));
-    assert(sends_exactly(counted, counted_rows, address_sale_types()));
-    let first = sum_prices_by_zip(counted, constants, Ghost(counted_rows));
+    proof {
+        project_both(listed_rows, other_rows, zip_and_price());
+    }
+    assert(sends_exactly(prices, project(counted_rows, zip_and_price()), zip_and_price_types()));
+    let first = sum_prices_by_zip(prices, constants, Ghost(counted_rows));
     Ok(run_with_source(shared_days, first))
 }
 
