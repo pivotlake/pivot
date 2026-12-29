@@ -30,6 +30,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | Function | Query | Before | With the function | Answers |
 | --- | --- | --- | --- | --- |
 | `evening_store_visits` | q96 | 0.85 s | 0.66 s | the same row; also for other arguments (0.78 s → 0.69 s) |
+| `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -53,3 +54,8 @@ Notes:
   use: `weekly_store_sales/full_query.sql` calls the function twice, `materialized_query.sql`
   once. One call takes 1.18 s with its 131,524 rows sorted and printed; about 47% of its samples
   are in the function's loop over rows and about 42% in pivot's scan.
+- `store_sales_by_day` reads the dates of the year first and publishes the first and last date
+  key, so that the scan of the sales skips the row groups of other years. One worker merges the
+  sums, sorts the stores with a proved merge sort and sends the rows that the limit and offset
+  leave. About 38% of its samples are in the function's loop over rows and about 62% in pivot's
+  scan.
