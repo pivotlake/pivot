@@ -35,7 +35,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 7.98 s | 0.238 s | the same 2,513 rows in the same order; also for another year (7.98 s → 0.238 s) |
-| `weekly_store_sales_growth` | q59 | 12.16 s | 1.02 s | the same 100 rows in the same order; also for another month (12.17 s → 1.02 s) |
+| `weekly_store_sales_growth` | q59 | 12.16 s | 0.45 s | the same 100 rows in the same order; also for another month (12.10 s → 0.45 s) |
 | `customers_growing_online` | q74 | 7.65 s | 0.65 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.53 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.89 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
@@ -209,4 +209,9 @@ Notes:
   other years. With the days first they were no faster than pivot's plans. What is left is the
   reading of seven more columns at the rows that pass, and pivot's joins and GROUP BY on several
   million rows.
+- `weekly_store_sales_growth` reads only the weeks that the plan's two joins with the weeks keep
+  (two years of five): the dates given to the summing operator are the dates of those weeks, and
+  the scan of the sales leaves out the row groups before the first and after the last of them.
+  A sum of another week is dropped by the plan's join whatever its value
+  (`group_lost_rows.rs`, `lost_rows_of_join.rs`). It took 1.02 s when it summed all five years.
 

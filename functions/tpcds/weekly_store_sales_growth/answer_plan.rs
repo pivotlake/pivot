@@ -1,24 +1,33 @@
 //! The chain that runs in place of the plan.
 
+mod date_bounds;
 mod date_lookup;
+mod group_lost_rows;
 mod group_sums;
 mod kit_compute;
 mod kit_expression;
 mod kit_filter;
 mod kit_join;
+mod kit_join_kinds;
 mod kit_join_order;
+mod kit_join_sides;
+mod kit_lost_rows;
 mod kit_order;
 mod kit_pick;
 mod kit_rows;
 mod kit_scalar;
 mod kit_scan;
 mod kit_share;
+mod kit_union;
 mod kit_value;
+mod lost_rows_of_join;
 mod merge_sums;
 mod plan_parts;
 mod sale_rows;
+mod scan_sales;
 mod slots;
 mod sum_sales;
+mod wanted_dates;
 mod weekly_sales;
 
 use self::kit_compute::compute_rows;
@@ -34,12 +43,14 @@ use self::kit_join_order::{
     joins_can_be_regrouped, projected_rows_have_all_columns, rows_of_first_two_joined,
     rows_of_last_two_joined,
 };
+use self::kit_lost_rows::{has_all_but, join_misses_no_row, sends_all_but};
 use self::kit_order::{sort_and_limit_rows, sort_keys};
 use self::kit_pick::pick_columns_of;
 use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
 use self::kit_scalar::{ExecNumberType, int32_numbers};
 use self::kit_scan::scan_rows;
 use self::kit_share::{run_with_source, share_rows};
+use self::kit_union::unite_rows;
 use self::kit_value::{read_count_constant, read_int32_constant};
 use self::merge_sums::week_sum_types;
 use self::plan_parts::{
@@ -50,6 +61,7 @@ use self::plan_parts::{
     sums_of_same_store, sums_of_weeks, week_and_month, week_store_id_and_sums, weekly_sums,
     weeks_of_dates,
 };
+use self::wanted_dates::{are_week_rows, is_of_no_week};
 use self::weekly_sales::sum_weekly_sales;
 use crate::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
@@ -67,7 +79,9 @@ use sql_semantics::sql::expression::{CompareType, Expression};
 use sql_semantics::sql::function::PivotFunction;
 use sql_semantics::sql::join::product;
 use sql_semantics::sql::number::{ArithmeticOperator, NumberType};
-use sql_semantics::sql::operator::{evaluate_each, filter, passes_all, project, read_columns};
+use sql_semantics::sql::operator::{
+    evaluate_each, filter, passes_all, project, read_columns, union_all,
+};
 use sql_semantics::sql::order::{limit, project_in_order, sort};
 use sql_semantics::sql::value::{Row, Rows};
 use std::sync::Arc;
@@ -179,18 +193,102 @@ spec fn types_of_sums_of_week() -> Seq<Type> {
     week_sum_types().push(Type::Int32)
 }
 
+/// Sends the week of each date whose month is one of the twelve after the first twelve.
+fn find_later_weeks(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    dates: &Arc<ParquetTable>,
+) -> (weeks: RecordBatchOperatorSpec)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        dates.column_types().len() == 28,
+        dates.column_types()[4] == Type::Int32,
+        dates.column_types()[3] == Type::Int32,
+    ensures
+        weeks.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            weeks,
+            weeks_of_dates(
+                table_rows(dates.rows_by_row_group()),
+                is_in_later_months(constants.rows()[0]),
+            ),
+            seq![Type::Int32],
+        ),
+{
+    let first_later_month = arithmetic(
+        constant(read_int32_constant(constants, 0)),
+        ArithmeticOperator::Add,
+        constant(read_int32_constant(constants, 8)),
+        int32_numbers(),
+    );
+    let last_later_month = arithmetic(
+        constant(read_int32_constant(constants, 0)),
+        ArithmeticOperator::Add,
+        constant(read_int32_constant(constants, 9)),
+        int32_numbers(),
+    );
+    assert(is_month_from(first_later_month@, last_later_month@) =~= is_in_later_months(
+        constants.rows()[0],
+    ));
+    find_weeks_of_months(dispatcher, dates, first_later_month, last_later_month)
+}
+
+/// Sends the week of each date whose month is one of the twelve that begin with the month of
+/// the query.
+fn find_first_weeks(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    dates: &Arc<ParquetTable>,
+) -> (weeks: RecordBatchOperatorSpec)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        dates.column_types().len() == 28,
+        dates.column_types()[4] == Type::Int32,
+        dates.column_types()[3] == Type::Int32,
+    ensures
+        weeks.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            weeks,
+            weeks_of_dates(
+                table_rows(dates.rows_by_row_group()),
+                is_in_first_months(constants.rows()[0]),
+            ),
+            seq![Type::Int32],
+        ),
+{
+    let first_month = read_int32_constant(constants, 0);
+    let last_first_month = arithmetic(
+        constant(read_int32_constant(constants, 0)),
+        ArithmeticOperator::Add,
+        constant(read_int32_constant(constants, 11)),
+        int32_numbers(),
+    );
+    assert(is_month_from(Expression::Constant(first_month@), last_first_month@)
+        =~= is_in_first_months(constants.rows()[0]));
+    find_weeks_of_months(dispatcher, dates, constant(first_month), last_first_month)
+}
+
 /// Sends the sums of each week once for each of `weeks` that is that week, with that week after
-/// them.
+/// them. The chain of the sums can have left out the sums of weeks that are none of
+/// `wanted_weeks`, which have all of `weeks`.
 fn join_sums_with_weeks(
     sums: RecordBatchOperatorSpec,
     weeks: RecordBatchOperatorSpec,
+    Ghost(kept_rows): Ghost<Rows>,
     Ghost(sum_rows): Ghost<Rows>,
     Ghost(week_rows): Ghost<Rows>,
+    Ghost(wanted_weeks): Ghost<Rows>,
 ) -> (joined: RecordBatchOperatorSpec)
     requires
         weeks.worker_count() == sums.worker_count(),
-        sends_exactly(sums, sum_rows, week_sum_types()),
+        sends_exactly(sums, kept_rows, week_sum_types()),
+        has_all_but(kept_rows, sum_rows, is_of_no_week(wanted_weeks)),
+        forall|row: Row| #[trigger] sum_rows.count(row) > 0 ==> row.len() == 9,
         sends_exactly(weeks, week_rows, seq![Type::Int32]),
+        week_rows.subset_of(wanted_weeks),
+        are_week_rows(wanted_weeks),
     ensures
         joined.worker_count() == sums.worker_count(),
         sends_exactly(joined, sums_of_weeks(sum_rows, week_rows), types_of_sums_of_week()),
@@ -206,13 +304,37 @@ fn join_sums_with_weeks(
         assert(pick_columns(sum_types@, kept@) + pick_columns(week_types@, kept_of_weeks@)
             =~= types_of_sums_of_week());
     }
-    join_on_equal_columns(
+    let joined = join_on_equal_columns(
         sums,
         weeks,
         (&sum_types, &week_types),
         (keys, keys_of_weeks),
         (kept, kept_of_weeks),
-    )
+    );
+    proof {
+        let is_lost = is_of_no_week(wanted_weeks);
+        assert(sends_all_but(sums, sum_rows, is_lost, week_sum_types()));
+        assert forall|row: Row, week: Row|
+            #![trigger sum_rows.count(row), week_rows.count(week)]
+            sum_rows.count(row) > 0 && is_lost(row) && week_rows.count(week) > 0 implies !passes_all(
+            is_week_of_date(),
+            row + week,
+        ) by {
+            assert(wanted_weeks.count(week) > 0);
+            assert(equal_columns(seq![0usize], 9, seq![0usize]) =~= is_week_of_date());
+            keys_are_compared(row, week, seq![0usize], seq![0usize]);
+            one_key_matches(row, 0, week, 0);
+        }
+        join_misses_no_row(
+            joined,
+            (sums, sum_rows, is_lost, week_sum_types()),
+            (weeks, week_rows, seq![Type::Int32]),
+            is_week_of_date(),
+            first_ten_columns(),
+            types_of_sums_of_week(),
+        );
+    }
+    joined
 }
 
 /// `CAST(column `sum` AS DOUBLE) / CAST(column `other` AS DOUBLE)`
@@ -587,51 +709,61 @@ pub fn answer_plan(
         assert(all_tables[4] == table_rows(tables[4].rows_by_row_group()));
         assert(all_tables[5] == table_rows(tables[5].rows_by_row_group()));
     }
-    let first_month = read_int32_constant(constants, 0);
-    let months_until_later = read_int32_constant(constants, 8);
-    let months_until_last = read_int32_constant(constants, 9);
     let weeks_of_a_year = read_int32_constant(constants, 10);
-    let months_until_first_end = read_int32_constant(constants, 11);
     let row_count = read_count_constant(constants, 12);
     let offset = read_count_constant(constants, 13);
 
-    // The sums of the weeks are read twice: for the later months and for the first ones.
-    let source = sum_weekly_sales(dispatcher, constants, tables);
+    // The weeks that the plan keeps sums of: those with a date in the twelve months after the
+    // first twelve, and those with a date in the first twelve. Only their sales are summed up.
+    let ghost later_week_rows = weeks_of_dates(all_tables[2], is_in_later_months(given));
+    let ghost first_week_rows = weeks_of_dates(all_tables[4], is_in_first_months(given));
+    let ghost wanted_week_rows = union_all(later_week_rows, first_week_rows);
+    let week_types = vec![Type::Int32];
+    assert(week_types@ =~= seq![Type::Int32]);
+    let wanted_weeks = unite_rows(
+        find_later_weeks(dispatcher, constants, &tables[2]),
+        find_first_weeks(dispatcher, constants, &tables[4]),
+        &week_types,
+    );
+    assert(sends_exactly(wanted_weeks, wanted_week_rows, week_types@));
+    proof {
+        projected_rows_have_all_columns(
+            filter(project(all_tables[2], week_and_month()), is_in_later_months(given)),
+            first_column(),
+        );
+        projected_rows_have_all_columns(
+            filter(project(all_tables[4], week_and_month()), is_in_first_months(given)),
+            first_column(),
+        );
+        assert(are_week_rows(wanted_week_rows));
+    }
+
+    // The sums of these weeks are read twice: for the later months and for the first ones.
+    let (source, Ghost(kept_sums)) = sum_weekly_sales(
+        dispatcher,
+        constants,
+        tables,
+        wanted_weeks,
+        Ghost(wanted_week_rows),
+    );
     let (mut readers, shared) = share_rows(source, 2);
     let ghost both_readers = readers@;
     let sums_to_be_first = readers.pop().unwrap();
     let sums_to_be_later = readers.pop().unwrap();
     assert(sums_to_be_first == both_readers[1] && sums_to_be_later == both_readers[0]);
-    assert(sends_exactly(sums_to_be_later, sums, week_sum_types()));
-    assert(sends_exactly(sums_to_be_first, sums, week_sum_types()));
+    assert(sends_exactly(sums_to_be_later, kept_sums, week_sum_types()));
+    assert(sends_exactly(sums_to_be_first, kept_sums, week_sum_types()));
 
     // The later sums: those of the weeks with a date in the twelve months after the first
     // twelve, with the id of their store and the week a year earlier.
-    let first_later_month = arithmetic(
-        constant(first_month),
-        ArithmeticOperator::Add,
-        constant(months_until_later),
-        int32_numbers(),
-    );
-    let last_later_month = arithmetic(
-        constant(first_month),
-        ArithmeticOperator::Add,
-        constant(months_until_last),
-        int32_numbers(),
-    );
-    assert(is_month_from(first_later_month@, last_later_month@) =~= is_in_later_months(given));
-    let later_weeks = find_weeks_of_months(
-        dispatcher,
-        &tables[2],
-        first_later_month,
-        last_later_month,
-    );
-    let ghost later_week_rows = weeks_of_dates(all_tables[2], is_in_later_months(given));
+    let later_weeks = find_later_weeks(dispatcher, constants, &tables[2]);
     let sums_of_later_weeks = join_sums_with_weeks(
         sums_to_be_later,
         later_weeks,
+        Ghost(kept_sums),
         Ghost(sums),
         Ghost(later_week_rows),
+        Ghost(wanted_week_rows),
     );
     let ghost rows_of_later_weeks = sums_of_weeks(sums, later_week_rows);
     let sums_of_week_types = vec![
@@ -747,26 +879,14 @@ pub fn answer_plan(
 
     // The first sums: those of the weeks with a date in the first twelve months, with the
     // name and the id of their store.
-    let last_first_month = arithmetic(
-        constant(first_month),
-        ArithmeticOperator::Add,
-        constant(months_until_first_end),
-        int32_numbers(),
-    );
-    assert(is_month_from(Expression::Constant(first_month@), last_first_month@)
-        =~= is_in_first_months(given));
-    let first_weeks = find_weeks_of_months(
-        dispatcher,
-        &tables[4],
-        constant(first_month),
-        last_first_month,
-    );
-    let ghost first_week_rows = weeks_of_dates(all_tables[4], is_in_first_months(given));
+    let first_weeks = find_first_weeks(dispatcher, constants, &tables[4]);
     let first = join_sums_with_weeks(
         sums_to_be_first,
         first_weeks,
+        Ghost(kept_sums),
         Ghost(sums),
         Ghost(first_week_rows),
+        Ghost(wanted_week_rows),
     );
     let ghost first_rows = first_sums(sums, all_tables, given);
     assert(sends_exactly(first, first_rows, sums_of_week_types@));

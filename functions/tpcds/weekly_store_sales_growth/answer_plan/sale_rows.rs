@@ -214,7 +214,7 @@ pub proof fn key_is_week_and_store(row: Row)
 }
 
 /// A date and a sale are joined if both have the same key.
-proof fn same_date_is_the_same_key(date: Row, sale: Row)
+pub proof fn same_date_is_the_same_key(date: Row, sale: Row)
     requires
         is_date_row(date),
         is_sale_row(sale),
