@@ -14,6 +14,10 @@ use crate::scan::page_encoding::{after, numbers_in_runs};
 use dispatch::UnaryError;
 use dispatch::arrays::SlabColumn;
 use dispatch::memory::MultiSlabBuffer;
+#[cfg(verus_only)]
+use vstd::arithmetic::power2::{lemma_pow2_pos, pow2};
+#[cfg(verus_only)]
+use vstd::bits::{lemma_u64_pow2_no_overflow, lemma_u64_shl_is_mul};
 use vstd::prelude::*;
 
 verus! {
@@ -58,6 +62,22 @@ impl<T: Copy> ValueTable<T> {
             ValueTable::InOneBuffer(values) => values.len(),
             ValueTable::InSeveral(_, count) => *count,
         }
+    }
+
+    /// Whether there is a value for each position that `width` bits can be. Those that are read do
+    /// not have to be checked then.
+    fn has_all_positions(&self, width: u32) -> (has_all: bool)
+        requires
+            self.is_valid(),
+            width <= MAX_WIDTH,
+        ensures
+            has_all ==> pow2(width as nat) <= self.values().len(),
+    {
+        proof {
+            lemma_u64_pow2_no_overflow(width as nat);
+            lemma_u64_shl_is_mul(1, width as u64);
+        }
+        (1u64 << width) <= self.count_values() as u64
     }
 
     /// Writes the value at each of `positions`. The compiler can use all registers for this loop as
@@ -117,12 +137,14 @@ impl<T: Copy> ValueTable<T> {
         &self,
         run: Run<'_>,
         width: u32,
+        has_all_positions: bool,
         unpacked: &mut [u32; POSITIONS_AT_ONCE],
         places: &mut [T],
     ) -> (result: Result<(), UnaryError>)
         requires
             self.is_valid(),
             width <= MAX_WIDTH,
+            has_all_positions ==> pow2(width as nat) <= self.values().len(),
             run.is_complete(width),
             0 < run.numbers(width).len() == old(places).len() <= POSITIONS_AT_ONCE,
         ensures
@@ -156,7 +178,11 @@ impl<T: Copy> ValueTable<T> {
                 let unpacked: &mut [u32] = unpacked;
                 let (positions, _) = unpacked.split_at_mut(places.len());
                 unpack_numbers(bytes, width, first, positions);
-                if !are_less(positions, self.count_values()) {
+                if has_all_positions {
+                    proof {
+                        lemma_pow2_pos(width as nat);
+                    }
+                } else if !are_less(positions, self.count_values()) {
                     return Err(create_error("a dictionary does not have a value"));
                 }
                 self.find_values(positions, places);
@@ -212,6 +238,7 @@ impl<T: Copy> ValueTable<T> {
     {
         let ghost all = reader.numbers_left(bytes@);
         let width = reader.get_width();
+        let has_all_positions = self.has_all_positions(width);
         let len = places.len();
         proof {
             assert(all.skip(0) =~= all);
@@ -226,6 +253,7 @@ impl<T: Copy> ValueTable<T> {
                 self.is_valid(),
                 first <= done <= len == places.len() == old(places).len(),
                 width <= MAX_WIDTH,
+                has_all_positions ==> pow2(width as nat) <= self.values().len(),
                 next <= bytes.len(),
                 are_next_numbers(
                     all,
@@ -248,7 +276,7 @@ impl<T: Copy> ValueTable<T> {
             let ghost of_run = run.numbers(width);
             let (_, rest) = places.split_at_mut(done);
             let (places_of_run, _) = rest.split_at_mut(count);
-            self.read_values_of_run(run, width, unpacked, places_of_run)?;
+            self.read_values_of_run(run, width, has_all_positions, unpacked, places_of_run)?;
             proof {
                 next_numbers_of_run(
                     all,
@@ -307,6 +335,7 @@ impl<T: Copy> ValueTable<T> {
         let ghost width = reader.width();
         let len = places.len();
         let width = reader.get_width();
+        let has_all_positions = self.has_all_positions(width);
         let mut unpacked = [0u32; POSITIONS_AT_ONCE];
         let mut done = 0;
         proof {
@@ -318,6 +347,7 @@ impl<T: Copy> ValueTable<T> {
                 done <= len == places.len() == old(places).len(),
                 reader.is_in(bytes@),
                 reader.width() == width <= MAX_WIDTH,
+                has_all_positions ==> pow2(width as nat) <= self.values().len(),
                 all == old(reader).numbers_left(bytes@),
                 are_next_numbers(all, reader.numbers_left(bytes@), done),
                 forall|i: int|
@@ -366,7 +396,13 @@ impl<T: Copy> ValueTable<T> {
             let ghost of_run = run.numbers(width);
             let (_, rest) = places.split_at_mut(done);
             let (places_of_run, _) = rest.split_at_mut(count);
-            self.read_values_of_run(run, width, &mut unpacked, places_of_run)?;
+            self.read_values_of_run(
+                run,
+                width,
+                has_all_positions,
+                &mut unpacked,
+                places_of_run,
+            )?;
             proof {
                 next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes@), done);
                 assert forall|i: int| 0 <= i < done + count implies self.has_value(
