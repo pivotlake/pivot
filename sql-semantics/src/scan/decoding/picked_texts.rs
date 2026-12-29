@@ -34,8 +34,8 @@ verus! {
 /// them than if it went from one to the next.
 const TEXTS_AT_ONCE: usize = 64;
 
-/// Whether going from one of the rows at `picked` to the next takes less time than creating the
-/// views for all rows between them, which it does for up to three of four rows.
+/// Whether at most three of four rows are picked, from the first to the last of `picked`. Going
+/// from one to the next takes less time then than reading all rows and leaving out some.
 pub fn are_few_picked(picked: &[u32]) -> bool
     requires
         0 < picked.len(),

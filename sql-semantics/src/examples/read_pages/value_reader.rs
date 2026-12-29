@@ -18,6 +18,7 @@ use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
+use crate::scan::decoding::picked_texts::are_few_picked;
 use crate::scan::decoding::split_bytes::SplitBytes;
 use crate::scan::decoding::split_runs::SplitRunReader;
 #[cfg(verus_only)]
@@ -310,15 +311,26 @@ impl ValueReader {
 
     /// Whether `read_picked` can find each value without reading those before it, and takes less
     /// time for the rows at `picked` than reading all between them.
-    pub fn can_pick<T: HeldValue>(&self, column_type: &Type, picked: &[u32]) -> bool
+    pub fn can_pick<T: HeldValue>(
+        &self,
+        values: &SplitBytes,
+        column_type: &Type,
+        picked: &[u32],
+    ) -> bool
         requires
+            self.is_in(values.bytes()),
             T::is_for(*column_type),
             0 < picked.len(),
             is_ascending(picked@),
     {
         match &self.kind {
             ReaderKind::Own(place) => T::can_pick(place, self.physical_type, column_type, picked),
-            ReaderKind::Positions(_) | ReaderKind::NoPositions => true,
+            ReaderKind::Positions(reader) => {
+                // If most rows of short runs are picked, finding out which of them these are takes
+                // longer than reading all.
+                are_few_picked(picked) || !reader.reader.has_short_runs(&reader.piece)
+            },
+            ReaderKind::NoPositions => true,
         }
     }
 

@@ -341,11 +341,12 @@ impl OpenPage {
     /// for the rows at `picked` than reading all between them.
     pub fn can_pick<T: HeldValue>(&self, column_type: &Type, picked: &[u32]) -> bool
         requires
+            self.is_valid(),
             T::is_for(*column_type),
             0 < picked.len(),
             is_ascending(picked@),
     {
-        self.marks.is_none() && self.values.can_pick::<T>(column_type, picked)
+        self.marks.is_none() && self.values.can_pick::<T>(&self.value_bytes, column_type, picked)
     }
 
     /// Whether it is known without looking at each row that all of them have a value.

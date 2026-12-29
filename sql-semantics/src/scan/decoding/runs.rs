@@ -226,6 +226,12 @@ pub proof fn runs_are_in_first_bytes(bytes: Seq<u8>, first: Seq<u8>, width: nat)
     }
 }
 
+/// So many runs are looked at to find out whether those of a page are short.
+const RUNS_LOOKED_AT: usize = 16;
+
+/// Runs with less numbers are short.
+const SHORT_RUN_LEN: usize = 32;
+
 /// Which of the numbers in the runs of a page is the next one. It does not have the bytes, so an
 /// operator can keep it until it gets to the later rows of the page.
 pub struct RunReader {
@@ -291,6 +297,27 @@ impl RunReader {
             forall|bytes: Seq<u8>| #[trigger] self.is_in(bytes) ==> width <= MAX_WIDTH,
     {
         self.width
+    }
+
+    /// Whether the next runs have less than `SHORT_RUN_LEN` numbers on average. This only looks at
+    /// the first few of them, and returns false if `bytes` do not have that many complete runs.
+    pub fn has_short_runs(&self, bytes: &[u8]) -> bool
+        requires
+            self.is_in(bytes@),
+    {
+        let mut reader = RunReader { width: self.width, run: self.run, next: self.next };
+        let mut count: usize = 0;
+        for _ in 0..RUNS_LOOKED_AT
+            invariant
+                reader.is_in(bytes@),
+        {
+            if !reader.go_to_next_run(bytes) {
+                return false;
+            }
+            let run = reader.take_run(usize::MAX, usize::MAX, Ghost(bytes@));
+            count = count.saturating_add(run.count());
+        }
+        count < RUNS_LOOKED_AT * SHORT_RUN_LEN
     }
 
     /// Reads the next numbers that are in one run, `most` at the most. There are none if `None` is
