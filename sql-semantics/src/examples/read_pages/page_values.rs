@@ -3,8 +3,11 @@
 use super::held_values::{HeldNumber, ValueInColumn};
 #[cfg(verus_only)]
 use super::held_values::{fits, is_stored_as, read_held, value_of_long, value_of_short};
+use super::picked_numbers::read_picked_numbers;
 #[cfg(verus_only)]
 use crate::facts::packed_bits::number_is_a_bit;
+#[cfg(verus_only)]
+use crate::facts::row_bags::is_ascending;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
@@ -106,6 +109,34 @@ pub trait HeldValue: ValueInColumn {
             },
     ;
 
+    /// Reads the values for the rows at `picked`, where the first of them has the one at `first`.
+    /// Returns false if a value can only be found by reading those before it.
+    fn read_picked_values(
+        values: &SplitBytes,
+        stored_as: StoredAs<'_>,
+        first: usize,
+        picked: &[u32],
+        places: &mut [Self],
+    ) -> (result: Result<bool, UnaryError>)
+        requires
+            Self::is_for(*stored_as.column_type),
+            0 < picked.len() == old(places).len(),
+            is_ascending(picked@),
+            first + (picked[picked.len() - 1] - picked[0]) < usize::MAX,
+        ensures
+            final(places).len() == old(places).len(),
+            result matches Ok(was_read) && was_read ==> forall|buffers: Seq<Seq<u8>>| #[trigger]
+                are_picked_values_of(
+                    final(places)@,
+                    values.bytes(),
+                    ValueEncoding::Plain,
+                    stored_as,
+                    first as int,
+                    picked@,
+                    buffers,
+                ),
+    ;
+
     /// What a row without a value has.
     fn create_zero() -> (zero: Self)
         ensures
@@ -193,6 +224,30 @@ pub open spec fn are_values_of<T: ValueInColumn>(
         #![trigger places[i]]
         0 <= i < places.len() ==> {
             let value = value_of_page(values, encoding, stored_as, first + i);
+            value is Some && places[i].value_in(*stored_as.column_type, buffers) == value
+        }
+}
+
+/// Whether `places` have the values that `values` have for the rows at `picked`, where the first of
+/// these has the one at `first`.
+pub open spec fn are_picked_values_of<T: ValueInColumn>(
+    places: Seq<T>,
+    values: Seq<u8>,
+    encoding: ValueEncoding,
+    stored_as: StoredAs<'_>,
+    first: int,
+    picked: Seq<u32>,
+    buffers: Seq<Seq<u8>>,
+) -> bool {
+    forall|i: int|
+        #![trigger places[i]]
+        0 <= i < places.len() ==> {
+            let value = value_of_page(
+                values,
+                encoding,
+                stored_as,
+                first + (picked[i] - picked[0]),
+            );
             value is Some && places[i].value_in(*stored_as.column_type, buffers) == value
         }
 }
@@ -646,7 +701,7 @@ spec fn are_plain_numbers<T: HeldNumber>(
 }
 
 /// Finds the bytes of the values from the one at `first` on, if each has `len` bytes.
-fn find_bytes(values: &[u8], len: usize, first: usize, count: usize) -> (result: Result<
+pub fn find_bytes(values: &[u8], len: usize, first: usize, count: usize) -> (result: Result<
     &[u8],
     UnaryError,
 >)
@@ -753,7 +808,7 @@ fn read_short_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
 const NUMBERS_AT_ONCE: usize = 8;
 
 /// Whether `number` is the one at `i` of those in `bytes`, which have 8 bytes each.
-spec fn is_long_number<T: HeldNumber>(
+pub open spec fn is_long_number<T: HeldNumber>(
     number: T,
     bytes: Seq<u8>,
     i: int,
@@ -764,7 +819,7 @@ spec fn is_long_number<T: HeldNumber>(
 }
 
 #[inline(always)]
-fn read_long_number<T: HeldNumber>(
+pub fn read_long_number<T: HeldNumber>(
     bytes: &[u8],
     i: usize,
     stored: Ghost<(PhysicalType, Type)>,
@@ -776,6 +831,32 @@ fn read_long_number<T: HeldNumber>(
         is_long_number(number, bytes@, i as int, stored@),
 {
     T::of_long(read_u64(bytes, 8 * i), stored)
+}
+
+/// The same for numbers that have 4 bytes each.
+pub open spec fn is_short_number<T: HeldNumber>(
+    number: T,
+    bytes: Seq<u8>,
+    i: int,
+    stored: (PhysicalType, Type),
+) -> bool {
+    let bits = number_of(bytes.subrange(4 * i, 4 * i + 4)) as u32;
+    is_stored_as(value_of_short(bits, stored.0, stored.1), number.held(), stored.1)
+}
+
+#[inline(always)]
+pub fn read_short_number<T: HeldNumber>(
+    bytes: &[u8],
+    i: usize,
+    stored: Ghost<(PhysicalType, Type)>,
+) -> (number: T)
+    requires
+        T::is_short_in(stored@.0, stored@.1),
+        4 * i + 4 <= bytes.len(),
+    ensures
+        is_short_number(number, bytes@, i as int, stored@),
+{
+    T::of_short(read_u32(bytes, 4 * i), stored)
 }
 
 /// Reads as many of the numbers in `bytes` as there are in whole groups. Returns a size that all of
@@ -1094,6 +1175,16 @@ impl HeldValue for u128 {
         Ok(())
     }
 
+    fn read_picked_values(
+        values: &SplitBytes,
+        stored_as: StoredAs<'_>,
+        first: usize,
+        picked: &[u32],
+        places: &mut [u128],
+    ) -> Result<bool, UnaryError> {
+        Ok(false)
+    }
+
     fn create_zero() -> u128 {
         proof {
             assert forall|buffers: Seq<Seq<u8>>| #[trigger] 0u128.can_be_unmarked(buffers) by {
@@ -1216,6 +1307,16 @@ macro_rules! hold_numbers {
                     keeps_buffers(bytes_of_buffers(buffers@));
                 }
                 read_numbers(place, values.get_only_buffer()?, stored_as, first, places)
+            }
+
+            fn read_picked_values(
+                values: &SplitBytes,
+                stored_as: StoredAs<'_>,
+                first: usize,
+                picked: &[u32],
+                places: &mut [$number],
+            ) -> Result<bool, UnaryError> {
+                read_picked_numbers(values.get_only_buffer()?, stored_as, first, picked, places)
             }
 
             fn create_zero() -> $number {
