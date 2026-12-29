@@ -1,4 +1,8 @@
 //! The returns of the items of one slot, in one list, with an index by kind, order and item.
+//!
+//! Most sales have no return. The list has marks that say so for most of them from one word of
+//! memory: each return sets the mark of its kind and its order, and a sale whose mark is not
+//! set has no return in the list.
 
 use super::details::{are_same, is_return_of};
 use super::entries::{Entry, amount_or_null, is_entry_of, number_or_null};
@@ -49,6 +53,48 @@ pub fn hash_order(kind: u8, order: i32, item: u32) -> (hash: u64)
     mix(mix(kind as u64, order as u64), item as u64)
 }
 
+/// How many words of marks a list has. A word has 64 marks.
+pub const MARK_WORD_COUNT: usize = 512;
+
+/// Which mark the returns of an order of a kind of sale set.
+pub open spec fn mark_of_order(kind: u8, order: i32) -> int {
+    (order as u32 as int + kind as int * 10923) % (64 * MARK_WORD_COUNT as int)
+}
+
+#[inline(always)]
+fn find_mark(kind: u8, order: i32) -> (mark: usize)
+    ensures
+        mark == mark_of_order(kind, order),
+        mark < 64 * MARK_WORD_COUNT,
+{
+    (order as u32 as usize + kind as usize * 10923) % (64 * MARK_WORD_COUNT)
+}
+
+/// Whether a mark is set.
+pub open spec fn has_mark(marks: Seq<u64>, mark: int) -> bool {
+    (marks[mark / 64] >> ((mark % 64) as u64)) & 1 == 1
+}
+
+/// A word with one more bit has that bit, and every bit that it had.
+proof fn word_keeps_its_bits(word: u64, bit: u64, other: u64)
+    requires
+        bit < 64,
+        other < 64,
+    ensures
+        ((word | (1u64 << bit)) >> bit) & 1 == 1,
+        (word >> other) & 1 == 1 ==> ((word | (1u64 << bit)) >> other) & 1 == 1,
+{
+    assert(((word | (1u64 << bit)) >> bit) & 1 == 1) by (bit_vector)
+        requires
+            bit < 64,
+    ;
+    assert((word >> other) & 1 == 1 ==> ((word | (1u64 << bit)) >> other) & 1 == 1) by (bit_vector)
+        requires
+            bit < 64,
+            other < 64,
+    ;
+}
+
 /// Whether a return is of the order and the item of a sale of a kind.
 pub open spec fn is_returned_of(returned: Returned, kind: int, sale: Entry) -> bool {
     sale.has_order && returned.kind == kind && returned.order == sale.order && returned.item
@@ -83,6 +129,8 @@ pub proof fn returns_are_joined_by_order_and_item(
 pub struct ReturnList {
     pub entries: Vec<Returned>,
     pub index: HashIndex,
+    /// A mark for each return: see `mark_of_order`.
+    pub marks: Vec<u64>,
     /// The row of each return.
     pub rows: Ghost<Seq<Row>>,
 }
@@ -100,9 +148,14 @@ impl ReturnList {
         &&& self.index.is_consistent()
         &&& self.index.hashes().len() == self.entries@.len()
         &&& self.rows@.len() == self.entries@.len()
+        &&& self.marks@.len() == MARK_WORD_COUNT
         &&& forall|i: int|
             0 <= i < self.entries@.len() ==> {
                 &&& (#[trigger] self.entries@[i]).kind < 3
+                &&& has_mark(
+                    self.marks@,
+                    mark_of_order(self.entries@[i].kind, self.entries@[i].order),
+                )
                 &&& is_row_of_returned(self.entries@[i], self.rows@[i])
                 &&& self.index.hashes()[i] == hash_of_order(
                     self.entries@[i].kind,
@@ -137,7 +190,34 @@ impl ReturnList {
             list.is_well_formed(),
             list.entries@.len() == 0,
     {
-        ReturnList { entries: Vec::new(), index: HashIndex::new(allocator), rows: Ghost(Seq::empty()) }
+        let mut marks: Vec<u64> = Vec::with_capacity(MARK_WORD_COUNT);
+        for word in 0..MARK_WORD_COUNT
+            invariant
+                marks@.len() == word,
+        {
+            marks.push(0);
+        }
+        ReturnList {
+            entries: Vec::new(),
+            index: HashIndex::new(allocator),
+            marks,
+            rows: Ghost(Seq::empty()),
+        }
+    }
+
+    /// Whether the list can have a return of an order of a kind of sale: if not, it has none.
+    #[inline(always)]
+    pub fn can_have_order(&self, kind: u8, order: i32) -> (can: bool)
+        requires
+            self.is_well_formed(),
+        ensures
+            !can ==> forall|i: int|
+                0 <= i < self.entries@.len() ==> !((#[trigger] self.entries@[i]).kind == kind
+                    && self.entries@[i].order == order),
+    {
+        let mark = find_mark(kind, order);
+        let word = self.marks[mark / 64];
+        (word >> ((mark % 64) as u64)) & 1 == 1
     }
 
     /// Adds returns of one kind, which is 3, 4 or 5. Fails if pivot has no memory left.
@@ -205,11 +285,33 @@ impl ReturnList {
             };
             self.index.add(allocator, hash_order(return_kind, entry.order, entry.item))?;
             self.entries.push(returned);
+            let mark = find_mark(return_kind, entry.order);
+            let word = self.marks[mark / 64];
+            self.marks.set(mark / 64, word | (1u64 << ((mark % 64) as u64)));
             proof {
                 self.rows@ = before.rows@.push(row);
                 assert(is_row_of_returned(returned, row));
+                word_keeps_its_bits(word, (mark % 64) as u64, 0);
+                assert(has_mark(self.marks@, mark as int));
+                assert forall|i: int| 0 <= i < before.entries@.len() implies has_mark(
+                    self.marks@,
+                    mark_of_order(
+                        (#[trigger] before.entries@[i]).kind,
+                        before.entries@[i].order,
+                    ),
+                ) by {
+                    let other = mark_of_order(before.entries@[i].kind, before.entries@[i].order);
+                    assert(has_mark(before.marks@, other));
+                    if other / 64 == mark / 64 {
+                        word_keeps_its_bits(word, (mark % 64) as u64, (other % 64) as u64);
+                    }
+                }
                 assert forall|i: int| 0 <= i < self.entries@.len() implies {
                     &&& (#[trigger] self.entries@[i]).kind < 3
+                    &&& has_mark(
+                        self.marks@,
+                        mark_of_order(self.entries@[i].kind, self.entries@[i].order),
+                    )
                     &&& is_row_of_returned(self.entries@[i], self.rows@[i])
                     &&& self.index.hashes()[i] == hash_of_order(
                         self.entries@[i].kind,

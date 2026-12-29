@@ -47,7 +47,7 @@ Three more facts are for chains that do not send the same rows every time, and f
 | `kit_scan.rs` | `scan_rows(dispatcher, table, columns)` | `project(table, read_columns(columns))` | the scan of `examples::scan_table` |
 | `kit_pick.rs` | `pick_columns_of(chain, columns, types)` | `project` / `project_in_order` of columns only; keeps the order | `RecordBatch::project` |
 | `kit_filter.rs` | `keep_rows(chain, conditions, types)` | `filter(rows, conditions)` | `pipeline::row_filter::filter` |
-| `kit_conditions.rs` | `compile_conditions(conditions, types)`; `ColumnCondition` with `check` and `is_true_on` | no node: conditions that only compare a column with a constant of the column's type (whole numbers of up to 64 bits, dates, decimals of the column's scale, text), and `AND` and `OR` of such, in a form that `keep_rows` checks on a row in the column's own type, without `ExecExpression::evaluate`. A plan does not call it: `keep_rows` does, and evaluates the expressions as they are if one of them has no such form | `pipeline::bytes::are_same_bytes` |
+| `kit_conditions.rs` | `compile_conditions(conditions, types)`; `ColumnCondition` with `check` and `is_true_on` | no node: conditions that only compare a column with a constant of the column's type (whole numbers of up to 64 bits, dates, decimals of the column's scale, text), and `AND` and `OR` of such, in a form that `keep_rows` checks on a row in the column's own type, without `ExecExpression::evaluate`. An `OR` of `column = text` for one column of texts and two or more texts is one check, which reads and hashes the text of the row once and compares it with the texts that have its hash. A plan does not call it: `keep_rows` does, and evaluates the expressions as they are if one of them has no such form | `pipeline::bytes::are_same_bytes`, `hash_bytes` |
 | `kit_compute.rs` | `compute_rows(chain, outputs, types, result_types)` | `project` / `project_in_order` of any expressions; keeps the order. An output that is only a column is handed on as it is, whatever its type | `pipeline::map::project`, `ColumnBuilder` |
 | `kit_join.rs` | `join_on_equal_columns(probe, build, types, keys, outputs)`; `keys_are_compared`, `columns_are_kept`, `one_key_matches`, `two_keys_match` | `project(filter(product(probe, build), equal_columns(..)), joined_columns(..))`; what its conditions and outputs are on a row of each input | `pipeline::join::join`, inner |
 | `kit_join_sides.rs` | `join_keeping_first(first, second, types, keys, outputs)`; `swapped_join_returns_the_same`, `sides_of_join_can_be_swapped`, `second_rows_are_joined_one_by_one` | the same node as `join_on_equal_columns(first, second, ..)`, but the first input is the one kept in memory; a join returns the rows of the join with swapped sides, once its columns are put back in order; a join read one row of its second input at a time | `join_on_equal_columns`, `pick_columns_of` |
@@ -206,7 +206,9 @@ what the plan says:
   and `COALESCE` stop at the first that counts. A plan has no `IN` and no `BETWEEN`: it has an
   `OR` of comparisons and an `AND` of two. In `keep_rows`, conditions that only compare columns
   with constants are true, false or NULL on every row, so there an `AND` stops at the first
-  operand that is false and an `OR` at the first that is true (`kit_conditions.rs`).
+  operand that is false and an `OR` at the first that is true (`kit_conditions.rs`). An `OR`
+  that only compares one column of texts with texts is one check there; an `OR` of such `OR`s is
+  a check for each of them, and a list of numbers is checked one comparison at a time.
 - A call of one of pivot's functions (`Expression::Call`) is a step of its own, with columns as
   its arguments; an expression of the kit cannot have one inside. No `FLOOR` and no `LIKE`.
 - `compute_rows` fails for a batch of more than 131072 rows if it has to calculate a column,
@@ -287,7 +289,10 @@ or quarters of every year in the table of dates do, single days of every month o
 hundred years do not. Pivot only compares a row group's smallest and largest value with a
 published value, so each gap costs two published values and two filters of row groups for
 each worker; a row group is looked up among the gaps by halving. So a filter on the column
-that the table is stored by does not have to come first to leave out row groups.
+that the table is stored by does not have to come first to leave out row groups. Each worker
+looks for the gaps itself: a gap that wide has many words of flags without a key one after
+the other, so only one word in that many is looked at, a few hundred words whatever the
+number of keys.
 
 What a column costs, by its place and by how the file stores it. A page is what one column has
 for one row group (131,072 rows). The times are of one core. They are estimates: the share of
@@ -296,7 +301,7 @@ a reader in a profile, divided by the number of pages it read, on store sales wi
 
 | place | page with a dictionary | page that stores differences |
 |---|---|---|
-| first filter | every run of positions is looked at once, a packed run key by key; with the marks of the rows about 0.18 ms a page | read a part (256 keys) at a time, and the keys of a part are tested as soon as they are read: about 0.06 ms a page for the reading |
+| first filter | every run of positions is looked at once, a packed run key by key; with the marks of the rows about 0.18 ms a page. Where every key of the rows is allowed, the rows are those with a mark: about 1 ns a row | read a part (256 keys) at a time, and the keys of a part are tested as soon as they are read: about 0.06 ms a page for the reading, and about 1.1 ns a row for the test (0.14 ms a page) |
 | later filter, sent column | a page without a row that is left: nothing. Otherwise every run before the last row that is read is passed: about 0.03 ms for the levels, and for the positions up to 0.04 ms where values repeat over neighbouring rows (the columns that all rows of a ticket share), much less where they change from row to row | every part before the last row that is read is added up, and only a part with such a row is written out: about 0.035 ms a page where few parts have one, up to 0.06 ms where all have. The reader of the spec library, which decodes the page whole into 64-bit numbers, took 0.23 ms a page in the same run (all 32 cores busy) |
 
 Where one row in four or more of a range (16,384 rows) is read, a later filter or a sent
@@ -304,6 +309,11 @@ column is read by the reader of the spec library, which decodes the page whole: 
 row of the page, against about 12 ns for each row that is read singly. So a first filter that
 most rows of a row group pass, like the days where the table is stored by the day, does not
 make the columns after it expensive.
+
+The loops of the first filter that go over every row write the row to the next free place of
+a small array whatever its key is, and only move that place on if the row passes. A loop that
+decides for each row whether to add it to a list took 2.9 ns a row where one row in ten
+passes, spread evenly, because the processor cannot tell which; this one takes 1.1 ns.
 
 The costs of a page with a dictionary in the table are those of a selection that leaves few
 rows of a page. A row that is read singly costs 12 to 15 ns for each column, so where one row

@@ -126,6 +126,10 @@ impl CompactKeyTable {
 
     /// Creates the table of the entries. Fails if two of them have the same key, or if the
     /// keys are too far apart for a table.
+    ///
+    /// Each key gets the place of its number from how many smaller keys have a mark. That two
+    /// keys never get the same place is not proved: the place is checked to be empty when the
+    /// number is put there, and the creation fails if it is not, which no entries can cause.
     pub fn create(entries: &Vec<KeyEntry>) -> (result: Result<Self, UnaryError>)
         requires
             have_numbers(entries@),

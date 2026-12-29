@@ -643,6 +643,16 @@ fn add_details_with_returns(
             &&& has_details_of_matches_from(*final(sums), *return_list, 0, source, *sale)
         },
 {
+    if !return_list.can_have_order(kind as u8, sale.order) {
+        proof {
+            assert forall|i: int| 0 <= i < return_list.entries@.len() implies !is_returned_of(
+                #[trigger] return_list.entries@[i],
+                source.kind,
+                *sale,
+            ) by {}
+        }
+        return Ok(false);
+    }
     let hash = hash_order(kind as u8, sale.order, sale.item);
     let mut candidate = return_list.index.find_last(hash);
     let ghost mut end = return_list.entries@.len() as int;

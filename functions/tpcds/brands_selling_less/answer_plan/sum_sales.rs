@@ -875,6 +875,7 @@ pub open spec fn is_sum_of_chunks(
     slot_ids: Seq<Ids>,
 ) -> bool {
     &&& sums.is_consistent()
+    &&& sums.is_settled()
     &&& sums.group_count() == 2 * slot_ids.len()
     &&& sums.row_function() == detail_row(slot_ids, query.wanted.years)
     &&& are_known_details(sums, query, sources_of(chunks))
@@ -989,7 +990,31 @@ pub fn sum_sales(
             }
         }
     }
+    let ghost added = sums;
+    sums.settle(allocator)?;
     proof {
+        assert(holds_all_of(sums, added));
+        assert forall|other: int, kind: int|
+            0 <= other < slot_count && 0 <= kind < 3 implies has_details_of_blocks(
+            sums,
+            query,
+            sources,
+            slot_ids,
+            kind,
+            #[trigger] lists.blocks(other, kind),
+            lists.blocks(other, kind).len() as int,
+        ) by {
+            blocks_keep_their_details(
+                sums,
+                added,
+                query,
+                sources,
+                slot_ids,
+                kind,
+                lists.blocks(other, kind),
+                lists.blocks(other, kind).len() as int,
+            );
+        }
         assert forall|c: int| 0 <= c < chunks.len() && (#[trigger] chunks[c]).kind < 3 implies has_details_of_chunk(
             sums,
             query,

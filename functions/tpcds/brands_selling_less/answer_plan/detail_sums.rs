@@ -1,10 +1,15 @@
 //! The details that differ, and for each year and four ids the sum of their quantities and the
 //! sum of their amounts. A detail that is added again changes nothing. The details of a slot,
-//! which are those of the groups of its two years, have to be added together: the search for a
-//! detail only looks at those of the slot that is being added.
+//! which are those of the groups of its two years, have to be added together.
+//!
+//! Most details have an amount and a small quantity. They wait in buckets by group, quantity
+//! and the last bits of the amount, as amounts only. When the slot is done, the amounts of each
+//! bucket are sorted, and each one that differs from the one before it is added to the sums.
+//! The few other details are looked up in an index as they come.
 
 use super::entries::{amount_or_null, number_or_null};
 use super::hashes::{mix, mix_spec};
+use super::sort_numbers::{are_sorted, same_numbers_are_contained, sort_numbers};
 use dispatch::UnaryError;
 use sql_semantics::examples::hash_index::{HashIndex, is_last_with_hash};
 use sql_semantics::facts::aggregated_values::sum_adds_a_row;
@@ -380,28 +385,218 @@ proof fn one_more_detail_has_its_row(
     }
 }
 
+/// How many buckets there are: 512 for each of the two groups of a slot. A group has buckets
+/// for the 128 quantities from 0 on, and each of these quantities has 4, for the amounts with
+/// each remainder of a division by 4.
+const BUCKET_COUNT: usize = 1024;
+
+/// Whether a detail waits in a bucket until its slot is done: it has an amount, and a quantity
+/// that has buckets.
+spec fn is_bucketed(detail: Detail) -> bool {
+    detail.has_count && detail.has_amount && 0 <= detail.count < 128
+}
+
+/// The bucket of a detail of a slot whose first group is `first_group`.
+spec fn bucket_of(detail: Detail, first_group: int) -> int {
+    ((detail.group - first_group) * 128 + detail.count) * 4 + (detail.amount as u64 % 4) as int
+}
+
+/// The group of the details of a bucket.
+spec fn group_of_bucket(bucket: int, first_group: int) -> int {
+    first_group + bucket / 512
+}
+
+/// The detail that an amount in a bucket stands for.
+spec fn detail_of_bucket(bucket: int, amount: i64, first_group: int) -> Detail {
+    Detail {
+        amount,
+        group: group_of_bucket(bucket, first_group) as u32,
+        count: (bucket / 4 % 128) as i32,
+        has_count: true,
+        has_amount: true,
+    }
+}
+
+/// Whether the last bits of an amount are those of the amounts of a bucket.
+spec fn is_amount_of_bucket(bucket: int, amount: i64) -> bool {
+    amount as u64 % 4 == bucket % 4
+}
+
+/// Whether a detail waits in a bucket.
+spec fn is_waiting(amounts: Seq<Vec<i64>>, first_group: int, detail: Detail) -> bool {
+    exists|bucket: int, place: int|
+        0 <= bucket < amounts.len() && 0 <= place < amounts[bucket]@.len() && detail
+            == detail_of_bucket(bucket, #[trigger] amounts[bucket]@[place], first_group)
+}
+
+/// Whether each amount is in a bucket that its last bits say, and each bucket that has an
+/// amount is of a group before `end_group` that has sums.
+spec fn are_buckets_of_groups(
+    amounts: Seq<Vec<i64>>,
+    first_group: int,
+    end_group: int,
+    group_count: int,
+) -> bool {
+    &&& amounts.len() == BUCKET_COUNT
+    &&& forall|bucket: int, place: int|
+        0 <= bucket < BUCKET_COUNT && 0 <= place < amounts[bucket]@.len() ==> is_amount_of_bucket(
+            bucket,
+            #[trigger] amounts[bucket]@[place],
+        )
+    &&& forall|bucket: int|
+        0 <= bucket < BUCKET_COUNT && (#[trigger] amounts[bucket])@.len() > 0 ==> {
+            &&& group_of_bucket(bucket, first_group) < end_group
+            &&& group_of_bucket(bucket, first_group) < group_count
+            &&& group_of_bucket(bucket, first_group) <= u32::MAX
+        }
+}
+
+/// A detail that waits in a bucket is the detail that its amount stands for there.
+proof fn detail_has_its_bucket(detail: Detail, first_group: int)
+    requires
+        is_bucketed(detail),
+        first_group <= detail.group < first_group + 2,
+    ensures
+        0 <= bucket_of(detail, first_group) < BUCKET_COUNT,
+        detail_of_bucket(bucket_of(detail, first_group), detail.amount, first_group) == detail,
+        is_amount_of_bucket(bucket_of(detail, first_group), detail.amount),
+        group_of_bucket(bucket_of(detail, first_group), first_group) == detail.group,
+{
+}
+
+/// The detail that an amount in a bucket stands for waits in that bucket and in no other.
+proof fn bucket_has_its_details(bucket: int, amount: i64, first_group: int)
+    requires
+        0 <= bucket < BUCKET_COUNT,
+        is_amount_of_bucket(bucket, amount),
+        0 <= first_group,
+        group_of_bucket(bucket, first_group) <= u32::MAX,
+    ensures
+        is_bucketed(detail_of_bucket(bucket, amount, first_group)),
+        detail_of_bucket(bucket, amount, first_group).is_canonical(),
+        bucket_of(detail_of_bucket(bucket, amount, first_group), first_group) == bucket,
+        detail_of_bucket(bucket, amount, first_group).group == group_of_bucket(bucket, first_group),
+{
+}
+
+/// Whether each detail from `start` on waited in a bucket before `bucket`, or in `bucket` with
+/// an amount that is not above `largest`.
+spec fn are_of_summed_buckets(
+    details: Seq<Detail>,
+    start: int,
+    first_group: int,
+    bucket: int,
+    largest: Option<i64>,
+) -> bool {
+    forall|i: int|
+        start <= i < details.len() ==> {
+            &&& is_bucketed(#[trigger] details[i])
+            &&& bucket_of(details[i], first_group) <= bucket
+            &&& bucket_of(details[i], first_group) == bucket ==> match largest {
+                Some(largest) => details[i].amount <= largest,
+                None => false,
+            }
+        }
+}
+
+/// A list with one more detail has that one and each one that it had.
+proof fn longer_list_has_the_details(details: Seq<Detail>, more: Detail)
+    ensures
+        details.push(more).contains(more),
+        forall|detail: Detail|
+            details.contains(detail) ==> #[trigger] details.push(more).contains(detail),
+{
+    assert(details.push(more)[details.len() as int] == more);
+    assert forall|detail: Detail| details.contains(detail) implies #[trigger] details.push(
+        more,
+    ).contains(detail) by {
+        let i = details.index_of(detail);
+        assert(details.push(more)[i] == detail);
+    }
+}
+
+/// With one more amount in a bucket, the detail that it stands for waits, and no other new one.
+proof fn one_more_detail_waits(
+    amounts: Seq<Vec<i64>>,
+    more: Seq<Vec<i64>>,
+    bucket: int,
+    first_group: int,
+    detail: Detail,
+)
+    requires
+        0 <= bucket < amounts.len(),
+        more.len() == amounts.len(),
+        forall|other: int|
+            0 <= other < amounts.len() && other != bucket ==> (#[trigger] more[other])@
+                == amounts[other]@,
+        more[bucket]@ == amounts[bucket]@.push(detail.amount),
+        detail == detail_of_bucket(bucket, detail.amount, first_group),
+    ensures
+        forall|other: Detail| #[trigger]
+            is_waiting(more, first_group, other) == (is_waiting(amounts, first_group, other)
+                || other == detail),
+{
+    let waiting = amounts[bucket]@;
+    assert forall|other: Detail| #[trigger]
+        is_waiting(more, first_group, other) == (is_waiting(amounts, first_group, other) || other
+            == detail) by {
+        if is_waiting(amounts, first_group, other) {
+            let (b, place) = choose|b: int, place: int|
+                0 <= b < amounts.len() && 0 <= place < amounts[b]@.len() && other
+                    == detail_of_bucket(b, #[trigger] amounts[b]@[place], first_group);
+            assert(more[b]@[place] == amounts[b]@[place]);
+            assert(is_waiting(more, first_group, other));
+        }
+        if other == detail {
+            assert(more[bucket]@[waiting.len() as int] == detail.amount);
+            assert(is_waiting(more, first_group, other));
+        }
+        if is_waiting(more, first_group, other) {
+            let (b, place) = choose|b: int, place: int|
+                0 <= b < more.len() && 0 <= place < more[b]@.len() && other == detail_of_bucket(
+                    b,
+                    #[trigger] more[b]@[place],
+                    first_group,
+                );
+            if b != bucket || place < waiting.len() {
+                assert(more[b]@[place] == amounts[b]@[place]);
+                assert(is_waiting(amounts, first_group, other));
+            }
+        }
+    }
+}
+
 /// The details that differ, and the sums of each group. Once a detail of a slot is added, no
-/// detail of an earlier slot can be.
+/// detail of an earlier slot can be. The sums are those of all details only once they are
+/// settled.
 pub struct DetailSums {
-    /// The details of the slot that is being added, which the index finds.
+    /// The amounts of the details of the slot that is being added which wait in buckets: the
+    /// group, the quantity and the last bits of the amount of a detail say which is its bucket.
+    amounts: Vec<Vec<i64>>,
+    /// The other details of the slot that is being added, which the index finds.
     recent: Vec<Detail>,
     index: HashIndex,
-    /// The first group of the slot that is being added, and the first one after it.
+    /// The first group of the slot that is being added, and the first one after it. They are
+    /// the same once the slot is settled.
     first_group: u64,
     end_group: u64,
     sums: Vec<GroupSum>,
     /// The row that the plan has for a detail.
     row_of: Ghost<spec_fn(Detail) -> Row>,
-    /// The rows of the details of each group.
+    /// The rows of the details of each group that are in its sums.
     rows: Ghost<Seq<Rows>>,
-    /// Every detail that was added.
+    /// Every detail that is in the sums.
     details: Ghost<Seq<Detail>>,
 }
 
 impl DetailSums {
-    /// Whether a detail is held.
+    /// Whether a detail is held: it is in the sums, or it waits in a bucket.
     pub closed spec fn has(&self, detail: Detail) -> bool {
-        self.details@.contains(detail)
+        self.details@.contains(detail) || is_waiting(
+            self.amounts@,
+            self.first_group as int,
+            detail,
+        )
     }
 
     pub closed spec fn row_function(&self) -> spec_fn(Detail) -> Row {
@@ -412,7 +607,7 @@ impl DetailSums {
         self.sums@.len() as int
     }
 
-    /// The rows of the details of a group.
+    /// The rows of the details of a group that are in its sums.
     pub closed spec fn group_rows(&self, group: int) -> Rows {
         self.rows@[group]
     }
@@ -421,14 +616,38 @@ impl DetailSums {
         self.sums@[group]
     }
 
+    /// Whether no detail waits in a bucket: the sums are those of all details that are held.
+    pub closed spec fn is_settled(&self) -> bool {
+        forall|bucket: int|
+            0 <= bucket < self.amounts@.len() ==> (#[trigger] self.amounts@[bucket])@.len() == 0
+    }
+
+    /// Whether the sums of each group are those of the rows of its details that are in the
+    /// sums.
+    spec fn are_sums_of_details(&self) -> bool {
+        &&& self.rows@.len() == self.sums@.len()
+        &&& forall|group: int|
+            0 <= group < self.sums@.len() ==> is_sum_of(#[trigger] self.sums@[group], self.rows@[group])
+        &&& have_rows_of_details(self.rows@, self.details@, self.row_of@)
+        &&& are_held_details(self.details@, self.sums@.len() as int)
+        &&& is_row_function(self.row_of@, self.sums@.len() as int)
+    }
+
     pub closed spec fn is_consistent(&self) -> bool {
         &&& self.index.is_consistent()
         &&& are_hashes_of_details(self.index.hashes(), self.recent@)
-        &&& self.first_group <= self.end_group
         &&& self.first_group % 2 == 0
-        &&& self.end_group % 2 == 0
+        &&& self.end_group == self.first_group || self.end_group == self.first_group + 2
+        &&& self.end_group <= u32::MAX as u64 + 2
+        &&& are_buckets_of_groups(
+            self.amounts@,
+            self.first_group as int,
+            self.end_group as int,
+            self.sums@.len() as int,
+        )
         &&& forall|i: int|
             0 <= i < self.recent@.len() ==> self.details@.contains(#[trigger] self.recent@[i])
+                && !is_bucketed(self.recent@[i])
         &&& forall|i: int|
             0 <= i < self.details@.len() ==> {
                 &&& (#[trigger] self.details@[i]).group < self.end_group
@@ -436,12 +655,7 @@ impl DetailSums {
                     self.details@[i],
                 )
             }
-        &&& self.rows@.len() == self.sums@.len()
-        &&& forall|group: int|
-            0 <= group < self.sums@.len() ==> is_sum_of(#[trigger] self.sums@[group], self.rows@[group])
-        &&& have_rows_of_details(self.rows@, self.details@, self.row_of@)
-        &&& are_held_details(self.details@, self.sums@.len() as int)
-        &&& is_row_function(self.row_of@, self.sums@.len() as int)
+        &&& self.are_sums_of_details()
     }
 
     /// Whether a row is the row of a detail that is held.
@@ -455,10 +669,12 @@ impl DetailSums {
             self.has(detail) && detail.group == group && (self.row_function())(detail) == row
     }
 
-    /// A group has the rows of its details once, and its sums are over these rows.
+    /// Once the details are settled, a group has the rows of its details once, and its sums are
+    /// over these rows.
     pub proof fn group_has_its_rows(&self, group: int, row: Row)
         requires
             self.is_consistent(),
+            self.is_settled(),
             0 <= group < self.group_count(),
         ensures
             self.group_rows(group).count(row) == if self.has_row_in(group, row) {
@@ -468,6 +684,10 @@ impl DetailSums {
             },
             is_sum_of(self.group_sum(group), self.group_rows(group)),
     {
+        assert forall|detail: Detail| !is_waiting(self.amounts@, self.first_group as int, detail) by {
+            assert forall|bucket: int| 0 <= bucket < self.amounts@.len() implies (
+            #[trigger] self.amounts@[bucket])@.len() == 0 by {}
+        }
         if self.has_row_in(group, row) {
             let detail = choose|detail: Detail| #[trigger]
                 self.has(detail) && detail.group == group && (self.row_function())(detail) == row;
@@ -492,8 +712,20 @@ impl DetailSums {
             detail.is_canonical(),
             0 <= detail.group < self.group_count(),
     {
-        let i = self.details@.index_of(detail);
-        assert(self.details@[i] == detail);
+        if self.details@.contains(detail) {
+            let i = self.details@.index_of(detail);
+            assert(self.details@[i] == detail);
+        } else {
+            let (bucket, place) = choose|bucket: int, place: int|
+                0 <= bucket < self.amounts@.len() && 0 <= place < self.amounts@[bucket]@.len()
+                    && detail == detail_of_bucket(
+                    bucket,
+                    #[trigger] self.amounts@[bucket]@[place],
+                    self.first_group as int,
+                );
+            assert(self.amounts@[bucket]@.len() > 0);
+            bucket_has_its_details(bucket, self.amounts@[bucket]@[place], self.first_group as int);
+        }
     }
 
     /// No details, for `group_count` groups.
@@ -503,6 +735,7 @@ impl DetailSums {
             is_row_function(row_of@, group_count as int),
         ensures
             sums.is_consistent(),
+            sums.is_settled(),
             sums.group_count() == group_count,
             sums.row_function() == row_of@,
             forall|detail: Detail| !#[trigger] sums.has(detail),
@@ -528,7 +761,16 @@ impl DetailSums {
                 rows = rows.push(Multiset::empty());
             }
         }
+        let mut amounts: Vec<Vec<i64>> = Vec::with_capacity(BUCKET_COUNT);
+        for bucket in 0..BUCKET_COUNT
+            invariant
+                amounts@.len() == bucket,
+                forall|b: int| 0 <= b < bucket ==> (#[trigger] amounts@[b])@.len() == 0,
+        {
+            amounts.push(Vec::new());
+        }
         let sums = DetailSums {
+            amounts,
             recent: Vec::new(),
             index: HashIndex::new(allocator),
             first_group: 0,
@@ -552,57 +794,35 @@ impl DetailSums {
             }
             assert forall|g: int, row: Row| 0 <= g < rows.len() implies #[trigger] rows[g].count(row)
                 == 0nat && !is_row_of_held(sums.details@, row_of@, g, row) by {}
+            assert forall|detail: Detail| !#[trigger] sums.has(detail) by {
+                assert forall|bucket: int| 0 <= bucket < sums.amounts@.len() implies (
+                #[trigger] sums.amounts@[bucket])@.len() == 0 by {}
+            }
         }
         sums
     }
 
-    /// Adds a detail, if it is not held. Fails if a sum is too large for 64 bits, or if pivot has
-    /// no memory left.
-    pub fn add(&mut self, allocator: &mut SlabAllocator, detail: Detail) -> (result: Result<
-        (),
-        UnaryError,
-    >)
+    /// Adds a detail that is not in the sums to the sums of its group. Fails if a sum is too
+    /// large for 64 bits.
+    fn sum_detail(&mut self, detail: Detail) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_consistent(),
+            old(self).are_sums_of_details(),
             detail.is_canonical(),
-            detail.group < old(self).group_count(),
+            detail.group < old(self).sums@.len(),
+            !old(self).details@.contains(detail),
         ensures
             result is Ok ==> {
-                &&& final(self).is_consistent()
-                &&& final(self).group_count() == old(self).group_count()
-                &&& final(self).row_function() == old(self).row_function()
-                &&& forall|other: Detail| #[trigger]
-                    final(self).has(other) == (old(self).has(other) || other == detail)
+                &&& final(self).are_sums_of_details()
+                &&& final(self).details@ == old(self).details@.push(detail)
+                &&& final(self).sums@.len() == old(self).sums@.len()
+                &&& final(self).row_of@ == old(self).row_of@
+                &&& final(self).amounts == old(self).amounts
+                &&& final(self).recent == old(self).recent
+                &&& final(self).index == old(self).index
+                &&& final(self).first_group == old(self).first_group
+                &&& final(self).end_group == old(self).end_group
             },
     {
-        let group_number = detail.group as u64;
-        if group_number < self.first_group {
-            return Err(create_error("a detail of a slot came after one of a later slot"));
-        }
-        if group_number >= self.end_group {
-            self.recent.clear();
-            self.index = HashIndex::new(allocator);
-            self.first_group = group_number - group_number % 2;
-            self.end_group = self.first_group + 2;
-            proof {
-                assert(self.details@ == old(self).details@);
-                assert(self.rows@ == old(self).rows@);
-                assert(self.sums@ == old(self).sums@);
-            }
-        }
-        if find_detail(&self.index, &self.recent, &detail) {
-            proof {
-                let i = self.recent@.index_of(detail);
-                assert(self.recent@[i] == detail);
-            }
-            return Ok(());
-        }
-        proof {
-            if self.details@.contains(detail) {
-                let i = self.details@.index_of(detail);
-                assert(self.details@[i] == detail);
-            }
-        }
         let ghost before = *self;
         let group = detail.group as usize;
         let group_sum = self.sums[group];
@@ -612,9 +832,6 @@ impl DetailSums {
         ) else {
             return Err(create_error("a sum of quantities or amounts is too large"));
         };
-        let hash = hash_detail(&detail);
-        self.index.add(allocator, hash)?;
-        self.recent.push(detail);
         self.details = Ghost(before.details@.push(detail));
         self.sums[group] = GroupSum {
             count,
@@ -644,15 +861,469 @@ impl DetailSums {
                     assert(self.details@[i] == before.details@[i]);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Adds the details that wait in buckets to the sums, each one that differs once, and ends
+    /// the slot that is being added: no detail of it can be added after this. Fails if a sum
+    /// is too large for 64 bits.
+    ///
+    /// The amounts of a bucket are sorted, so that those that are the same are side by side.
+    /// The sort takes long for a bucket with thousands of amounts: see `sort_numbers`.
+    pub fn settle(&mut self, allocator: &mut SlabAllocator) -> (result: Result<(), UnaryError>)
+        requires
+            old(self).is_consistent(),
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_consistent()
+                &&& final(self).is_settled()
+                &&& final(self).group_count() == old(self).group_count()
+                &&& final(self).row_function() == old(self).row_function()
+                &&& forall|detail: Detail| #[trigger] final(self).has(detail) == old(self).has(detail)
+            },
+    {
+        self.settle_slot(allocator)
+    }
+
+    /// Settles the details, as `settle` does. No group before the end of the slot that was
+    /// being added can have a detail after this.
+    fn settle_slot(&mut self, allocator: &mut SlabAllocator) -> (result: Result<(), UnaryError>)
+        requires
+            old(self).is_consistent(),
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_consistent()
+                &&& final(self).is_settled()
+                &&& final(self).group_count() == old(self).group_count()
+                &&& final(self).row_function() == old(self).row_function()
+                &&& forall|detail: Detail| #[trigger] final(self).has(detail) == old(self).has(detail)
+                &&& final(self).first_group == old(self).end_group
+                &&& final(self).end_group == old(self).end_group
+            },
+    {
+        let ghost before = *self;
+        let ghost first = self.first_group as int;
+        let ghost start = self.details@.len() as int;
+        for bucket in 0..BUCKET_COUNT
+            invariant
+                before.is_consistent(),
+                first == before.first_group,
+                start == before.details@.len(),
+                self.recent == before.recent,
+                self.index == before.index,
+                self.first_group == before.first_group,
+                self.end_group == before.end_group,
+                self.row_of@ == before.row_of@,
+                self.sums@.len() == before.sums@.len(),
+                self.are_sums_of_details(),
+                self.amounts@.len() == BUCKET_COUNT,
+                forall|later: int|
+                    bucket <= later < BUCKET_COUNT ==> (#[trigger] self.amounts@[later])@
+                        == before.amounts@[later]@,
+                forall|earlier: int|
+                    0 <= earlier < bucket ==> (#[trigger] self.amounts@[earlier])@.len() == 0,
+                start <= self.details@.len(),
+                forall|i: int| 0 <= i < start ==> #[trigger] self.details@[i] == before.details@[i],
+                forall|i: int|
+                    start <= i < self.details@.len() ==> is_waiting(
+                        before.amounts@,
+                        first,
+                        #[trigger] self.details@[i],
+                    ),
+                are_of_summed_buckets(self.details@, start, first, bucket as int, None),
+                forall|earlier: int, place: int|
+                    0 <= earlier < bucket && 0 <= place < before.amounts@[earlier]@.len()
+                        ==> self.details@.contains(
+                        detail_of_bucket(earlier, #[trigger] before.amounts@[earlier]@[place], first),
+                    ),
+        {
+            let ghost waiting = before.amounts@[bucket as int]@;
+            let amounts = &mut self.amounts[bucket];
+            let count = amounts.len();
+            if count > 0 {
+                sort_numbers(amounts);
+            }
+            let ghost sorted = self.amounts@[bucket as int]@;
+            let ghost sorting = *self;
+            proof {
+                assert(sorted.to_multiset() == waiting.to_multiset());
+                assert(sorted.len() == count);
+            }
+            let group_number = self.first_group + (bucket / 512) as u64;
+            let quantity = (bucket / 4 % 128) as i32;
+            for place in 0..count
+                invariant
+                    before.is_consistent(),
+                    first == before.first_group,
+                    start == before.details@.len(),
+                    self.recent == before.recent,
+                    self.index == before.index,
+                    self.first_group == before.first_group,
+                    self.end_group == before.end_group,
+                    self.row_of@ == before.row_of@,
+                    self.sums@.len() == before.sums@.len(),
+                    self.are_sums_of_details(),
+                    self.amounts == sorting.amounts,
+                    sorting.amounts@.len() == BUCKET_COUNT,
+                    bucket < BUCKET_COUNT,
+                    sorted == sorting.amounts@[bucket as int]@,
+                    sorted.len() == count,
+                    waiting == before.amounts@[bucket as int]@,
+                    sorted.to_multiset() == waiting.to_multiset(),
+                    are_sorted(sorted),
+                    group_number == group_of_bucket(bucket as int, first),
+                    quantity == bucket as int / 4 % 128,
+                    start <= self.details@.len(),
+                    forall|i: int|
+                        0 <= i < start ==> #[trigger] self.details@[i] == before.details@[i],
+                    forall|i: int|
+                        start <= i < self.details@.len() ==> is_waiting(
+                            before.amounts@,
+                            first,
+                            #[trigger] self.details@[i],
+                        ),
+                    are_of_summed_buckets(
+                        self.details@,
+                        start,
+                        first,
+                        bucket as int,
+                        if place > 0 {
+                            Some(sorted[place - 1])
+                        } else {
+                            None
+                        },
+                    ),
+                    forall|earlier: int, at: int|
+                        0 <= earlier < bucket && 0 <= at < before.amounts@[earlier]@.len()
+                            ==> self.details@.contains(
+                            detail_of_bucket(earlier, #[trigger] before.amounts@[earlier]@[at], first),
+                        ),
+                    forall|at: int|
+                        0 <= at < place ==> self.details@.contains(
+                            detail_of_bucket(bucket as int, #[trigger] sorted[at], first),
+                        ),
+            {
+                let amount = self.amounts[bucket][place];
+                let ghost detail = detail_of_bucket(bucket as int, amount, first);
+                proof {
+                    same_numbers_are_contained(sorted, waiting, amount);
+                    assert(sorted[place as int] == amount);
+                    assert(waiting.contains(amount));
+                    let at = waiting.index_of(amount);
+                    assert(before.amounts@[bucket as int]@[at] == amount);
+                    assert(before.amounts@[bucket as int]@.len() > 0);
+                    bucket_has_its_details(bucket as int, amount, first);
+                    assert(is_waiting(before.amounts@, first, detail));
+                }
+                if place == 0 || self.amounts[bucket][place - 1] != amount {
+                    let ghost held = self.details@;
+                    proof {
+                        if held.contains(detail) {
+                            let i = held.index_of(detail);
+                            assert(held[i] == detail);
+                            if i < start {
+                                assert(before.details@[i] == detail);
+                                let j = before.recent@.index_of(detail);
+                                assert(!is_bucketed(before.recent@[j]));
+                            } else {
+                                assert(place > 0);
+                                assert(sorted[place - 1] <= sorted[place as int]);
+                            }
+                            assert(false);
+                        }
+                    }
+                    self.sum_detail(
+                        Detail {
+                            amount,
+                            group: group_number as u32,
+                            count: quantity,
+                            has_count: true,
+                            has_amount: true,
+                        },
+                    )?;
+                    proof {
+                        longer_list_has_the_details(held, detail);
+                        assert forall|i: int| 0 <= i < start implies #[trigger] self.details@[i]
+                            == before.details@[i] by {
+                            assert(held[i] == before.details@[i]);
+                        }
+                        assert forall|i: int| start <= i < self.details@.len() implies is_waiting(
+                            before.amounts@,
+                            first,
+                            #[trigger] self.details@[i],
+                        ) by {
+                            if i < held.len() {
+                                assert(self.details@[i] == held[i]);
+                            }
+                        }
+                        assert forall|i: int| start <= i < self.details@.len() implies {
+                            &&& is_bucketed(#[trigger] self.details@[i])
+                            &&& bucket_of(self.details@[i], first) <= bucket
+                            &&& bucket_of(self.details@[i], first) == bucket ==> self.details@[i].amount
+                                <= sorted[place as int]
+                        } by {
+                            if i < held.len() {
+                                assert(self.details@[i] == held[i]);
+                                if place > 0 {
+                                    assert(sorted[place - 1] <= sorted[place as int]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    proof {
+                        assert(detail == detail_of_bucket(bucket as int, sorted[place - 1], first));
+                        assert(sorted[place - 1] == sorted[place as int]);
+                    }
+                }
+            }
+            let amounts = &mut self.amounts[bucket];
+            amounts.clear();
+            proof {
+                assert forall|at: int| 0 <= at < waiting.len() implies self.details@.contains(
+                    detail_of_bucket(bucket as int, #[trigger] waiting[at], first),
+                ) by {
+                    same_numbers_are_contained(sorted, waiting, waiting[at]);
+                    let to = sorted.index_of(waiting[at]);
+                    assert(sorted[to] == waiting[at]);
+                }
+            }
+        }
+        if self.recent.len() > 0 {
+            self.recent.clear();
+            self.index = HashIndex::new(allocator);
+        }
+        self.first_group = self.end_group;
+        proof {
+            assert forall|detail: Detail| !is_waiting(self.amounts@, self.first_group as int, detail) by {
+                assert forall|bucket: int| 0 <= bucket < self.amounts@.len() implies (
+                #[trigger] self.amounts@[bucket])@.len() == 0 by {}
+            }
+            assert forall|i: int| 0 <= i < self.details@.len() implies (
+            #[trigger] self.details@[i]).group < self.end_group by {
+                let detail = self.details@[i];
+                if i < start {
+                    assert(detail == before.details@[i]);
+                } else {
+                    assert(is_waiting(before.amounts@, first, detail));
+                    let (bucket, place) = choose|bucket: int, place: int|
+                        0 <= bucket < before.amounts@.len() && 0 <= place < before.amounts@[bucket]@.len()
+                            && detail == detail_of_bucket(
+                            bucket,
+                            #[trigger] before.amounts@[bucket]@[place],
+                            first,
+                        );
+                    assert(before.amounts@[bucket]@.len() > 0);
+                    bucket_has_its_details(bucket, before.amounts@[bucket]@[place], first);
+                }
+            }
+            assert forall|detail: Detail| #[trigger] self.has(detail) == before.has(detail) by {
+                if before.details@.contains(detail) {
+                    let i = before.details@.index_of(detail);
+                    assert(self.details@[i] == detail);
+                }
+                if is_waiting(before.amounts@, first, detail) {
+                    let (bucket, place) = choose|bucket: int, place: int|
+                        0 <= bucket < before.amounts@.len() && 0 <= place < before.amounts@[bucket]@.len()
+                            && detail == detail_of_bucket(
+                            bucket,
+                            #[trigger] before.amounts@[bucket]@[place],
+                            first,
+                        );
+                    assert(self.details@.contains(detail));
+                }
+                if self.details@.contains(detail) {
+                    let i = self.details@.index_of(detail);
+                    if i < start {
+                        assert(before.details@[i] == detail);
+                    } else {
+                        assert(is_waiting(before.amounts@, first, self.details@[i]));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles the details of the slot that is being added, and starts the slot of a later
+    /// group. Fails as `settle` does.
+    fn start_slot_of_group(&mut self, allocator: &mut SlabAllocator, group: u32) -> (result: Result<
+        (),
+        UnaryError,
+    >)
+        requires
+            old(self).is_consistent(),
+            group >= old(self).end_group,
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_consistent()
+                &&& final(self).first_group <= group < final(self).end_group
+                &&& final(self).group_count() == old(self).group_count()
+                &&& final(self).row_function() == old(self).row_function()
+                &&& forall|other: Detail| #[trigger] final(self).has(other) == old(self).has(other)
+            },
+    {
+        self.settle_slot(allocator)?;
+        let ghost settled = *self;
+        let group_number = group as u64;
+        self.first_group = group_number - group_number % 2;
+        self.end_group = self.first_group + 2;
+        proof {
+            assert forall|bucket: int| 0 <= bucket < self.amounts@.len() implies (
+            #[trigger] self.amounts@[bucket])@.len() == 0 by {}
+            assert forall|other: Detail|
+                !is_waiting(self.amounts@, self.first_group as int, other) && !is_waiting(
+                    settled.amounts@,
+                    settled.first_group as int,
+                    other,
+                ) by {}
+            assert forall|other: Detail| #[trigger] self.has(other) == old(self).has(other) by {
+                assert(self.has(other) == settled.has(other));
+            }
+            assert forall|i: int| 0 <= i < self.details@.len() implies {
+                &&& (#[trigger] self.details@[i]).group < self.end_group
+                &&& self.details@[i].group >= self.first_group ==> self.recent@.contains(
+                    self.details@[i],
+                )
+            } by {
+                assert(settled.details@[i].group < settled.end_group);
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a detail of the slot that is being added in its bucket.
+    fn add_to_bucket(&mut self, detail: Detail)
+        requires
+            old(self).is_consistent(),
+            is_bucketed(detail),
+            old(self).first_group <= detail.group < old(self).end_group,
+            detail.group < old(self).sums@.len(),
+        ensures
+            final(self).is_consistent(),
+            final(self).group_count() == old(self).group_count(),
+            final(self).row_function() == old(self).row_function(),
+            forall|other: Detail| #[trigger]
+                final(self).has(other) == (old(self).has(other) || other == detail),
+    {
+        let ghost first = self.first_group as int;
+        let offset = (detail.group as u64 - self.first_group) as usize;
+        let bucket = (offset * 128 + detail.count as usize) * 4 + (detail.amount as u64 % 4) as usize;
+        proof {
+            detail_has_its_bucket(detail, first);
+            assert(bucket == bucket_of(detail, first));
+        }
+        let amounts = &mut self.amounts[bucket];
+        amounts.push(detail.amount);
+        proof {
+            let waiting = old(self).amounts@[bucket as int]@;
+            assert(self.amounts@[bucket as int]@ == waiting.push(detail.amount));
+            assert forall|other: int| 0 <= other < BUCKET_COUNT && other != bucket implies (
+            #[trigger] self.amounts@[other])@ == old(self).amounts@[other]@ by {}
+            assert forall|other: int, place: int|
+                0 <= other < BUCKET_COUNT && 0 <= place < self.amounts@[other]@.len() implies is_amount_of_bucket(
+                other,
+                #[trigger] self.amounts@[other]@[place],
+            ) by {
+                if other != bucket || place < waiting.len() {
+                    assert(self.amounts@[other]@[place] == old(self).amounts@[other]@[place]);
+                }
+            }
+            assert forall|other: int|
+                0 <= other < BUCKET_COUNT && (#[trigger] self.amounts@[other])@.len() > 0 implies {
+                &&& group_of_bucket(other, first) < self.end_group
+                &&& group_of_bucket(other, first) < self.sums@.len()
+                &&& group_of_bucket(other, first) <= u32::MAX
+            } by {
+                if other != bucket {
+                    assert(old(self).amounts@[other]@.len() > 0);
+                }
+            }
+            one_more_detail_waits(old(self).amounts@, self.amounts@, bucket as int, first, detail);
+        }
+    }
+
+    /// Adds a detail, if it is not held. Fails if a sum is too large for 64 bits, or if pivot has
+    /// no memory left.
+    pub fn add(&mut self, allocator: &mut SlabAllocator, detail: Detail) -> (result: Result<
+        (),
+        UnaryError,
+    >)
+        requires
+            old(self).is_consistent(),
+            detail.is_canonical(),
+            detail.group < old(self).group_count(),
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_consistent()
+                &&& final(self).group_count() == old(self).group_count()
+                &&& final(self).row_function() == old(self).row_function()
+                &&& forall|other: Detail| #[trigger]
+                    final(self).has(other) == (old(self).has(other) || other == detail)
+            },
+    {
+        let group_number = detail.group as u64;
+        if group_number < self.first_group {
+            return Err(create_error("a detail of a slot came after one of a later slot"));
+        }
+        if group_number >= self.end_group {
+            self.start_slot_of_group(allocator, detail.group)?;
+        }
+        if detail.has_count && detail.has_amount && detail.count >= 0 && detail.count < 128 {
+            self.add_to_bucket(detail);
+            Ok(())
+        } else {
+            self.add_to_index(allocator, detail)
+        }
+    }
+
+    /// Adds a detail of the slot that is being added which has no bucket, if the index does not
+    /// find it. Fails if a sum is too large for 64 bits, or if pivot has no memory left.
+    fn add_to_index(&mut self, allocator: &mut SlabAllocator, detail: Detail) -> (result: Result<
+        (),
+        UnaryError,
+    >)
+        requires
+            old(self).is_consistent(),
+            detail.is_canonical(),
+            !is_bucketed(detail),
+            old(self).first_group <= detail.group < old(self).end_group,
+            detail.group < old(self).sums@.len(),
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_consistent()
+                &&& final(self).group_count() == old(self).group_count()
+                &&& final(self).row_function() == old(self).row_function()
+                &&& forall|other: Detail| #[trigger]
+                    final(self).has(other) == (old(self).has(other) || other == detail)
+            },
+    {
+        let ghost opened = *self;
+        if find_detail(&self.index, &self.recent, &detail) {
+            proof {
+                let i = self.recent@.index_of(detail);
+                assert(self.recent@[i] == detail);
+            }
+            return Ok(());
+        }
+        proof {
+            if self.details@.contains(detail) {
+                let i = self.details@.index_of(detail);
+                assert(self.details@[i] == detail);
+            }
+        }
+        let hash = hash_detail(&detail);
+        self.index.add(allocator, hash)?;
+        self.recent.push(detail);
+        self.sum_detail(detail)?;
+        proof {
+            longer_list_has_the_details(opened.details@, detail);
             assert forall|i: int| 0 <= i < self.recent@.len() implies self.details@.contains(
                 #[trigger] self.recent@[i],
-            ) by {
-                if i < before.recent@.len() {
-                    assert(self.recent@[i] == before.recent@[i]);
-                    let at = before.details@.index_of(before.recent@[i]);
-                    assert(self.details@[at] == before.recent@[i]);
-                } else {
-                    assert(self.details@[before.details@.len() as int] == detail);
+            ) && !is_bucketed(self.recent@[i]) by {
+                if i < opened.recent@.len() {
+                    assert(self.recent@[i] == opened.recent@[i]);
                 }
             }
             assert forall|i: int| 0 <= i < self.details@.len() implies {
@@ -661,30 +1332,21 @@ impl DetailSums {
                     self.details@[i],
                 )
             } by {
-                if i < before.details@.len() {
-                    assert(self.details@[i] == before.details@[i]);
-                    if before.details@[i].group >= before.first_group {
-                        let at = before.recent@.index_of(before.details@[i]);
-                        assert(self.recent@[at] == before.details@[i]);
+                if i < opened.details@.len() {
+                    assert(self.details@[i] == opened.details@[i]);
+                    if opened.details@[i].group >= opened.first_group {
+                        let at = opened.recent@.index_of(opened.details@[i]);
+                        assert(self.recent@[at] == opened.details@[i]);
                     }
                 } else {
-                    assert(self.recent@[before.recent@.len() as int] == detail);
+                    assert(self.recent@[opened.recent@.len() as int] == detail);
                 }
             }
             assert forall|other: Detail| #[trigger]
-                self.has(other) == (before.has(other) || other == detail) by {
-                if before.details@.contains(other) {
-                    let i = before.details@.index_of(other);
-                    assert(self.details@[i] == other);
-                }
-                if other == detail {
-                    assert(self.details@[before.details@.len() as int] == detail);
-                }
-                if self.details@.contains(other) {
+                self.has(other) == (opened.has(other) || other == detail) by {
+                if self.details@.contains(other) && other != detail {
                     let i = self.details@.index_of(other);
-                    if i < before.details@.len() {
-                        assert(before.details@[i] == other);
-                    }
+                    assert(opened.details@[i] == other);
                 }
             }
         }

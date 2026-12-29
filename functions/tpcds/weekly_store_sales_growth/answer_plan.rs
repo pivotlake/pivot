@@ -27,6 +27,7 @@ mod plan_parts;
 mod sale_rows;
 mod scan_sales;
 mod slots;
+mod sort_before_projection;
 mod sum_sales;
 mod wanted_dates;
 mod weekly_sales;
@@ -55,12 +56,15 @@ use self::kit_union::unite_rows;
 use self::kit_value::{read_count_constant, read_int32_constant};
 use self::merge_sums::week_sum_types;
 use self::plan_parts::{
-    by_store_and_week, first_column, first_sums, first_ten_columns, growth_of_sums,
+    by_store_and_week, by_store_and_week_of_sums, first_column, first_sums, first_ten_columns, growth_of_sums,
     is_in_first_months, is_in_later_months, is_same_store, is_store_of_sums, is_week_before,
     is_week_of_date, later_sums, store_and_growth, store_key_and_id, store_key_name_and_id,
     sums_and_store_id, sums_and_store_name, sums_and_week_before, sums_of_both_weeks,
     sums_of_same_store, sums_of_weeks, week_and_month, week_store_id_and_sums, weekly_sums,
     weeks_of_dates,
+};
+use self::sort_before_projection::{
+    order_as_their_sources, projection_can_follow_sort_and_limit, sends_one_of_more_answers,
 };
 use self::wanted_dates::{are_week_rows, is_of_no_week};
 use self::weekly_sales::sum_weekly_sales;
@@ -76,7 +80,7 @@ use sql_semantics::pipeline::batch::{Batch, pick_columns};
 use sql_semantics::pipeline::chain::{BoxedChain, Chain, worker_count};
 use sql_semantics::query::{is_an_answer, rows_of_tables, table_rows};
 use sql_semantics::scan::parquet_table::Table;
-use sql_semantics::sql::expression::{CompareType, Expression};
+use sql_semantics::sql::expression::{CompareType, Expression, evaluate};
 use sql_semantics::sql::function::PivotFunction;
 use sql_semantics::sql::join::product;
 use sql_semantics::sql::number::{ArithmeticOperator, NumberType};
@@ -992,6 +996,20 @@ pub fn answer_plan(
     }
     assert(sends_exactly(both, both_rows, both_types@));
 
+    // The first rows in the order of the stores and weeks. The order reads the name, the id
+    // and the week, which the ratios below pass on as they are, so the rows are sorted and cut
+    // before the ratios are calculated: only the rows that are sent get their ratios.
+    let order = vec![
+        OrderBy::new(16, false, true),
+        OrderBy::new(0, false, true),
+        OrderBy::new(8, false, true),
+    ];
+    let ghost source_keys = sort_keys(order@);
+    assert(source_keys =~= by_store_and_week_of_sums());
+    let sorted = sort_and_limit_rows(both, order, row_count, offset, Ghost(both_types@));
+    let ghost first_sums_in_order = limit(sort(both_rows, source_keys), given[12], given[13]);
+    assert(sends_in_order(sorted, first_sums_in_order, both_types@));
+
     // How much each of the first sums is of the later sum, with the name of the store first.
     let growth_types = vec![
         Type::Utf8,
@@ -1018,28 +1036,59 @@ pub fn answer_plan(
         divide_sums(15, 7),
     ];
     assert(expression_views(outputs@) =~= store_and_growth());
-    let growth = compute_rows(both, outputs, &both_types, &growth_types);
-    let ghost growth_rows = project(both_rows, store_and_growth());
-    assert(sends_exactly(growth, growth_rows, growth_types@));
-
-    // The first rows in the order of the stores and weeks.
-    let order = vec![
-        OrderBy::new(0, false, true),
-        OrderBy::new(1, false, true),
-        OrderBy::new(2, false, true),
-    ];
-    assert(sort_keys(order@) =~= by_store_and_week());
-    let sorted = sort_and_limit_rows(growth, order, row_count, offset, Ghost(growth_types@));
-    let ghost sorted_answers = limit(sort(growth_rows, by_store_and_week()), given[12], given[13]);
-    assert(sends_in_order(sorted, sorted_answers, growth_types@));
+    let growth = compute_rows(sorted, outputs, &both_types, &growth_types);
+    let ghost growth_in_order = project_in_order(first_sums_in_order, store_and_growth());
+    assert(sends_in_order(growth, growth_in_order, growth_types@));
     let picked = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     proof {
         assert(read_columns(picked@) =~= first_ten_columns());
     }
     let ghost answer_types = pick_columns(growth_types@, picked@);
-    let ordered = pick_columns_of(sorted, picked, Ghost(growth_types@));
+    let ordered = pick_columns_of(growth, picked, Ghost(growth_types@));
+    let ghost sent_answers = project_in_order(growth_in_order, first_ten_columns());
+    assert(sends_in_order(ordered, sent_answers, answer_types));
+
+    // What is sent like that is an answer of the plan, which calculates the ratios of all rows
+    // before it sorts them.
+    let ghost growth_rows = project(both_rows, store_and_growth());
+    let ghost sorted_answers = limit(sort(growth_rows, by_store_and_week()), given[12], given[13]);
     let ghost answers = project_in_order(sorted_answers, first_ten_columns());
-    assert(sends_in_order(ordered, answers, answer_types));
+    proof {
+        assert(order_as_their_sources(
+            both_rows,
+            store_and_growth(),
+            by_store_and_week(),
+            source_keys,
+        )) by {
+            assert forall|k: int, row: Row|
+                0 <= k < 3 && both_rows.count(row) > 0 implies #[trigger] evaluate(
+                by_store_and_week()[k].expression,
+                evaluate_each(store_and_growth(), row),
+            ) == evaluate(source_keys[k].expression, row) by {
+                assert(evaluate_each(store_and_growth(), row)[k] == evaluate(
+                    store_and_growth()[k],
+                    row,
+                ));
+            }
+        }
+        assert forall|output: Seq<Row>| #[trigger] sent_answers(output) implies answers(output) by {
+            let first = choose|first: Seq<Row>| #[trigger]
+                growth_in_order(first) && output == first.map_values(
+                    |row: Row| evaluate_each(first_ten_columns(), row),
+                );
+            projection_can_follow_sort_and_limit(
+                both_rows,
+                store_and_growth(),
+                by_store_and_week(),
+                source_keys,
+                given[12],
+                given[13],
+                first,
+            );
+            assert(sorted_answers(first));
+        }
+        sends_one_of_more_answers(ordered, sent_answers, answers, answer_types);
+    }
     let whole = run_with_source(shared, ordered);
     assert(answers == growth_of_sums(sums, all_tables, given));
     return_in_order(whole, Ghost(answers), Ghost(answer_types))

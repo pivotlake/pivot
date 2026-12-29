@@ -11,6 +11,10 @@
 //! at the first that is true: the definition has no value for an `AND` with an operand that is
 //! no condition, so `ExecExpression::evaluate` has to look at them all.
 //!
+//! An `OR` of `column = text` for one column of texts and several texts, which is how a plan has
+//! `column IN (texts)`, becomes one check: the text of the row is read and hashed once, and
+//! compared with the texts that have its hash.
+//!
 //! `compile_conditions` returns nothing for a list with any other expression. `keep_rows` then
 //! evaluates the expressions as they are.
 
@@ -18,7 +22,7 @@ use super::kit_expression::{ExecExpression, expression_views, view_of, views_are
 use super::kit_scalar::{ExecNumberType, check_comparison, compare_bytes};
 use super::kit_value::{ExecValue, ReadColumn, are_opened_as, hold_rows, is_opened_as};
 use planner::types::Type;
-use sql_semantics::pipeline::bytes::are_same_bytes;
+use sql_semantics::pipeline::bytes::{are_same_bytes, hash_bytes, hash_of_bytes};
 use sql_semantics::pipeline::column_type::{has_digits, is_null_or_value};
 use sql_semantics::pipeline::column_value::{Days, Decimal, has_scale, is_null_or};
 use sql_semantics::scan::parquet_table::has_types;
@@ -121,6 +125,28 @@ pub enum ColumnCondition {
     },
     And(Vec<ColumnCondition>),
     Or(Vec<ColumnCondition>),
+    /// `column = text` for one of `texts`: the `OR` of these comparisons. `hashes` has the hash
+    /// of each text.
+    TextIsOneOf { column: usize, texts: Vec<Vec<u8>>, hashes: Vec<u64> },
+}
+
+/// `column = text`
+pub open spec fn text_comparison(column: usize, text: Seq<u8>) -> Expression {
+    Expression::Compare {
+        left: Box::new(Expression::Column(column as int)),
+        compare_type: CompareType::Equal,
+        right: Box::new(Expression::Constant(Value::Text(text))),
+    }
+}
+
+/// `column = text` for each of `texts`.
+pub open spec fn text_comparisons(column: usize, texts: Seq<Vec<u8>>) -> Seq<Expression> {
+    Seq::new(texts.len(), |i: int| text_comparison(column, texts[i]@))
+}
+
+/// `value = text` for each of `texts`.
+pub open spec fn compared_with_texts(value: Value, texts: Seq<Vec<u8>>) -> Seq<Value> {
+    Seq::new(texts.len(), |i: int| compare(value, CompareType::Equal, Value::Text(texts[i]@)))
 }
 
 /// The expression of a plan that `condition` stands for.
@@ -150,6 +176,9 @@ pub open spec fn condition_view_of(condition: ColumnCondition) -> Expression
         },
         ColumnCondition::And(operands) => Expression::And(condition_views_from(operands, 0)),
         ColumnCondition::Or(operands) => Expression::Or(condition_views_from(operands, 0)),
+        ColumnCondition::TextIsOneOf { column, texts, .. } => Expression::Or(
+            text_comparisons(column, texts@),
+        ),
     }
 }
 
@@ -209,6 +238,13 @@ pub open spec fn fits_types(condition: ColumnCondition, types: Seq<Type>) -> boo
             < types.len() && is_widened_type(constant, types[column as int], precision, scale),
         ColumnCondition::And(operands) => fit_types_from(operands, types, 0),
         ColumnCondition::Or(operands) => fit_types_from(operands, types, 0),
+        ColumnCondition::TextIsOneOf { column, texts, hashes } => {
+            &&& column < types.len()
+            &&& types[column as int] is Utf8
+            &&& hashes@.len() == texts@.len()
+            &&& forall|i: int|
+                0 <= i < texts@.len() ==> #[trigger] hashes@[i] == hash_of_bytes(texts@[i]@)
+        },
     }
 }
 
@@ -303,6 +339,27 @@ proof fn widened_comparison_is_of_the_column(
     }
 }
 
+/// What the comparisons of a column with texts are on a row.
+proof fn text_comparisons_are_of_the_column(row: Row, column: usize, texts: Seq<Vec<u8>>)
+    ensures
+        evaluate_operands(text_comparisons(column, texts), row) == compared_with_texts(
+            row[column as int],
+            texts,
+        ),
+{
+    let comparisons = text_comparisons(column, texts);
+    let values = evaluate_operands(comparisons, row);
+    let compared = compared_with_texts(row[column as int], texts);
+    assert(values.len() == compared.len());
+    assert forall|i: int| 0 <= i < values.len() implies values[i] == compared[i] by {
+        let constant = ComparedConstant::Text(texts[i]);
+        comparison_is_of_the_column(row, column, CompareType::Equal, constant);
+        assert(ColumnCondition::Compare { column, compare_type: CompareType::Equal, constant }@
+            == comparisons[i]);
+    }
+    assert(values =~= compared);
+}
+
 /// A comparison of a value of a column with a constant that fits its type is true, false or
 /// NULL.
 proof fn comparison_is_a_condition(
@@ -382,6 +439,20 @@ proof fn value_is_a_condition(condition: ColumnCondition, types: Seq<Type>, row:
             condition_views_are_of_each(operands, 0);
             operands_fit_each(operands, types, 0);
             operands_are_conditions(operands, types, row);
+        },
+        ColumnCondition::TextIsOneOf { column, texts, hashes } => {
+            text_comparisons_are_of_the_column(row, column, texts@);
+            let values = compared_with_texts(row[column as int], texts@);
+            assert forall|i: int| 0 <= i < values.len() implies (#[trigger] values[i]) is Boolean
+                || values[i] == Value::Null by {
+                comparison_is_a_condition(
+                    row,
+                    column as int,
+                    types[column as int],
+                    CompareType::Equal,
+                    ComparedConstant::Text(texts@[i]),
+                );
+            }
         },
     }
 }
@@ -527,6 +598,83 @@ fn compare_value_of_row<'a>(
     }
 }
 
+/// Whether the text that `column` has in row `row` is one of `texts`: the `OR` of `text = each`.
+/// The text is read and hashed once, and compared with the texts that have its hash.
+fn find_text_of_row<'a>(
+    column: &'a ReadColumn<'a>,
+    row: u32,
+    texts: &Vec<Vec<u8>>,
+    hashes: &Vec<u64>,
+) -> (truth: Truth)
+    requires
+        *column is Text,
+        row < column.len(),
+        hashes@.len() == texts@.len(),
+        forall|i: int| 0 <= i < texts@.len() ==> #[trigger] hashes@[i] == hash_of_bytes(texts@[i]@),
+    ensures
+        truth.value() == sql_semantics::sql::expression::or(
+            compared_with_texts(column.value_at(row as int), texts@),
+        ),
+{
+    let ghost values = compared_with_texts(column.value_at(row as int), texts@);
+    match column {
+        ReadColumn::Text(read) => match read.read(row) {
+            Some(text) => {
+                assert(column.value_at(row as int) == Value::Text(text@));
+                assert forall|j: int| 0 <= j < values.len() implies #[trigger] values[j]
+                    == Value::Boolean(text@ == texts@[j]@) by {}
+                assert(are_conditions(values));
+                let hash = hash_bytes(text);
+                for i in 0..texts.len()
+                    invariant
+                        hashes@.len() == texts@.len(),
+                        forall|j: int|
+                            0 <= j < texts@.len() ==> #[trigger] hashes@[j] == hash_of_bytes(
+                                texts@[j]@,
+                            ),
+                        hash == hash_of_bytes(text@),
+                        values == compared_with_texts(column.value_at(row as int), texts@),
+                        values.len() == texts@.len(),
+                        are_conditions(values),
+                        forall|j: int|
+                            0 <= j < values.len() ==> #[trigger] values[j] == Value::Boolean(
+                                text@ == texts@[j]@,
+                            ),
+                        forall|j: int| 0 <= j < i ==> text@ != #[trigger] texts@[j]@,
+                {
+                    if hashes[i] == hash && are_same_bytes(text, texts[i].as_slice()) {
+                        assert(values[i as int] == Value::Boolean(true));
+                        assert(values.contains(Value::Boolean(true)));
+                        return Truth::True;
+                    }
+                }
+                assert(!values.contains(Value::Boolean(true)));
+                assert(!values.contains(Value::Null));
+                Truth::False
+            },
+            None => {
+                assert(column.value_at(row as int) == Value::Null);
+                assert forall|j: int| 0 <= j < values.len() implies #[trigger] values[j]
+                    == Value::Null by {}
+                assert(are_conditions(values));
+                assert(!values.contains(Value::Boolean(true)));
+                if texts.len() == 0 {
+                    assert(!values.contains(Value::Null));
+                    Truth::False
+                } else {
+                    assert(values[0] == Value::Null);
+                    assert(values.contains(Value::Null));
+                    Truth::Unknown
+                }
+            },
+        },
+        _ => {
+            assert(false);
+            Truth::Unknown
+        },
+    }
+}
+
 impl ColumnCondition {
     /// What the condition is on row `row` of the batch whose columns are `columns`.
     pub fn check<'a>(
@@ -597,6 +745,20 @@ impl ColumnCondition {
                     operands_fit_each(*operands, types, 0);
                 }
                 check_any(operands, columns, row, Ghost(rows), Ghost(types))
+            },
+            ColumnCondition::TextIsOneOf { column, texts, hashes } => {
+                proof {
+                    let values = rows[row as int];
+                    let opened = columns@[*column as int];
+                    text_comparisons_are_of_the_column(values, *column, texts@);
+                    assert(has_types(values, types));
+                    assert(is_null_or_value(values, *column as int, types[*column as int]));
+                    assert(is_opened_as(opened, types[*column as int]));
+                    assert(opened is Text);
+                    assert(opened.holds(rows, *column as int));
+                    assert(opened.value_at(row as int) == values[*column as int]);
+                }
+                find_text_of_row(&columns[*column], row, texts, hashes)
             },
         }
     }
@@ -878,6 +1040,106 @@ fn compile_widened_comparison(
     }
 }
 
+/// The column of `expression`, if it is `column = text`.
+fn find_column_of_text_comparison(expression: &ExecExpression) -> (found: Option<usize>) {
+    match expression {
+        ExecExpression::Compare { left, right, .. } => {
+            match (&**left, &**right) {
+                (ExecExpression::Column(column), ExecExpression::Text(_)) => Some(*column),
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+/// The text of `expression`, if it is `column = text` for this column.
+fn copy_text_of_comparison(expression: &ExecExpression, column: usize) -> (found: Option<Vec<u8>>)
+    ensures
+        found matches Some(text) ==> expression@ == text_comparison(column, text@),
+{
+    match expression {
+        ExecExpression::Compare { left, compare_type, right } => {
+            match compare_type {
+                CompareType::Equal => {},
+                _ => {
+                    return None;
+                },
+            }
+            match (&**left, &**right) {
+                (ExecExpression::Column(other), ExecExpression::Text(bytes)) => {
+                    if *other != column {
+                        return None;
+                    }
+                    proof {
+                        assert(view_of(**left) == Expression::Column(column as int));
+                        assert(view_of(**right) == Expression::Constant(Value::Text(bytes@)));
+                        assert(expression@ == text_comparison(column, bytes@));
+                    }
+                    Some(copy_text(bytes))
+                },
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+/// The `OR` of `operands` as one check of a column of texts, if there are several operands and
+/// each is `column = text` for the same column, which has texts.
+fn compile_text_list(operands: &Vec<ExecExpression>, types: &Vec<Type>) -> (compiled: Option<
+    ColumnCondition,
+>)
+    ensures
+        compiled matches Some(condition) ==> condition@ == Expression::Or(
+            expression_views(operands@),
+        ) && fits_types(condition, types@),
+{
+    if operands.len() < 2 {
+        return None;
+    }
+    let column = match find_column_of_text_comparison(&operands[0]) {
+        Some(column) => column,
+        None => {
+            return None;
+        },
+    };
+    if column >= types.len() {
+        return None;
+    }
+    match &types[column] {
+        Type::Utf8 => {},
+        _ => {
+            return None;
+        },
+    }
+    let mut texts: Vec<Vec<u8>> = Vec::with_capacity(operands.len());
+    let mut hashes: Vec<u64> = Vec::with_capacity(operands.len());
+    for i in 0..operands.len()
+        invariant
+            texts.len() == i,
+            hashes.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] hashes@[j] == hash_of_bytes(texts@[j]@),
+            forall|j: int|
+                0 <= j < i ==> (#[trigger] operands@[j])@ == text_comparison(column, texts@[j]@),
+    {
+        let text = match copy_text_of_comparison(&operands[i], column) {
+            Some(text) => text,
+            None => {
+                return None;
+            },
+        };
+        hashes.push(hash_bytes(text.as_slice()));
+        texts.push(text);
+    }
+    let condition = ColumnCondition::TextIsOneOf { column, texts, hashes };
+    proof {
+        assert(text_comparisons(column, texts@) =~= expression_views(operands@));
+        assert(condition@ == Expression::Or(expression_views(operands@)));
+    }
+    Some(condition)
+}
+
 /// `expression` as a condition on columns of `types`, if it is a comparison of a column with a
 /// constant of the column's type, or an `AND` or `OR` of such.
 fn compile_condition(expression: &ExecExpression, types: &Vec<Type>) -> (compiled: Option<
@@ -961,6 +1223,16 @@ fn compile_condition(expression: &ExecExpression, types: &Vec<Type>) -> (compile
             }
         },
         ExecExpression::Or(operands) => {
+            match compile_text_list(operands, types) {
+                Some(condition) => {
+                    proof {
+                        views_are_of_each(*operands, 0);
+                        assert(condition@ == expression@);
+                    }
+                    return Some(condition);
+                },
+                None => {},
+            }
             match compile_operands(operands, types) {
                 Some(compiled) => {
                     let condition = ColumnCondition::Or(compiled);

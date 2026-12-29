@@ -34,6 +34,7 @@ mod sale_details;
 mod send_entries;
 mod slot_lists;
 mod slot_table;
+mod sort_numbers;
 mod sources;
 mod sum_details;
 mod sum_sales;

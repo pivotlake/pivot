@@ -642,6 +642,28 @@ pub open spec fn by_store_and_week() -> Seq<SortKey> {
     ]
 }
 
+/// The same order for the rows before the ratios are calculated, where the name of the store,
+/// its id and the week are in other columns.
+pub open spec fn by_store_and_week_of_sums() -> Seq<SortKey> {
+    seq![
+        SortKey {
+            expression: Expression::Column(16),
+            is_descending: false,
+            has_nulls_first: true,
+        },
+        SortKey {
+            expression: Expression::Column(0),
+            is_descending: false,
+            has_nulls_first: true,
+        },
+        SortKey {
+            expression: Expression::Column(8),
+            is_descending: false,
+            has_nulls_first: true,
+        },
+    ]
+}
+
 /// The answers of the plan, given the sums of the weeks: for each store and week of the first
 /// months whose week a year later has sums as well, how much the sums of the first are of the
 /// sums of the second, in the order of the stores and weeks, and only as many as the query asks
