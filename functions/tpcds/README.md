@@ -52,7 +52,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `big_spenders_on_a_color` | q24 | 2.52 s | 0.98 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.12 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
-| `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
+| `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.076 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
 | `customers_returning_most_to_stores` | q01 | 0.29 s | 0.094 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
 | `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.205 s | the same row; also for other arguments (0.49 s → 0.21 s) |
@@ -143,6 +143,8 @@ Notes:
   are found than the query returns, a second pass behind a gate runs the plan for all items,
   as in `customers_growing_online`. What is left is the read of the item of every sale of the
   year. With the kinds of shoppers as the first filter and every item joined it took 0.255 s.
+- `catalog_item_averages_by_shopper` is the same function for the sales by catalog, with the
+  same proof. It took 0.15 s with the kinds of shoppers as the first filter.
 - `shoppers_by_coupon_and_profit` answers from the customers without a last name. The query
   returns the first 100 rows by `c_last_name` with NULL first, so the function runs the plan
   for the customers whose last name is NULL (about one in thirty), and its scan of the sales is
