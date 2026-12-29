@@ -51,6 +51,9 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.25 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 1.30 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.79 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.74 s) |
+| `store_item_averages_by_shopper` | q07 | 0.41 s | 0.32 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
+| `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.18 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
+| `store_item_averages_by_state` | q27 | 0.33 s | 0.22 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -201,4 +204,9 @@ Notes:
   group: the group's returns into a small table, each sale looked up there, its detail into a
   set that holds one group's details. All of that stays in the cache. It holds about 6 GB during
   a call; a first version that kept one table for all groups was killed for memory.
+- The three `…_item_averages_…` functions are plans on the kit with the selective scan: the
+  shoppers first (one sale in 70 passes), then the days, which still leave out the row groups of
+  other years. With the days first they were no faster than pivot's plans. What is left is the
+  reading of seven more columns at the rows that pass, and pivot's joins and GROUP BY on several
+  million rows.
 
