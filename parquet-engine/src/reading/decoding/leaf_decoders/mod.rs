@@ -23,7 +23,7 @@
 //! - [`boolean::BooleanLeafDecoder`] for booleans.
 
 mod absent;
-pub use absent::AbsentLeafDecoder;
+pub use absent::{AbsentLeafDecoder, null_array_on_slabs};
 
 mod boolean;
 pub use boolean::BooleanLeafDecoder;

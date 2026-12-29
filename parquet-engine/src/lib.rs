@@ -56,7 +56,7 @@ pub use reading::{
     ListedReadsFactory, MaterializerFactory, ObjectPresence, PageBytes, PhysicalType, RangeCutter,
     RangeCutterFactory, RowGroupFetcherFactory, ScanEqualityPredicate, StoredColumn, StoredField,
     StoredObject, StoredPage, StoredVariant, TypedValue, VariantNode, WorkerAllocator, materialize,
-    split_reads_by_expected_need, table_input, table_input_with_filter,
+    null_array_on_slabs, split_reads_by_expected_need, table_input, table_input_with_filter,
     table_input_with_filter_and_eq_predicates,
 };
 

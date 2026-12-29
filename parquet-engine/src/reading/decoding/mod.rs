@@ -20,6 +20,7 @@ use dispatch::{Unary, UnaryFactory};
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod leaf_decoders;
+pub use leaf_decoders::null_array_on_slabs;
 
 mod column_decoder;
 pub use column_decoder::Error as ColumnDecoderError;
