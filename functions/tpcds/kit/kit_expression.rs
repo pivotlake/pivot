@@ -10,8 +10,11 @@
 use super::kit_scalar::{
     ExecNumberType, calculate_values, cast_value, compare_values, negate_condition, round_value,
 };
-use super::kit_value::{ExecValue, ReadColumn, hold_rows};
+use super::kit_value::{ExecValue, ReadColumn, hold_rows, open_column};
+use arrow_array::RecordBatch;
 use dispatch::UnaryError;
+use planner::types::Type;
+use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::sql::expression::{
     CompareType, Expression, are_conditions, choose_case, evaluate, evaluate_operands, find_value,
@@ -156,6 +159,55 @@ pub fn text(bytes: Vec<u8>) -> (expression: ExecExpression)
         expression@ == Expression::Constant(Value::Text(bytes@)),
 {
     ExecExpression::Text(bytes)
+}
+
+/// A copy of the bytes of a text, for an expression to keep.
+fn copy_bytes(bytes: &[u8]) -> (copy: Vec<u8>)
+    ensures
+        copy@ == bytes@,
+{
+    let mut copy: Vec<u8> = Vec::with_capacity(bytes.len());
+    for i in 0..bytes.len()
+        invariant
+            copy.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] copy[j] == bytes[j],
+    {
+        copy.push(bytes[i]);
+    }
+    assert(copy@ =~= bytes@);
+    copy
+}
+
+/// A constant of the query, like an argument of the function: the value that the batch
+/// `constants` has in `column`, whose type is `column_type`. Fails for a type that the kit does
+/// not read.
+pub fn read_constant(constants: &RecordBatch, column: usize, column_type: &Type) -> (result: Result<
+    ExecExpression,
+    UnaryError,
+>)
+    requires
+        constants.rows().len() == 1,
+        column < constants.column_types().len(),
+        constants.column_types()[column as int] == *column_type,
+    ensures
+        result matches Ok(expression) ==> expression@ == Expression::Constant(
+            constants.rows()[0][column as int],
+        ),
+{
+    let values = open_column(constants, column, column_type)?;
+    let value = values.read(0)?;
+    assert(values.value_at(0) == constants.rows()[0][column as int]);
+    Ok(
+        match value {
+            ExecValue::Null => constant(ExecValue::Null),
+            ExecValue::Boolean(value) => constant(ExecValue::Boolean(value)),
+            ExecValue::Integer(value) => constant(ExecValue::Integer(value)),
+            ExecValue::Date(days) => constant(ExecValue::Date(days)),
+            ExecValue::Decimal { digits, scale } => constant(ExecValue::Decimal { digits, scale }),
+            ExecValue::Float(value) => constant(ExecValue::Float(value)),
+            ExecValue::Text(bytes) => text(copy_bytes(bytes)),
+        },
+    )
 }
 
 /// Whether all of `conditions` are true.

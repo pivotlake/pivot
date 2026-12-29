@@ -214,7 +214,7 @@ pub open spec fn hold_rows(columns: Seq<ReadColumn>, rows: Seq<Row>) -> bool {
 }
 
 /// Opens one column of a batch. Fails if a decimal of few digits cannot be widened.
-fn open_column<'a>(batch: &RecordBatch, column: usize, column_type: &Type) -> (result: Result<
+pub fn open_column<'a>(batch: &RecordBatch, column: usize, column_type: &Type) -> (result: Result<
     ReadColumn<'a>,
     UnaryError,
 >)

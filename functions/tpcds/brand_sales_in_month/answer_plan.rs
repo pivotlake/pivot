@@ -4,6 +4,7 @@ mod kit_bound;
 mod kit_expression;
 mod kit_filter;
 mod kit_group;
+mod kit_group_keys;
 mod kit_join;
 mod kit_join_order;
 mod kit_join_sides;

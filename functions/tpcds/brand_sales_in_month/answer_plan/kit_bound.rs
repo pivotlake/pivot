@@ -2,7 +2,7 @@
 //! columns are. It changes no row: the query fails if there are more rows, or a decimal with more
 //! digits. A step that adds numbers up needs it, to know that its sums have room.
 
-use super::kit_rows::{same_rows_arrive, sends_exactly};
+use super::kit_rows::{copy_columns, same_rows_arrive, sends_exactly};
 use arrow_array::RecordBatch;
 use dispatch::{
     Built, OperatorBuildContext, OperatorIO, RecordBatchOperatorSpec, Sender, Unary, UnaryError,
@@ -270,23 +270,6 @@ impl UnaryFactory<RecordBatch, RecordBatch> for CountRowsFactory {
             },
         )
     }
-}
-
-/// A copy of a list of columns, for the operator of each worker to keep.
-fn copy_columns(columns: &Vec<usize>) -> (copy: Vec<usize>)
-    ensures
-        copy@ == columns@,
-{
-    let mut copy: Vec<usize> = Vec::with_capacity(columns.len());
-    for i in 0..columns.len()
-        invariant
-            copy.len() == i,
-            forall|j: int| 0 <= j < i ==> #[trigger] copy[j] == columns[j],
-    {
-        copy.push(columns[i]);
-    }
-    assert(copy@ =~= columns@);
-    copy
 }
 
 proof fn count_rows_is_proved()

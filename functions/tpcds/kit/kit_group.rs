@@ -9,7 +9,10 @@ use super::kit_bound::{
     SMALL_DECIMAL_LIMIT, can_be_checked, count_rows_up_to, has_small_decimals, is_small,
     is_wide_decimal, sends_at_most, sends_small_decimals,
 };
-use super::kit_rows::{has_values_of, sends_exactly, sent_rows_have_the_types};
+use super::kit_group_keys::{
+    can_be_group_key, can_be_group_keys, return_keys_with_their_types, written_type, written_types,
+};
+use super::kit_rows::{copy_columns, has_values_of, sends_exactly, sent_rows_have_the_types};
 use arrow_array::RecordBatch;
 use dispatch::{
     AggregationKind, AggregationSlot, Distinct, Dynamic, RecordBatchOperatorSpec, RowKeyExtractor,
@@ -32,7 +35,7 @@ use sql_semantics::pipeline::group_by::values::{
     sum_of_column, sums_have_room,
 };
 use sql_semantics::pipeline::group_by::{
-    Grouping, can_be_grouped, grouping_of, promises_of_types, sends_groups,
+    Grouping, can_be_grouped, grouping_of, promises_of_types, return_keys_as, sends_groups,
 };
 use sql_semantics::query::rows_of_workers;
 use sql_semantics::sql::aggregate::{AggregateFunction, aggregate, aggregate_to_any, find_summand};
@@ -198,13 +201,6 @@ pub open spec fn group_types(
     pick_columns(types, keys) + functions.map_values(
         |function: GroupFunction| function.result_type(types),
     )
-}
-
-/// Whether rows can be grouped by these columns: whole numbers, decimals and texts.
-pub open spec fn can_be_group_keys(types: Seq<Type>, keys: Seq<usize>) -> bool {
-    &&& keys.len() > 0
-    &&& has_columns(types, keys)
-    &&& forall|i: int| 0 <= i < keys.len() ==> can_be_written(types[#[trigger] keys[i] as int])
 }
 
 /// How many digits a decimal can have that is small.
@@ -476,7 +472,8 @@ fn find_added_decimals(functions: &Vec<GroupFunction>, types: &Vec<Type>) -> (fo
     AddedDecimals { widest, is_any, checked }
 }
 
-/// What the chain after pivot's `GROUP BY` sends by its end: the groups of the plan.
+/// What the chain after pivot's `GROUP BY` sends by its end: the groups of the plan, with the
+/// keys as the `GROUP BY` returns them.
 proof fn groups_are_aggregated(
     groups: RecordBatchOperatorSpec,
     input: RecordBatchOperatorSpec,
@@ -486,44 +483,44 @@ proof fn groups_are_aggregated(
 )
     requires
         sends_groups(groups, input, types, grouping, None),
-        sends_types(groups, grouping.output_types()),
-        grouping.returned_key_types() == pick_columns(types, grouping.keys),
         grouping.functions(types) == functions,
         forall|i: int|
             0 <= i < functions.len() ==> !((#[trigger] functions[i]) is SumOfFloats
                 || functions[i] is First || functions[i] is AnyValue),
     ensures
-        forall|rows: Rows| #[trigger]
-            sends_exactly(input, rows, types) ==> sends_exactly(
-                groups,
-                aggregate(rows, read_columns(grouping.keys), functions),
-                grouping.output_types(),
-            ),
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            groups.can_send(sent, true) ==> exists|taken: Seq<Seq<RecordBatch>>| #[trigger]
+                input.can_send(taken, true) && rows_of_workers(sent) == return_keys_as(
+                    aggregate(rows_of_workers(taken), read_columns(grouping.keys), functions),
+                    pick_columns(types, grouping.keys),
+                    grouping.returned_key_types(),
+                ),
 {
-    assert forall|rows: Rows| #[trigger] sends_exactly(input, rows, types) implies sends_exactly(
-        groups,
-        aggregate(rows, read_columns(grouping.keys), functions),
-        grouping.output_types(),
-    ) by {
-        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            groups.can_send(sent, true) implies rows_of_workers(sent) == aggregate(
-            rows,
-            read_columns(grouping.keys),
-            functions,
+    assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] groups.can_send(sent, true) implies exists|
+        taken: Seq<Seq<RecordBatch>>,
+    | #[trigger]
+        input.can_send(taken, true) && rows_of_workers(sent) == return_keys_as(
+            aggregate(rows_of_workers(taken), read_columns(grouping.keys), functions),
+            pick_columns(types, grouping.keys),
+            grouping.returned_key_types(),
         ) by {
-            let (taken, all) = choose|taken: Seq<Seq<RecordBatch>>, all: Rows|
-                {
-                    &&& taken.len() == input.worker_count()
-                    &&& #[trigger] input.can_send(taken, true)
-                    &&& #[trigger] grouping.are_groups_of(all, types, rows_of_workers(taken))
-                    &&& rows_of_workers(sent) == all
-                };
-            assert(rows_of_workers(taken) == rows);
-            one_right_value_makes_one_right_output(rows, read_columns(grouping.keys), functions);
-            let right_groups = choose|right_groups: Rows| #[trigger]
-                aggregate_to_any(rows, read_columns(grouping.keys), functions)(right_groups)
-                    && all == right_groups;
-        }
+        let (taken, all) = choose|taken: Seq<Seq<RecordBatch>>, all: Rows|
+            {
+                &&& taken.len() == input.worker_count()
+                &&& #[trigger] input.can_send(taken, true)
+                &&& #[trigger] grouping.are_groups_of(all, types, rows_of_workers(taken))
+                &&& rows_of_workers(sent) == all
+            };
+        let rows = rows_of_workers(taken);
+        one_right_value_makes_one_right_output(rows, read_columns(grouping.keys), functions);
+        let right_groups = choose|right_groups: Rows| #[trigger]
+            aggregate_to_any(rows, read_columns(grouping.keys), functions)(right_groups) && all
+                == return_keys_as(
+                right_groups,
+                pick_columns(types, grouping.keys),
+                grouping.returned_key_types(),
+            );
+        assert(input.can_send(taken, true));
     }
 }
 
@@ -715,14 +712,19 @@ proof fn slots_compute_the_functions(
         =~= functions.map_values(|function: GroupFunction| function.result_type(types)));
 }
 
-/// Describes the columns `keys` to pivot's `GROUP BY`: each can have NULLs.
+/// Describes the columns `keys` to pivot's `GROUP BY`: each can have NULLs, and it writes days
+/// and booleans as numbers.
 fn create_key_schema(keys: &Vec<usize>, types: &Vec<Type>) -> (schema: RowKeySchema)
     requires
         can_be_group_keys(types@, keys@),
     ensures
         columns_of_key_config(schema) == Seq::new(
             keys.len() as nat,
-            |i: int| KeyColumn::Written { written: types[keys[i] as int], can_have_nulls: true },
+            |i: int|
+                KeyColumn::Written {
+                    written: written_type(types[keys[i] as int]),
+                    can_have_nulls: true,
+                },
         ),
 {
     let mut key_types = Vec::with_capacity(keys.len());
@@ -732,23 +734,32 @@ fn create_key_schema(keys: &Vec<usize>, types: &Vec<Type>) -> (schema: RowKeySch
             can_be_group_keys(types@, keys@),
             key_types.len() == i,
             can_have_nulls.len() == i,
-            forall|j: int| 0 <= j < i ==> pivot_type(#[trigger] key_types[j]) == types[keys[j] as int],
+            forall|j: int|
+                0 <= j < i ==> pivot_type(#[trigger] key_types[j]) == written_type(
+                    types[keys[j] as int],
+                ),
             forall|j: int| 0 <= j < i ==> #[trigger] can_have_nulls[j],
     {
-        key_types.push(physical_arrow_type(&types[keys[i]]));
+        let key_type = match &types[keys[i]] {
+            Type::Date => physical_arrow_type(&Type::Int32),
+            Type::Boolean => physical_arrow_type(&Type::Int8),
+            other => physical_arrow_type(other),
+        };
+        key_types.push(key_type);
         can_have_nulls.push(true);
     }
     proof {
         assert forall|j: int| 0 <= j < key_types.len() implies can_be_written(
             pivot_type(#[trigger] key_types[j]),
         ) by {
-            assert(can_be_written(types[keys[j] as int]));
+            assert(can_be_group_key(types[keys[j] as int]));
         }
     }
     let schema = create_row_key_schema(key_types, can_have_nulls);
     assert(columns_of_key_config(schema) =~= Seq::new(
         keys.len() as nat,
-        |i: int| KeyColumn::Written { written: types[keys[i] as int], can_have_nulls: true },
+        |i: int|
+            KeyColumn::Written { written: written_type(types[keys[i] as int]), can_have_nulls: true },
     ));
     schema
 }
@@ -792,10 +803,21 @@ pub fn group_rows(
         slots@,
         schema,
     );
+    let ghost result_types = functions@.map_values(
+        |function: GroupFunction| function.result_type(row_types),
+    );
     proof {
         slots_compute_the_functions(slots@, functions@, row_types);
-        assert(grouping.returned_key_types() =~= pick_columns(row_types, keys@));
-        assert(grouping.output_types() =~= group_types(row_types, keys@, functions@));
+        assert(grouping.returned_key_types() =~= written_types(pick_columns(row_types, keys@)));
+        assert(grouping.output_types() =~= written_types(pick_columns(row_types, keys@))
+            + result_types);
+        assert(group_types(row_types, keys@, functions@) =~= pick_columns(row_types, keys@)
+            + result_types);
+        assert forall|i: int| 0 <= i < keys.len() implies (#[trigger] grouping.key_columns[i]).can_read(
+            row_types[keys[i] as int],
+        ) by {
+            assert(can_be_group_key(row_types[keys[i] as int]));
+        }
         assert(grouping.can_read(row_types));
         assert forall|taken: Seq<Seq<RecordBatch>>|
             taken.len() == counted.worker_count() && #[trigger] counted.can_send(
@@ -815,6 +837,7 @@ pub fn group_rows(
         }
         assert(can_be_grouped(counted, row_types, grouping, None));
     }
+    let key_list = copy_columns(&keys);
     let groups = counted.group_by_aggregate::<RowKeyExtractor, Dynamic<i128, false, u8>>(
         keys,
         slots,
@@ -829,16 +852,26 @@ pub fn group_rows(
             grouping,
             group_functions(functions@, row_types),
         );
+    }
+    let returned = return_keys_with_their_types(
+        groups,
+        &key_list,
+        types,
+        Ghost(counted),
+        Ghost(group_functions(functions@, row_types)),
+        Ghost(result_types),
+    );
+    proof {
         assert forall|rows: Rows| #[trigger] sends_exactly(input, rows, row_types) implies
             sends_exactly(
-            groups,
+            returned,
             aggregate(rows, read_columns(key_columns), group_functions(functions@, row_types)),
             group_types(row_types, key_columns, functions@),
         ) by {
             assert(sends_exactly(counted, rows, row_types));
         }
     }
-    groups
+    returned
 }
 
 /// `aggregate(chain, read_columns(keys), seq![])`, as a plan writes a `SELECT DISTINCT` of some
@@ -864,18 +897,34 @@ pub fn distinct_rows(chain: RecordBatchOperatorSpec, keys: Vec<usize>, types: &V
     let schema = create_key_schema(&keys, types);
     let ghost grouping = grouping_of::<RowKeyExtractor, Distinct>(keys@, slots@, schema);
     let ghost no_functions = Seq::<AggregateFunction>::empty();
+    let ghost no_types = Seq::<Type>::empty();
     proof {
-        assert(grouping.returned_key_types() =~= pick_columns(row_types, keys@));
-        assert(grouping.output_types() =~= pick_columns(row_types, keys@));
+        assert(grouping.returned_key_types() =~= written_types(pick_columns(row_types, keys@)));
+        assert(grouping.output_types() =~= written_types(pick_columns(row_types, keys@))
+            + no_types);
+        assert(pick_columns(row_types, keys@) + no_types =~= pick_columns(row_types, keys@));
         assert(grouping.functions(row_types) =~= no_functions);
+        assert forall|i: int| 0 <= i < keys.len() implies (#[trigger] grouping.key_columns[i]).can_read(
+            row_types[keys[i] as int],
+        ) by {
+            assert(can_be_group_key(row_types[keys[i] as int]));
+        }
         assert(grouping.can_read(row_types));
         assert(can_be_grouped(chain, row_types, grouping, None));
     }
+    let key_list = copy_columns(&keys);
     let groups = chain.group_by_aggregate::<RowKeyExtractor, Distinct>(keys, slots, None, schema);
     proof {
         groups_are_aggregated(groups, chain, row_types, grouping, no_functions);
     }
-    groups
+    return_keys_with_their_types(
+        groups,
+        &key_list,
+        types,
+        Ghost(chain),
+        Ghost(no_functions),
+        Ghost(no_types),
+    )
 }
 
 /// `aggregate(chain, seq![], group_functions(functions, types))`: one row with the value of

@@ -67,7 +67,7 @@ pub open spec fn can_be_keys(
 }
 
 /// Describes the columns of `types` at `columns`.
-fn create_fields(types: &Vec<Type>, columns: &Vec<usize>) -> (fields: Vec<Field>)
+pub fn create_fields(types: &Vec<Type>, columns: &Vec<usize>) -> (fields: Vec<Field>)
     requires
         has_columns(types@, columns@),
     ensures

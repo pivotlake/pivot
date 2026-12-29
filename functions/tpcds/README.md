@@ -150,4 +150,9 @@ Notes:
   for every sale, and that read is a third of its time; a fifth is the test of each ticket in a
   table of flags of 30 MB for each worker, and a sixth the returns, which are read twice (once
   for the keys, once for the join).
+- `frequent_shoppers` (q73) and `shoppers_by_coupon_and_profit` (q79) are whole plans on the kit
+  with plain scans, not results yet: they return the same rows (589 and 100), in 1.0 s and 2.7 s
+  where pivot's plans take 0.52 s and 1.5 s. Each keeps the scan of the sales as a piece of its
+  own, which the selective scan is to replace. They are about 900 lines each, of which about 350
+  name the parts of the plan.
 
