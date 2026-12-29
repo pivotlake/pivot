@@ -59,6 +59,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.35 s | the same row; also for other arguments |
 | `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
+| `brand_sales_by_year_for_maker` | q03 | 0.37 s | 0.26 s | the same 100 rows in the same order; also for another maker and month (0.44 s → 0.31 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -254,4 +255,10 @@ Notes:
   its row groups in memory where the query needs two (3.8 s, 1.2 s, 0.92 s, 0.91 s against 2.4 s,
   1.45 s, 1.37 s, 1.34 s). What is left is reading: every row group of the four tables has rows
   of a wanted item, so all of them are fetched and their item columns decoded.
+- `brand_sales_by_year_for_maker` is `brand_sales_in_month_by_selection` for a month of every
+  year: the days are the first filter and the maker's items the second. The days' smallest and
+  largest key span the whole table, so no row group is left out by them, but a row group
+  without a day of the month has no row left for the items and the price, and that is eleven in
+  twelve. With the items first the function is no faster than pivot's plan (0.34 s to 0.37 s),
+  because the item column, stored as differences, is then decoded in every row group.
 
