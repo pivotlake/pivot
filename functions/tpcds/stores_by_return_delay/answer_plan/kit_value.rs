@@ -213,6 +213,31 @@ pub open spec fn hold_rows(columns: Seq<ReadColumn>, rows: Seq<Row>) -> bool {
     forall|column: int| 0 <= column < columns.len() ==> (#[trigger] columns[column]).holds(rows, column)
 }
 
+/// Whether `column` is what `open_column` returns for a column of `column_type`: the values in
+/// that type, or `Unread`.
+pub open spec fn is_opened_as(column: ReadColumn, column_type: Type) -> bool {
+    match column_type {
+        Type::Boolean => column is Boolean,
+        Type::Int8 => column is Int8,
+        Type::Int16 => column is Int16,
+        Type::Int32 => column is Int32,
+        Type::Int64 => column is Int64,
+        Type::Date => column is Date,
+        Type::Float64 => column is Float64,
+        Type::Int128 => column is Int128,
+        Type::Utf8 => column is Text,
+        Type::Decimal { .. } => column is Decimal,
+        _ => column is Unread,
+    }
+}
+
+/// Whether `columns` are what `open_columns` returns for columns of `types`.
+pub open spec fn are_opened_as(columns: Seq<ReadColumn>, types: Seq<Type>) -> bool {
+    &&& columns.len() == types.len()
+    &&& forall|column: int|
+        0 <= column < columns.len() ==> is_opened_as(#[trigger] columns[column], types[column])
+}
+
 /// Opens one column of a batch. Fails if a decimal of few digits cannot be widened.
 pub fn open_column<'a>(batch: &RecordBatch, column: usize, column_type: &Type) -> (result: Result<
     ReadColumn<'a>,
@@ -222,7 +247,10 @@ pub fn open_column<'a>(batch: &RecordBatch, column: usize, column_type: &Type) -
         column < batch.column_types().len(),
         batch.column_types()[column as int] == *column_type,
     ensures
-        result matches Ok(opened) ==> opened.holds(batch.rows(), column as int),
+        result matches Ok(opened) ==> {
+            &&& opened.holds(batch.rows(), column as int)
+            &&& is_opened_as(opened, *column_type)
+        },
 {
     match column_type {
         Type::Boolean => Ok(ReadColumn::Boolean(batch.read_column::<bool>(column))),
@@ -258,6 +286,7 @@ pub fn open_columns<'a>(batch: &RecordBatch, types: &Vec<Type>) -> (result: Resu
         result matches Ok(columns) ==> {
             &&& columns.len() == types.len()
             &&& hold_rows(columns@, batch.rows())
+            &&& are_opened_as(columns@, types@)
         },
 {
     let mut columns: Vec<ReadColumn<'a>> = Vec::with_capacity(types.len());
@@ -266,6 +295,8 @@ pub fn open_columns<'a>(batch: &RecordBatch, types: &Vec<Type>) -> (result: Resu
             batch.column_types() == types@,
             columns.len() == column,
             hold_rows(columns@, batch.rows()),
+            forall|opened: int|
+                0 <= opened < column ==> is_opened_as(#[trigger] columns@[opened], types@[opened]),
     {
         let opened = open_column(batch, column, &types[column])?;
         columns.push(opened);

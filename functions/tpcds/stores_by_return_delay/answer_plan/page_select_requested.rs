@@ -69,18 +69,8 @@ verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
-/// Whether no row of a row group holds an allowed key of the first filter.
-pub open spec fn holds_no_first_key(selection: Selection, row_group: int) -> bool {
-    let column = selection.columns[selection.filter_columns[0] as int] as int;
-    forall|i: int|
-        0 <= i < selection.table.rows_by_row_group()[row_group].len() ==> !is_allowed_key(
-            selection.key_sets[0],
-            (#[trigger] selection.table.rows_by_row_group()[row_group][i])[column],
-        )
-}
-
-/// Whether `requests` ask for every row group of `worker` that holds an allowed key of the
-/// first filter.
+/// Whether `requests` ask for every row group of `worker` that has rows, unless one of the
+/// filters allows no key that a row of it holds.
 pub open spec fn asks_for_share(
     selection: Selection,
     worker_count: int,
@@ -93,7 +83,8 @@ pub open spec fn asks_for_share(
             ||| requests.contains(
                 #[trigger] request_row_group(selection.table, row_group, selection.columns),
             )
-            ||| holds_no_first_key(selection, row_group)
+            ||| selection.holds_no_key_of_a_filter(row_group)
+            ||| selection.table.rows_by_row_group()[row_group].len() == 0
         }
 }
 
@@ -175,7 +166,8 @@ impl RowGroupShare {
                 forall|earlier: int|
                     0 <= earlier < row_group && earlier % (worker_count as int) == worker ==> {
                         ||| requests.contains(#[trigger] request_row_group(*table, earlier, wanted))
-                        ||| holds_no_first_key(selection, earlier)
+                        ||| selection.holds_no_key_of_a_filter(earlier)
+                        ||| table.rows_by_row_group()[earlier].len() == 0
                     },
         {
             if row_group % worker_count == worker {
@@ -201,7 +193,11 @@ impl RowGroupShare {
                     sender.send(request);
                 } else {
                     proof {
-                        assert(holds_no_first_key(selection, row_group as int));
+                        if is_kept {
+                            assert(table.rows_by_row_group()[row_group as int].len() == 0);
+                        } else {
+                            assert(selection.holds_no_key_of_a_filter(row_group as int));
+                        }
                     }
                 }
             }
@@ -524,7 +520,15 @@ proof fn requested_rows_arrive(
             assert(operator_can_send(definitions[w], taken[w], sent[w], is_finished));
             assert(asks_for_share(selection, worker_count, w, requests[w]));
             let picked = pick_columns(row_groups[row_group][i], columns);
-            assert(is_allowed_key(selection.key_sets[0], picked[selection.filter_columns[0] as int]));
+            if selection.holds_no_key_of_a_filter(row_group) {
+                let f = choose|f: int|
+                    0 <= f < selection.key_sets.len() && #[trigger] selection.holds_no_key_of(
+                        row_group,
+                        f,
+                    );
+                assert(is_allowed_key(selection.key_sets[f], picked[selection.filter_columns[f] as int]));
+                assert(false);
+            }
         }
         assert(are_wanted_rows_requested(requests, table, columns, passes));
     }
@@ -586,6 +590,9 @@ pub fn select_requested_rows_after<
                 &&& arrived.subset_of(wanted)
                 &&& is_finished ==> arrived == wanted
             },
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            rows.can_send(sent, true) ==> exists|taken: Seq<Seq<K>>| #[trigger]
+                keys.can_send(taken, true),
 {
     let ghost selection = selection@;
     let ghost requests = requests@;
@@ -661,6 +668,23 @@ pub fn select_requested_rows_after<
                 assert(arrives_at_any_worker(cut, taken, is_finished));
                 requested_rows_arrive(selection, requests, cut, taken, sent, is_finished);
             }
+        }
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            rows.can_send(sent, true) implies exists|taken: Seq<Seq<K>>| #[trigger]
+            keys.can_send(taken, true) by {
+            assert(!is_before_start(sent, true));
+            let (all, cut, taken) = choose|
+                all: Seq<K>,
+                cut: Seq<Seq<ReadRange>>,
+                taken: Seq<Seq<ReadRange>>,
+            |
+                {
+                    &&& #[trigger] can_be_all_sent(keys, all)
+                    &&& cut.len() == worker_count
+                    &&& #[trigger] ranges.can_send(cut, true)
+                    &&& #[trigger] channels.can_deliver(cut, taken, true)
+                    &&& operators_can_send(definitions_after(all), taken, sent, true)
+                };
         }
     }
     rows

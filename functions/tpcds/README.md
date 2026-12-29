@@ -42,7 +42,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 0.73 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
-| `stores_by_return_delay` | q50 | 1.57 s | 0.56 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
+| `stores_by_return_delay` | q50 | 1.57 s | 0.41 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 | `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 0.72 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
@@ -61,7 +61,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
 | `items_in_stock_sold_in_stores` | q82 | 0.25 s | 0.042 s | the same 24 rows in the same order; also for other arguments (0.29 s → 0.036 s), with a NULL maker and with makers that have no items |
 | `items_in_stock_sold_by_catalog` | q37 | 0.17 s | 0.036 s | the same 4 rows in the same order; also for other arguments (0.14 s → 0.041 s), with a NULL maker and with makers that have no items |
-| `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
+| `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.78 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
@@ -333,4 +333,9 @@ Notes:
 - `customers_by_sales_after_returns`, `best_and_worst_items` and `big_spenders_on_a_color` take
   the page files with the reader of differences and nothing else: 1.04 s to 0.73 s, 0.515 s to
   0.315 s and 1.20 s to 0.98 s.
+- `items_sold_again_next_year` and `stores_by_return_delay` take the current page files and
+  nothing else: 0.91 s to 0.78 s (its four tables are filtered by the item, a column of
+  differences) and 0.56 s to 0.41 s (it was on page files without the sparse reads). In
+  `stores_by_return_delay` a quarter of the call is now the setup of the ticket flags by each
+  worker, which is not reading.
 
