@@ -47,9 +47,10 @@ pub struct RangeCutterFactory {
     pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
     /// The worker's allocator for the dictionaries it builds.
     pub allocator: Arc<WorkerAllocator>,
-    /// Whether the ranges also have the dictionary pages as they were stored.
-    /// The [`Decoder`](crate::Decoder) does not need them, and they stay in
-    /// memory as long as a range of their row group.
+    /// Whether the ranges have the dictionary pages as they were stored,
+    /// for an operator that decodes them itself. A dictionary is then only
+    /// built if it can prune the row group, so the
+    /// [`Decoder`](crate::Decoder) cannot decode these ranges.
     pub keep_dictionary_pages: bool,
 }
 
@@ -184,6 +185,8 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
         let column = page.column_idx;
         match page.data {
             DecompressedPageType::Dict { header, data } => {
+                let needs_built =
+                    !self.keep_dictionary_pages || open.pages.plan().has_eq_constant(column);
                 if self.keep_dictionary_pages {
                     let page = DictionaryPage {
                         entry_count: header.num_values as usize,
@@ -194,25 +197,27 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                 // Built once here, for every decoder of the row group to
                 // read through; a dictionary excluding the pushed-down
                 // constant prunes the row group before any range is cut.
-                let leaf = &open.leaf_decoders[column];
-                let built = self
-                    .allocator
-                    .with(|allocator| leaf.build_dictionary(header, data, allocator));
-                match built {
-                    BuiltDictionary::Pruned => {
-                        // Seen by every page of this row group still in
-                        // flight: the decompressor drops its remaining data
-                        // pages.
-                        metadata.mark_pruned();
-                        self.custom_stat_sender
-                            .report(ROW_GROUP_PRUNED_BY_DICTIONARY, || {
-                                metadata.row_group_metadata.describe_for_live_stats()
-                            });
-                        self.close(request_id);
-                        return Ok(());
-                    }
-                    BuiltDictionary::Built(dictionary) => {
-                        open.pages.insert_dictionary(column, dictionary)
+                if needs_built {
+                    let leaf = &open.leaf_decoders[column];
+                    let built = self
+                        .allocator
+                        .with(|allocator| leaf.build_dictionary(header, data, allocator));
+                    match built {
+                        BuiltDictionary::Pruned => {
+                            // Seen by every page of this row group still in
+                            // flight: the decompressor drops its remaining data
+                            // pages.
+                            metadata.mark_pruned();
+                            self.custom_stat_sender
+                                .report(ROW_GROUP_PRUNED_BY_DICTIONARY, || {
+                                    metadata.row_group_metadata.describe_for_live_stats()
+                                });
+                            self.close(request_id);
+                            return Ok(());
+                        }
+                        BuiltDictionary::Built(dictionary) => {
+                            open.pages.insert_dictionary(column, dictionary)
+                        }
                     }
                 }
             }
@@ -436,6 +441,7 @@ mod tests {
             panic!("the page has positions in the dictionary");
         };
         assert_eq!(positions, [Bytes::from(vec![8, 2, 1, 2, 0])]);
+        assert!(ranges[0].column(0).dictionary.is_none());
     }
 
     /// A dictionary that excludes the pushed-down constant prunes the row
@@ -444,20 +450,22 @@ mod tests {
     fn a_dictionary_excluding_the_constant_prunes_the_row_group() {
         init_test_free_pool(4);
         let table = i32_dictionary_table(3);
-        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
-        let dict = i32_dict_page(metadata.clone(), &[10, 20]);
-        let cutter = RangeCutter::new(
-            Arc::new(vec![i32_eq_predicate(5)]),
-            None,
-            Arc::new(WorkerAllocator::new()),
-            false,
-            dispatch::CustomStatSender::default(),
-        );
+        for keep_dictionary_pages in [false, true] {
+            let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+            let dict = i32_dict_page(metadata.clone(), &[10, 20]);
+            let cutter = RangeCutter::new(
+                Arc::new(vec![i32_eq_predicate(5)]),
+                None,
+                Arc::new(WorkerAllocator::new()),
+                keep_dictionary_pages,
+                dispatch::CustomStatSender::default(),
+            );
 
-        let ranges = run_unary_to_completion(cutter, vec![dict]);
+            let ranges = run_unary_to_completion(cutter, vec![dict]);
 
-        assert!(ranges.is_empty());
-        assert!(metadata.is_pruned());
+            assert!(ranges.is_empty());
+            assert!(metadata.is_pruned());
+        }
     }
 
     /// The footer records no dictionary page, yet the chunk has one and a
