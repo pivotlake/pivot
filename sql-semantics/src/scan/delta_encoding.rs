@@ -209,6 +209,27 @@ pub open spec fn numbers_from_differences(bytes: Seq<u8>) -> Option<(Seq<u64>, n
     }
 }
 
+/// The number at `i` of a page, as its bits. What follows it in the page does not matter.
+pub open spec fn number_from_differences(bytes: Seq<u8>, i: nat) -> Option<u64> {
+    match delta_header(bytes) {
+        Some(header) if i < header.count => {
+            let blocks = differences_in_blocks(
+                after(bytes, header.len),
+                header.part_len,
+                header.part_count,
+                i,
+            );
+            match blocks {
+                Some((differences, _)) => Some(
+                    bits_of(header.first_number + sum_of_first(differences, i)),
+                ),
+                None => None,
+            }
+        },
+        _ => None,
+    }
+}
+
 /// `first_number`, and then what each of the differences leads to.
 pub open spec fn add_differences(first_number: int, differences: Seq<int>) -> Seq<u64> {
     Seq::new(

@@ -308,9 +308,9 @@ pub trait Batch: Sized {
             ),
     ;
 
-    /// The same for an operator that creates many batches. `last_schema` is what Arrow has about the
-    /// columns of the last one. If the new ones have the same types, this uses it again. If not, it
-    /// is replaced.
+    /// The same for an operator that creates many batches. `last_schema` is what Arrow has about
+    /// the columns of the last one. If the new ones have the same types, this uses it again. If
+    /// not, it is replaced.
     fn create_with_last_schema(
         columns: Vec<ArrayRef>,
         last_schema: &mut Option<SchemaRef>,

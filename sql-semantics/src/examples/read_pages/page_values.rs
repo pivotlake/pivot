@@ -21,7 +21,9 @@ use crate::pipeline::views::{
     a_text_stays_with_more_buffers, bytes_of_buffers, text_of_view, zero_is_an_empty_text,
 };
 use crate::pipeline::views::{create_binary_column, create_text_column};
-use crate::scan::decoding::differences::read_numbers_from_differences;
+#[cfg(verus_only)]
+use crate::scan::decoding::differences::is_converted;
+use crate::scan::decoding::differences::{DifferenceReader, read_numbers_from_differences};
 use crate::scan::decoding::marks::append_booleans;
 use crate::scan::decoding::page_parts::find_boolean_runs;
 use crate::scan::decoding::runs::RunReader;
@@ -31,8 +33,6 @@ use crate::scan::decoding::texts::{can_be_buffer, is_view_of, starts_after_lengt
 use crate::scan::decoding::texts::{
     read_texts, read_texts_after_lengths, skip_texts, skip_texts_after_lengths,
 };
-#[cfg(verus_only)]
-use crate::scan::delta_encoding::numbers_from_differences;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
     ValueEncoding, boolean_runs, encoded_value, numbers_in_runs, plain_value, text_start,
@@ -217,8 +217,8 @@ pub enum ValuePlace {
     Texts(usize),
     /// The page starts with the lengths of all texts. The next text is at `next`.
     TextsAfterLengths { lengths: SlabColumn<u64>, next: usize },
-    /// The bits of all integers of the page, which were stored as differences.
-    Integers(SlabColumn<u64>),
+    /// Integers are stored as the differences between them.
+    Integers(DifferenceReader),
     /// Booleans are stored as runs.
     Runs(RunReader),
 }
@@ -246,7 +246,7 @@ impl ValuePlace {
                 &&& physical_type is ByteArray
                 &&& starts_after_lengths(values, lengths.values(), i as int, *next as int)
             },
-            ValuePlace::Integers(_) => self.has_integers_of(values),
+            ValuePlace::Integers(reader) => reader.is_in(values, i),
             ValuePlace::Runs(reader) => {
                 &&& physical_type is Boolean
                 &&& reader.width() == 1
@@ -258,18 +258,6 @@ impl ValuePlace {
                 }
             },
         }
-    }
-
-    /// Whether the integers are those of `values`, if there are any.
-    pub open spec fn has_integers_of(&self, values: Seq<u8>) -> bool {
-        self matches ValuePlace::Integers(integers) ==> (numbers_from_differences(
-            values,
-        ) matches Some((all, _)) && all == integers.values())
-    }
-
-    /// Whether any value can be read without the ones before it.
-    pub open spec fn is_at_any(&self) -> bool {
-        self is SameLength || self is Integers
     }
 
     /// Where the first value is in the values of `page`. Fails if they are stored in a way that
@@ -291,8 +279,7 @@ impl ValuePlace {
             (PageBytes::Plain(_), PhysicalType::ByteArray) => Ok(ValuePlace::Texts(0)),
             (PageBytes::Plain(_), _) => Ok(ValuePlace::SameLength),
             (PageBytes::DeltaBinaryPacked(_), _) => {
-                let read = read_numbers_from_differences(allocator, values, row_count)?;
-                Ok(ValuePlace::Integers(read.numbers))
+                Ok(ValuePlace::Integers(DifferenceReader::new(values)?))
             },
             (PageBytes::DeltaLengthByteArray(_), PhysicalType::ByteArray) => {
                 let read = read_numbers_from_differences(allocator, values, row_count)?;
@@ -329,7 +316,10 @@ impl ValuePlace {
             result is Ok ==> final(self).is_at(values@, physical_type, (first + count) as nat),
     {
         match self {
-            ValuePlace::SameLength | ValuePlace::Integers(_) => {},
+            ValuePlace::SameLength => {},
+            ValuePlace::Integers(reader) => {
+                reader.skip(values, count, Ghost(first as nat))?;
+            },
             ValuePlace::Texts(next) => {
                 *next = skip_texts(values, *next, count, Ghost(first as int))?;
             },
@@ -469,24 +459,29 @@ pub open spec fn encoding_of(page: PageBytes<'_>) -> Option<ValueEncoding> {
 
 /// Reads numbers for `HeldValue::read_values`.
 fn read_numbers<T: HeldNumber>(
-    place: &ValuePlace,
+    place: &mut ValuePlace,
     values: &[u8],
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
 ) -> (result: Result<(), UnaryError>)
     requires
-        place.has_integers_of(values@),
+        old(place).is_at(values@, stored_as.physical_type, first as nat),
         T::is_number_for(*stored_as.column_type),
         first + old(places).len() <= usize::MAX,
     ensures
         final(places).len() == old(places).len(),
+        final(place).encoding() == old(place).encoding(),
         result is Ok ==> {
-            &&& old(places).len() > 0 ==> place.is_at_any()
+            &&& final(place).is_at(
+                values@,
+                stored_as.physical_type,
+                (first + final(places).len()) as nat,
+            )
             &&& are_numbers_of(
                 final(places)@,
                 values@,
-                place.encoding(),
+                old(place).encoding(),
                 stored_as,
                 first as int,
             )
@@ -522,23 +517,31 @@ pub open spec fn are_numbers_of<T: HeldNumber>(
 
 /// The same as `read_numbers`, but does not check whether the numbers fit.
 fn read_next_numbers<T: HeldNumber>(
-    place: &ValuePlace,
+    place: &mut ValuePlace,
     values: &[u8],
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
 ) -> (result: Result<(), UnaryError>)
     requires
-        place.has_integers_of(values@),
+        old(place).is_at(values@, stored_as.physical_type, first as nat),
     ensures
         final(places).len() == old(places).len(),
-        result is Ok ==> place.is_at_any() && are_numbers_of(
-            final(places)@,
-            values@,
-            place.encoding(),
-            stored_as,
-            first as int,
-        ),
+        final(place).encoding() == old(place).encoding(),
+        result is Ok ==> {
+            &&& final(place).is_at(
+                values@,
+                stored_as.physical_type,
+                (first + final(places).len()) as nat,
+            )
+            &&& are_numbers_of(
+                final(places)@,
+                values@,
+                old(place).encoding(),
+                stored_as,
+                first as int,
+            )
+        },
 {
     reveal(value_of_page);
     let StoredAs { physical_type, column_type } = stored_as;
@@ -556,53 +559,55 @@ fn read_next_numbers<T: HeldNumber>(
                 Err(create_error("a column has values of another type than its own"))
             }
         },
-        ValuePlace::Integers(integers) => {
-            if integers.len() < first || integers.len() - first < places.len() {
-                return Err(create_error("a page has less integers than values"));
-            }
-            let integers = slice_subrange(integers.as_slice(), first, first + places.len());
+        ValuePlace::Integers(reader) => {
+            let first = Ghost(first as nat);
+            let stored = Ghost((physical_type, *column_type));
             if is_short && matches!(physical_type, PhysicalType::Int32) {
-                for i in 0..places.len()
-                    invariant
-                        places.len() == old(places).len() == integers.len(),
-                        physical_type is Int32,
-                        T::is_short_in(physical_type, *column_type),
-                        forall|earlier: int|
-                            0 <= earlier < i ==> is_stored_as(
-                                value_of_short(
-                                    integers[earlier] as u32,
-                                    physical_type,
-                                    *column_type,
-                                ),
-                                (#[trigger] places[earlier]).held(),
-                                *column_type,
-                            ),
-                {
-                    places[i] = T::of_short(
-                        integers[i] as u32,
-                        Ghost((physical_type, *column_type)),
-                    );
+                let convert = |number: u64| -> (held: T)
+                    requires
+                        T::is_short_in(stored@.0, stored@.1),
+                    ensures
+                        is_stored_as(
+                            value_of_short(number as u32, stored@.0, stored@.1),
+                            held.held(),
+                            stored@.1,
+                        ),
+                    { T::of_short(number as u32, stored) };
+                reader.read(values, places, convert, first)?;
+                proof {
+                    assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
+                        value_of_page(values@, place.encoding(), stored_as, first@ + i),
+                        (#[trigger] places[i]).held(),
+                        *column_type,
+                    ) by {
+                        assert(is_converted(values@, (first@ + i) as nat, places[i], convert));
+                    }
                 }
-                Ok(())
             } else if is_long && matches!(physical_type, PhysicalType::Int64) {
-                for i in 0..places.len()
-                    invariant
-                        places.len() == old(places).len() == integers.len(),
-                        physical_type is Int64,
-                        T::is_long_in(physical_type, *column_type),
-                        forall|earlier: int|
-                            0 <= earlier < i ==> is_stored_as(
-                                value_of_long(integers[earlier], physical_type, *column_type),
-                                (#[trigger] places[earlier]).held(),
-                                *column_type,
-                            ),
-                {
-                    places[i] = T::of_long(integers[i], Ghost((physical_type, *column_type)));
+                let convert = |number: u64| -> (held: T)
+                    requires
+                        T::is_long_in(stored@.0, stored@.1),
+                    ensures
+                        is_stored_as(
+                            value_of_long(number, stored@.0, stored@.1),
+                            held.held(),
+                            stored@.1,
+                        ),
+                    { T::of_long(number, stored) };
+                reader.read(values, places, convert, first)?;
+                proof {
+                    assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
+                        value_of_page(values@, place.encoding(), stored_as, first@ + i),
+                        (#[trigger] places[i]).held(),
+                        *column_type,
+                    ) by {
+                        assert(is_converted(values@, (first@ + i) as nat, places[i], convert));
+                    }
                 }
-                Ok(())
             } else {
-                Err(create_error("a column has integers but another type"))
+                return Err(create_error("a column has integers but another type"));
             }
+            Ok(())
         },
         _ => Err(create_error("a column of numbers has other values")),
     }

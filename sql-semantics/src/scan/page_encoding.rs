@@ -11,7 +11,7 @@ use crate::pipeline::bytes::number_of;
 #[cfg(verus_only)]
 use crate::pipeline::column_type::has_digits;
 #[cfg(verus_only)]
-use crate::scan::delta_encoding::{numbers_from_differences, text_after_lengths};
+use crate::scan::delta_encoding::{number_from_differences, text_after_lengths};
 #[cfg(verus_only)]
 use crate::sql::float::{float_of_bits, single_of_bits};
 #[cfg(verus_only)]
@@ -342,13 +342,13 @@ pub open spec fn encoded_value(
                 None
             }
         },
-        ValueEncoding::DeltaBinaryPacked => match numbers_from_differences(values) {
-            Some((numbers, _)) if i < numbers.len() => match physical_type {
-                PhysicalType::Int32 => value_of_32_bits(numbers[i as int] as u32, column_type),
-                PhysicalType::Int64 => value_of_64_bits(numbers[i as int], column_type),
+        ValueEncoding::DeltaBinaryPacked => match number_from_differences(values, i) {
+            Some(number) => match physical_type {
+                PhysicalType::Int32 => value_of_32_bits(number as u32, column_type),
+                PhysicalType::Int64 => value_of_64_bits(number, column_type),
                 _ => None,
             },
-            _ => None,
+            None => None,
         },
         ValueEncoding::DeltaLengthByteArray => match text_after_lengths(values, i) {
             Some(text) if physical_type is ByteArray => value_of_bytes(text, column_type),

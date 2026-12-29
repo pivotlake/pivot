@@ -137,17 +137,18 @@ pub fn read_long_packed_number(bytes: &[u8], width: u32, i: usize) -> (number: u
 }
 
 /// How many numbers are unpacked together. So many always end with a whole byte.
-const GROUP_LEN: usize = 8;
+pub const GROUP_LEN: usize = 8;
 
 /// The number whose bits start `skipped` bits after the byte at `start`.
 #[inline(always)]
-fn read_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number: u32)
+fn read_part_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number: u64)
     requires
-        width <= MAX_WIDTH,
-        skipped <= 7 * MAX_WIDTH,
+        width <= MAX_WIDTH_AT_ONCE,
+        skipped <= 8 * 64,
         start + skipped / 8 + 8 <= bytes.len(),
     ensures
         number == number_at_bit(bytes@, (8 * start + skipped) as nat, width as nat),
+        number < pow2(width as nat),
 {
     let first = start + skipped / 8;
     let shift = (skipped % 8) as u64;
@@ -164,12 +165,88 @@ fn read_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) 
         );
         bits_are_shifted_out(window, shift, width as nat);
         lemma_pow2_pos(width as nat);
+    }
+    (window >> shift) & create_mask(width)
+}
+
+/// The same for the positions in a dictionary, and other small numbers.
+#[inline(always)]
+fn read_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number: u32)
+    requires
+        width <= MAX_WIDTH,
+        skipped <= 7 * MAX_WIDTH,
+        start + skipped / 8 + 8 <= bytes.len(),
+    ensures
+        number == number_at_bit(bytes@, (8 * start + skipped) as nat, width as nat),
+{
+    proof {
         if width < 32 {
             lemma_pow2_strictly_increases(width as nat, 32);
         }
         lemma2_to64();
     }
-    ((window >> shift) & create_mask(width)) as u32
+    read_part_of_group(bytes, width, start, skipped) as u32
+}
+
+/// The same for numbers that can have up to 64 bits.
+#[inline(always)]
+fn read_long_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number:
+    u64)
+    requires
+        width <= 64,
+        skipped <= 7 * width,
+        width == 0 || start + width + 8 <= bytes.len(),
+    ensures
+        number == number_at_bit(bytes@, (8 * start + skipped) as nat, width as nat),
+{
+    if width == 0 {
+        proof {
+            lemma2_to64();
+        }
+        return 0;
+    }
+    if width <= MAX_WIDTH_AT_ONCE {
+        return read_part_of_group(bytes, width, start, skipped);
+    }
+    let low = read_part_of_group(bytes, 32, start, skipped);
+    let high = read_part_of_group(bytes, width - 32, start, skipped + 32);
+    proof {
+        let first_bit = (8 * start + skipped) as nat;
+        number_has_two_parts(bytes@, first_bit, 32, (width - 32) as nat);
+        lemma2_to64();
+        if width < 64 {
+            lemma_pow2_strictly_increases((width - 32) as nat, 32);
+        }
+    }
+    low + high * 0x1_0000_0000
+}
+
+/// The numbers of the group that starts with the byte at `start`. The compiler knows where in the
+/// bytes of a group each number is.
+#[inline(always)]
+pub fn read_long_group<const WIDTH: u32>(bytes: &[u8], start: usize) -> (numbers: [u64; GROUP_LEN])
+    requires
+        WIDTH <= 64,
+        WIDTH == 0 || start + WIDTH + 8 <= bytes.len(),
+    ensures
+        forall|i: int|
+            0 <= i < GROUP_LEN ==> #[trigger] numbers[i] == number_at_bit(
+                bytes@,
+                (8 * start + i * WIDTH) as nat,
+                WIDTH as nat,
+            ),
+{
+    let width = WIDTH as usize;
+    [
+        read_long_number_of_group(bytes, WIDTH, start, 0),
+        read_long_number_of_group(bytes, WIDTH, start, width),
+        read_long_number_of_group(bytes, WIDTH, start, 2 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 3 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 4 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 5 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 6 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 7 * width),
+    ]
 }
 
 /// The numbers of the group that starts with the byte at `start`.
