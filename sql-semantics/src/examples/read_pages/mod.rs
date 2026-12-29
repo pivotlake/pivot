@@ -10,6 +10,7 @@ pub mod object_rows;
 pub mod open_page;
 pub mod page_values;
 pub mod picked_numbers;
+pub mod picked_positions;
 pub mod picked_rows;
 pub mod ranges;
 pub mod row_groups;

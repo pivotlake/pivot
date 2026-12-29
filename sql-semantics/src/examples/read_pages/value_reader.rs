@@ -6,6 +6,7 @@ use super::held_values::ValueInColumn;
 use super::page_values::{HeldValue, StoredAs, ValuePlace};
 #[cfg(verus_only)]
 use super::page_values::{are_picked_values_of, are_values_of, encoding_of, value_of_page};
+use super::picked_positions::read_picked_positions;
 #[cfg(verus_only)]
 use super::selected_rows::positions_are_apart;
 #[cfg(verus_only)]
@@ -284,58 +285,128 @@ impl ValueReader {
         Ok(())
     }
 
+    /// Whether `read_picked` can find each value without reading those before it.
+    pub fn can_pick<T: HeldValue>(&self, column_type: &Type) -> bool
+        requires
+            T::is_for(*column_type),
+    {
+        match &self.kind {
+            ReaderKind::Own(ValuePlace::SameLength) => T::can_pick(self.physical_type, column_type),
+            ReaderKind::Own(_) => false,
+            ReaderKind::Positions(_) | ReaderKind::NoPositions => true,
+        }
+    }
+
     /// Reads the values for the rows at `picked`, where the first of them has the next one, and
-    /// leaves out those between them. Returns false if a value can only be found by reading those
-    /// before it. This did nothing then.
+    /// leaves out those between them. If the page has positions, `dictionary` has the values, whose
+    /// texts are in `buffers`. Fails if `can_pick` is false.
     pub fn read_picked<T: HeldValue>(
         &mut self,
         values: &SplitBytes,
         column_type: &Type,
+        dictionary: Option<&ValueTable<T>>,
         picked: &[u32],
         places: &mut [T],
-    ) -> (result: Result<bool, UnaryError>)
+        buffers: Ghost<Seq<Seq<u8>>>,
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_in(values.bytes()),
             T::is_for(*column_type),
             0 < picked.len() == old(places).len(),
             is_ascending(picked@),
+            dictionary matches Some(dictionary) ==> {
+                &&& dictionary.is_valid()
+                &&& old(self).encoding() matches ValueEncoding::Dictionary(bytes)
+                    ==> is_dictionary_of(
+                    dictionary.values(),
+                    bytes,
+                    StoredAs { physical_type: old(self).physical_type(), column_type },
+                    buffers@,
+                )
+            },
         ensures
             final(places).len() == old(places).len(),
             final(self).encoding() == old(self).encoding(),
             final(self).physical_type() == old(self).physical_type(),
-            result == Ok::<bool, UnaryError>(false) ==> *final(self) == *old(self),
-            result matches Ok(was_read) && was_read ==> {
+            result is Ok ==> {
                 &&& final(self).is_in(values.bytes())
                 &&& final(self).done() == old(self).done() + (picked[picked.len() - 1] - picked[0])
                     + 1
-                &&& forall|buffers: Seq<Seq<u8>>| #[trigger]
-                    are_picked_values_of(
-                        final(places)@,
-                        values.bytes(),
-                        old(self).encoding(),
-                        StoredAs { physical_type: old(self).physical_type(), column_type },
-                        old(self).done() as int,
-                        picked@,
-                        buffers,
-                    )
+                &&& are_picked_values_of(
+                    final(places)@,
+                    values.bytes(),
+                    old(self).encoding(),
+                    StoredAs { physical_type: old(self).physical_type(), column_type },
+                    old(self).done() as int,
+                    picked@,
+                    buffers@,
+                )
             },
     {
         proof {
             positions_are_apart(picked@, 0, picked.len() - 1);
-        }
-        if !matches!(self.kind, ReaderKind::Own(ValuePlace::SameLength)) {
-            return Ok(false);
         }
         let count = (picked[picked.len() - 1] - picked[0]) as usize + 1;
         let Some(done) = self.done.checked_add(count) else {
             return Err(create_error("a page has less values than rows"));
         };
         let stored_as = StoredAs { physical_type: self.physical_type, column_type };
-        let was_read = T::read_picked_values(values, stored_as, self.done, picked, places)?;
-        if was_read {
-            self.done = done;
+        match &mut self.kind {
+            ReaderKind::Own(ValuePlace::SameLength) => {
+                T::read_picked_values(values, stored_as, self.done, picked, places)?;
+                proof {
+                    assert(are_picked_values_of(
+                        places@,
+                        values.bytes(),
+                        ValueEncoding::Plain,
+                        stored_as,
+                        self.done as int,
+                        picked@,
+                        buffers@,
+                    ));
+                }
+            },
+            ReaderKind::Own(_) => {
+                return Err(create_error("the values of a page can only be read in their order"));
+            },
+            ReaderKind::Positions(reader) => {
+                let values: &[u8] = values.get_only_buffer()?;
+                let Some(dictionary) = dictionary else {
+                    return Err(create_error("a dictionary is missing"));
+                };
+                read_picked_positions(dictionary, reader, skip_bytes(values, 1), picked, places)?;
+                proof {
+                    let all = page_positions(values@);
+                    let first = self.done as int;
+                    let left = all.skip(first);
+                    assert(left.skip(count as int) =~= all.skip(done as int));
+                    assert forall|i: int|
+                        #![trigger places[i]]
+                        0 <= i < places.len() implies {
+                        let value = value_of_page(
+                            values@,
+                            self.encoding@,
+                            stored_as,
+                            first + (picked[i] - picked[0]),
+                        );
+                        value is Some && places[i].value_in(*column_type, buffers@) == value
+                    } by {
+                        reveal(value_of_page);
+                        let row = picked[i] - picked[0];
+                        positions_are_apart(picked@, 0, i);
+                        positions_are_apart(picked@, i, picked.len() - 1);
+                        assert(dictionary.has_value(left[row], places[i]));
+                        assert(left[row] == all[first + row]);
+                        assert(dictionary.values()[left[row] as int] == places[i]);
+                    }
+                }
+            },
+            ReaderKind::NoPositions => {
+                return Err(create_error("a page has no positions"));
+            },
         }
-        Ok(was_read)
+        self.done = done;
+        Ok(())
     }
 
     /// Adds the next `count` values to `booleans`. Fails if there are less, or if they are not

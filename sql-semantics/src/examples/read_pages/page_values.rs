@@ -3,7 +3,7 @@
 use super::held_values::{HeldNumber, ValueInColumn};
 #[cfg(verus_only)]
 use super::held_values::{fits, is_stored_as, read_held, value_of_long, value_of_short};
-use super::picked_numbers::read_picked_numbers;
+use super::picked_numbers::{can_pick_numbers, read_picked_numbers};
 #[cfg(verus_only)]
 use crate::facts::packed_bits::number_is_a_bit;
 #[cfg(verus_only)]
@@ -109,15 +109,21 @@ pub trait HeldValue: ValueInColumn {
             },
     ;
 
+    /// Whether `read_picked_values` can read values of this type.
+    fn can_pick(physical_type: PhysicalType, column_type: &Type) -> bool
+        requires
+            Self::is_for(*column_type),
+    ;
+
     /// Reads the values for the rows at `picked`, where the first of them has the one at `first`.
-    /// Returns false if a value can only be found by reading those before it.
+    /// Fails if a value can only be found by reading those before it.
     fn read_picked_values(
         values: &SplitBytes,
         stored_as: StoredAs<'_>,
         first: usize,
         picked: &[u32],
         places: &mut [Self],
-    ) -> (result: Result<bool, UnaryError>)
+    ) -> (result: Result<(), UnaryError>)
         requires
             Self::is_for(*stored_as.column_type),
             0 < picked.len() == old(places).len(),
@@ -125,7 +131,7 @@ pub trait HeldValue: ValueInColumn {
             first + (picked[picked.len() - 1] - picked[0]) < usize::MAX,
         ensures
             final(places).len() == old(places).len(),
-            result matches Ok(was_read) && was_read ==> forall|buffers: Seq<Seq<u8>>| #[trigger]
+            result is Ok ==> forall|buffers: Seq<Seq<u8>>| #[trigger]
                 are_picked_values_of(
                     final(places)@,
                     values.bytes(),
@@ -1175,14 +1181,18 @@ impl HeldValue for u128 {
         Ok(())
     }
 
+    fn can_pick(physical_type: PhysicalType, column_type: &Type) -> bool {
+        false
+    }
+
     fn read_picked_values(
         values: &SplitBytes,
         stored_as: StoredAs<'_>,
         first: usize,
         picked: &[u32],
         places: &mut [u128],
-    ) -> Result<bool, UnaryError> {
-        Ok(false)
+    ) -> Result<(), UnaryError> {
+        Err(create_error("the texts of a page can only be read in their order"))
     }
 
     fn create_zero() -> u128 {
@@ -1309,13 +1319,17 @@ macro_rules! hold_numbers {
                 read_numbers(place, values.get_only_buffer()?, stored_as, first, places)
             }
 
+            fn can_pick(physical_type: PhysicalType, column_type: &Type) -> bool {
+                can_pick_numbers::<$number>(physical_type, column_type)
+            }
+
             fn read_picked_values(
                 values: &SplitBytes,
                 stored_as: StoredAs<'_>,
                 first: usize,
                 picked: &[u32],
                 places: &mut [$number],
-            ) -> Result<bool, UnaryError> {
+            ) -> Result<(), UnaryError> {
                 read_picked_numbers(values.get_only_buffer()?, stored_as, first, picked, places)
             }
 

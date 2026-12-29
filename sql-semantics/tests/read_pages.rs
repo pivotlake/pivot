@@ -421,6 +421,37 @@ fn reads_selected_rows_of_every_encoding() {
     dispatch.exit();
 }
 
+/// Each value is there for many rows in a row, and some pages also have others between them.
+#[test]
+fn reads_selected_rows_of_repeated_values() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let selected = Vec::from_iter((0..ROW_COUNT as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let numbers = (0..ROW_COUNT).map(|row| match row / 3_000 % 3 {
+        0 => row % 5,
+        _ => row / 700,
+    });
+    let numbers = Int64Array::from_iter_values(numbers.map(|number| number as i64));
+    let texts = (0..ROW_COUNT).map(|row| format!("the text of row {}", row / 90));
+    let columns: Vec<(Type, ArrayRef)> = vec![
+        (Type::Int64, Arc::new(numbers)),
+        (
+            Type::Utf8,
+            Arc::new(StringViewArray::from_iter_values(texts)),
+        ),
+    ];
+    let (rows, types) = create_batch(columns, false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
+
+    let columns = Projection::columns(0..types.len());
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+    let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+    dispatch.exit();
+
+    let expected = take_record_batch(&scanned, &UInt32Array::from(selected)).unwrap();
+    assert_same_columns(&read.unwrap(), &expected);
+}
+
 /// The columns are not in the order that they have in the table, and one is there twice.
 #[test]
 fn reads_all_rows_of_a_table() {

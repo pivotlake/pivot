@@ -52,7 +52,7 @@ impl<T: Copy> ValueTable<T> {
         &&& value == self.values()[position as int]
     }
 
-    fn count_values(&self) -> (count: usize)
+    pub fn count_values(&self) -> (count: usize)
         requires
             self.is_valid(),
         ensures
@@ -66,7 +66,7 @@ impl<T: Copy> ValueTable<T> {
 
     /// Whether there is a value for each position that `width` bits can be. Those that are read do
     /// not have to be checked then.
-    fn has_all_positions(&self, width: u32) -> (has_all: bool)
+    pub fn has_all_positions(&self, width: u32) -> (has_all: bool)
         requires
             self.is_valid(),
             width <= MAX_WIDTH,
@@ -437,7 +437,7 @@ impl<T: Copy> ValueTable<T> {
 
 /// Whether all of `numbers` are less than `limit`.
 #[inline(always)]
-fn are_less(numbers: &[u32], limit: usize) -> (are_less: bool)
+pub fn are_less(numbers: &[u32], limit: usize) -> (are_less: bool)
     ensures
         are_less ==> forall|i: int| 0 <= i < numbers.len() ==> #[trigger] numbers[i] < limit,
 {

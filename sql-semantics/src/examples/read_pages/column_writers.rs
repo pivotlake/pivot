@@ -21,6 +21,7 @@ use crate::pipeline::batch::ColumnValues;
 use crate::pipeline::new_column::create_boolean_column;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::{MAX_NEW_ROWS, has_mark};
+use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
@@ -142,6 +143,28 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
         Ok(())
     }
 
+    fn can_pick_rows(&self, page: &OpenPage) -> bool {
+        page.can_pick::<T>(self.column_type)
+    }
+
+    fn pick_rows(&mut self, page: &mut OpenPage, picked: &[u32]) -> Result<(), UnaryError> {
+        let ghost before = *self;
+        let ghost buffers = bytes_of_buffers(self.buffers@);
+        let ghost page_before = *page;
+        proof {
+            T::can_be_any_bits();
+        }
+        let places = self.values.spare_mut(picked.len());
+        page.read_picked(self.column_type, self.dictionary, picked, places, Ghost(buffers))?;
+        let ghost read = places@;
+        self.marks.append_with_values(picked.len());
+        proof {
+            assert(buffers =~= buffers + Seq::empty());
+            self.has_picked_rows(before, page_before, picked@, read, Seq::empty());
+        }
+        Ok(())
+    }
+
     type Block = [T; BLOCK_LEN];
 
     fn create_block() -> [T; BLOCK_LEN] {
@@ -161,70 +184,123 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
         let ghost page_before = *page;
         proof {
             T::can_be_any_bits();
-            keeps_buffers(buffers_before);
             positions_are_apart(picked@, 0, picked.len() - 1);
         }
         let places = self.values.spare_mut(picked.len());
-        if !page.read_picked(self.column_type, picked, places)? {
-            let block_len = (picked[picked.len() - 1] - picked[0]) as usize + 1;
-            let (read, _) = block.split_at_mut(block_len);
-            page.read(self.column_type, self.dictionary, read, &mut self.buffers)?;
-            pick_from_block(read, picked, places);
-            proof {
-                assert forall|i: int| 0 <= i < picked.len() implies {
-                    let row = page_before.done() + (picked[i] - picked[0]);
-                    is_row(
-                        #[trigger] places[i],
-                        page_before.has_value(row),
-                        page_before.value(*self.column_type, row),
-                        *self.column_type,
-                        bytes_of_buffers(self.buffers@),
-                    )
-                } by {
-                    positions_are_apart(picked@, 0, i);
-                    positions_are_apart(picked@, i, picked.len() - 1);
-                    assert(places[i] == read[picked[i] - picked[0]]);
-                }
-            }
-        }
-        let ghost read = places@;
+        let block_len = (picked[picked.len() - 1] - picked[0]) as usize + 1;
+        let (read, _) = block.split_at_mut(block_len);
+        page.read(self.column_type, self.dictionary, read, &mut self.buffers)?;
+        pick_from_block(read, picked, places);
         self.marks.append_picked(page, first, picked);
         proof {
             let buffers = bytes_of_buffers(self.buffers@);
             let more = buffers.skip(buffers_before.len() as int);
             assert(buffers =~= buffers_before + more);
-            assert(page_before.has_picked_rows(read, *self.column_type, picked@, buffers));
-            assert(self.values.values() == before.values.values() + read);
-            assert forall|i: int, value: Option<Value>|
-                0 <= i < before.row_count() && before.has_row(i, value) implies
-                #[trigger] self.has_row(i, value) by {
-                before.values.values()[i].stays_with_more_buffers(buffers_before, more);
-            }
-            assert forall|i: int| 0 <= i < picked.len() implies self.has_row(
-                before.row_count() + i,
-                page_before.value(
-                    *self.column_type,
-                    page_before.done() + (#[trigger] picked[i] - picked[0]),
-                ),
-            ) by {
-                let row = first + (picked[i] - picked[0]);
-                assert(self.values.values()[before.row_count() + i] == read[i]);
-                assert(is_row(
-                    read[i],
+            assert forall|i: int| 0 <= i < picked.len() implies {
+                let row = page_before.done() + (picked[i] - picked[0]);
+                is_row(
+                    #[trigger] places[i],
                     page_before.has_value(row),
                     page_before.value(*self.column_type, row),
                     *self.column_type,
                     buffers,
-                ));
-                assert(self.marks.has_value(before.row_count() + i) == page_before.has_value(row));
+                )
+            } by {
+                positions_are_apart(picked@, 0, i);
+                positions_are_apart(picked@, i, picked.len() - 1);
+                assert(places[i] == read[picked[i] - picked[0]]);
             }
-            self.keeps_dictionary(before, more);
+            self.has_picked_rows(before, page_before, picked@, places@, more);
         }
         Ok(())
     }
 }
 
 impl<'a, T: HeldValue> ValueWriter<'a, T> {
+    /// If the values `read` were added for the rows of `page` at `picked`, the column has these
+    /// rows, and those that it had `before`.
+    proof fn has_picked_rows(
+        &self,
+        before: Self,
+        page: OpenPage,
+        picked: Seq<u32>,
+        read: Seq<T>,
+        more: Seq<Seq<u8>>,
+    )
+        requires
+            before.is_valid(),
+            self.dictionary == before.dictionary,
+            self.column_type == before.column_type,
+            self.physical_type == before.physical_type,
+            self.dictionary_bytes == before.dictionary_bytes,
+            bytes_of_buffers(self.buffers@) == bytes_of_buffers(before.buffers@) + more,
+            self.values.values() == before.values.values() + read,
+            self.values.capacity() == before.values.capacity(),
+            self.marks.is_valid(),
+            self.marks.capacity() == before.marks.capacity(),
+            self.marks.max_level() == before.marks.max_level(),
+            self.marks.row_count() == before.marks.row_count() + picked.len(),
+            read.len() == picked.len(),
+            page.has_picked_rows(
+                read,
+                *self.column_type,
+                picked,
+                bytes_of_buffers(self.buffers@),
+            ),
+            forall|row: int|
+                0 <= row < before.marks.row_count() ==> #[trigger] self.marks.has_value(row)
+                    == before.marks.has_value(row),
+            forall|i: int|
+                0 <= i < picked.len() ==> #[trigger] self.marks.has_value(
+                    before.marks.row_count() + i,
+                ) == page.has_value(page.done() + (picked[i] - picked[0])),
+        ensures
+            self.is_valid(),
+            self.row_count() == before.row_count() + picked.len(),
+            forall|other: OpenPage| #[trigger] before.can_write(other) ==> self.can_write(other),
+            forall|i: int, value: Option<Value>|
+                0 <= i < before.row_count() && before.has_row(i, value) ==> #[trigger] self.has_row(
+                    i,
+                    value,
+                ),
+            forall|i: int|
+                0 <= i < picked.len() ==> self.has_row(
+                    before.row_count() + i,
+                    page.value(
+                        *self.column_type,
+                        page.done() + (#[trigger] picked[i] - picked[0]),
+                    ),
+                ),
+    {
+        let buffers = bytes_of_buffers(self.buffers@);
+        assert forall|i: int, value: Option<Value>|
+            0 <= i < before.row_count() && before.has_row(i, value) implies #[trigger] self.has_row(
+            i,
+            value,
+        ) by {
+            before.values.values()[i].stays_with_more_buffers(
+                bytes_of_buffers(before.buffers@),
+                more,
+            );
+        }
+        assert forall|i: int| 0 <= i < picked.len() implies self.has_row(
+            before.row_count() + i,
+            page.value(*self.column_type, page.done() + (#[trigger] picked[i] - picked[0])),
+        ) by {
+            let row = page.done() + (picked[i] - picked[0]);
+            assert(self.values.values()[before.row_count() + i] == read[i]);
+            assert(is_row(
+                read[i],
+                page.has_value(row),
+                page.value(*self.column_type, row),
+                *self.column_type,
+                buffers,
+            ));
+            assert(self.marks.has_value(before.row_count() + i) == page.has_value(row));
+        }
+        self.keeps_dictionary(before, more);
+    }
+
     /// The texts of the dictionary are still there when the column has more buffers.
     proof fn keeps_dictionary(&self, before: Self, more: Seq<Seq<u8>>)
         requires
@@ -448,6 +524,15 @@ impl ColumnWriter for BooleanWriter {
             }
         }
         Ok(())
+    }
+
+    /// The bits of a page are read together.
+    fn can_pick_rows(&self, page: &OpenPage) -> bool {
+        false
+    }
+
+    fn pick_rows(&mut self, page: &mut OpenPage, picked: &[u32]) -> Result<(), UnaryError> {
+        Err(create_error("the booleans of a page can only be read in their order"))
     }
 
     type Block = ();

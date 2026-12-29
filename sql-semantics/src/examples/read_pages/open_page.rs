@@ -5,7 +5,7 @@
 use super::held_values::ValueInColumn;
 use super::page_values::HeldValue;
 #[cfg(verus_only)]
-use super::page_values::{StoredAs, are_picked_values_of, are_values_of, value_of_page};
+use super::page_values::{StoredAs, value_of_page};
 #[cfg(verus_only)]
 use super::picked_rows::BLOCK_LEN;
 use super::picked_rows::append_picked_bits;
@@ -309,21 +309,17 @@ impl OpenPage {
     }
 
     /// Whether going from one selected row to the next does not take less time than reading a block
-    /// with both.
+    /// with both, as all differences have to be added up.
     pub fn is_fast_in_blocks(&self) -> bool {
-        match self.page.bytes() {
-            // All differences have to be added up.
-            PageBytes::DeltaBinaryPacked(_) => true,
-            // Each number is found without reading those before it.
-            PageBytes::Plain(_) => self.marks.is_none() && matches!(
-                self.values.get_physical_type(),
-                PhysicalType::Int32
-                    | PhysicalType::Int64
-                    | PhysicalType::Float
-                    | PhysicalType::Double,
-            ),
-            _ => false,
-        }
+        matches!(self.page.bytes(), PageBytes::DeltaBinaryPacked(_))
+    }
+
+    /// Whether `read_picked` can find each row without reading those before it.
+    pub fn can_pick<T: HeldValue>(&self, column_type: &Type) -> bool
+        requires
+            T::is_for(*column_type),
+    {
+        self.marks.is_none() && self.values.can_pick::<T>(column_type)
     }
 
     /// Whether it is known without looking at each row that all of them have a value.
@@ -531,14 +527,16 @@ impl OpenPage {
     }
 
     /// Reads the rows at `picked`, of which the first one is the next, and leaves out those between
-    /// them. Returns false if this page can only be read one row after the other. This did nothing
-    /// then.
+    /// them. If the page has positions, `dictionary` has the values, whose texts are in `buffers`.
+    /// Fails if `can_pick` is false. All rows of the page have a value if not.
     pub fn read_picked<T: HeldValue>(
         &mut self,
         column_type: &Type,
+        dictionary: Option<&ValueTable<T>>,
         picked: &[u32],
         places: &mut [T],
-    ) -> (result: Result<bool, UnaryError>)
+        buffers: Ghost<Seq<Seq<u8>>>,
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_valid(),
             T::is_for(*column_type),
@@ -547,68 +545,66 @@ impl OpenPage {
             old(self).done() + (picked[picked.len() - 1] - picked[0]) < old(
                 self,
             ).page().row_count(),
+            dictionary matches Some(dictionary) ==> {
+                &&& dictionary.is_valid()
+                &&& old(self).encoding() matches ValueEncoding::Dictionary(bytes)
+                    ==> is_dictionary_of(
+                    dictionary.values(),
+                    bytes,
+                    StoredAs { physical_type: old(self).physical_type(), column_type },
+                    buffers@,
+                )
+            },
         ensures
             final(places).len() == old(places).len(),
-            result == Ok::<bool, UnaryError>(false) ==> *final(self) == *old(self),
-            result matches Ok(was_read) && was_read ==> {
+            result is Ok ==> {
                 &&& final(self).is_valid()
                 &&& final(self).has_same_page(*old(self))
                 &&& final(self).done() == old(self).done() + (picked[picked.len() - 1] - picked[0])
                     + 1
-                &&& forall|buffers: Seq<Seq<u8>>| #[trigger]
-                    old(self).has_picked_rows(final(places)@, *column_type, picked@, buffers)
+                &&& forall|row: int| #[trigger] old(self).has_value(row)
+                &&& old(self).has_picked_rows(final(places)@, *column_type, picked@, buffers@)
             },
     {
         hide(value_in_page);
         if self.marks.is_some() {
-            return Ok(false);
+            return Err(create_error("a page that has rows without a value is read in its order"));
         }
         proof {
             positions_are_apart(picked@, 0, picked.len() - 1);
         }
-        let ghost block_len = picked[picked.len() - 1] - picked[0] + 1;
-        let was_read = self.values.read_picked(&self.value_bytes, column_type, picked, places)?;
-        if was_read {
-            self.done += (picked[picked.len() - 1] - picked[0]) as usize + 1;
-            proof {
-                let stored_as = StoredAs {
-                    physical_type: old(self).physical_type(),
-                    column_type,
-                };
-                let max_level = self.max_level as nat;
-                all_rows_are_counted(self.levels@, max_level, old(self).done as nat);
-                all_rows_are_counted(self.levels@, max_level, self.done as nat);
-                assert forall|buffers: Seq<Seq<u8>>| #[trigger]
-                    old(self).has_picked_rows(places@, *column_type, picked@, buffers) by {
-                    assert(are_picked_values_of(
-                        places@,
-                        self.value_bytes(),
-                        self.encoding(),
-                        stored_as,
-                        old(self).values.done() as int,
-                        picked@,
-                        buffers,
-                    ));
-                    assert forall|i: int| 0 <= i < places.len() implies {
-                        let row = old(self).done() + (picked[i] - picked[0]);
-                        is_row(
-                            #[trigger] places[i],
-                            old(self).has_value(row),
-                            old(self).value(*column_type, row),
-                            *column_type,
-                            buffers,
-                        )
-                    } by {
-                        let row = picked[i] - picked[0];
-                        positions_are_apart(picked@, 0, i);
-                        positions_are_apart(picked@, i, picked.len() - 1);
-                        old(self).next_row_has_value(*column_type, row, block_len);
-                        reveal(value_of_page);
-                    }
-                }
+        let row_count = (picked[picked.len() - 1] - picked[0]) as usize + 1;
+        self.values.read_picked(
+            &self.value_bytes,
+            column_type,
+            dictionary,
+            picked,
+            places,
+            buffers,
+        )?;
+        self.done += row_count;
+        proof {
+            let max_level = self.max_level as nat;
+            all_rows_are_counted(self.levels@, max_level, old(self).done as nat);
+            all_rows_are_counted(self.levels@, max_level, self.done as nat);
+            assert forall|i: int| 0 <= i < places.len() implies {
+                let row = old(self).done() + (picked[i] - picked[0]);
+                is_row(
+                    #[trigger] places[i],
+                    old(self).has_value(row),
+                    old(self).value(*column_type, row),
+                    *column_type,
+                    buffers@,
+                )
+            } by {
+                let row = picked[i] - picked[0];
+                positions_are_apart(picked@, 0, i);
+                positions_are_apart(picked@, i, picked.len() - 1);
+                old(self).next_row_has_value(*column_type, row, row_count as int);
+                reveal(value_of_page);
             }
         }
-        Ok(was_read)
+        Ok(())
     }
 
     /// Adds the next `count` rows to `booleans`, where one without a value is false.

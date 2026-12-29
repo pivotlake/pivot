@@ -24,15 +24,20 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Whether each number has 4 or 8 bytes, which is what `read_picked_numbers` can read.
+pub fn can_pick_numbers<T: HeldNumber>(physical_type: PhysicalType, column_type: &Type) -> bool {
+    T::is_long(physical_type, column_type) || T::is_short(physical_type, column_type)
+}
+
 /// Reads the numbers for the rows at `picked`, where the first of them has the number at `first` of
-/// `values`. Returns false if the numbers do not have 4 or 8 bytes each.
+/// `values`. Fails if `can_pick_numbers` is false.
 pub fn read_picked_numbers<T: HeldNumber>(
     values: &[u8],
     stored_as: StoredAs<'_>,
     first: usize,
     picked: &[u32],
     places: &mut [T],
-) -> (result: Result<bool, UnaryError>)
+) -> (result: Result<(), UnaryError>)
     requires
         T::is_number_for(*stored_as.column_type),
         0 < picked.len() == old(places).len(),
@@ -40,7 +45,7 @@ pub fn read_picked_numbers<T: HeldNumber>(
         first + (picked[picked.len() - 1] - picked[0]) < usize::MAX,
     ensures
         final(places).len() == old(places).len(),
-        result matches Ok(was_read) && was_read ==> {
+        result is Ok ==> {
             &&& do_all_fit(final(places)@, *stored_as.column_type)
             &&& forall|i: int|
                 0 <= i < final(places).len() ==> is_stored_as(
@@ -114,12 +119,12 @@ pub fn read_picked_numbers<T: HeldNumber>(
             }
         }
     } else {
-        return Ok(false);
+        return Err(create_error("the numbers of a page can only be read in their order"));
     }
     if !T::do_fit(places, column_type) {
         return Err(create_error("a decimal has more digits than its column can have"));
     }
-    Ok(true)
+    Ok(())
 }
 
 fn pick_long_numbers<T: HeldNumber>(

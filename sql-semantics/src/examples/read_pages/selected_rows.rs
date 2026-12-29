@@ -2,6 +2,8 @@
 //! all rows of a block, and picks the selected ones from these.
 
 use super::columns::ColumnWriter;
+#[cfg(verus_only)]
+use super::columns::{has_picked_rows, is_past_picked_rows};
 use super::open_page::OpenPage;
 use super::picked_rows::BLOCK_LEN;
 #[cfg(verus_only)]
@@ -213,7 +215,7 @@ fn count_neighbors(positions: &[u32], start: usize, most: usize) -> (count: usiz
 
 /// How many of the rows from the one at `start` on are in the block of `block_len` rows that starts
 /// with it.
-fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (count: usize)
+pub fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (count: usize)
     requires
         is_ascending(positions@),
         start < positions.len(),
@@ -222,6 +224,8 @@ fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (count: 
         0 < count,
         start + count <= positions.len(),
         positions[start + count - 1] - positions[start as int] < block_len,
+        start + count < positions.len() ==> positions[start + count] - positions[start as int]
+            >= block_len,
 {
     let first = positions[start];
     let left = positions.len() - start;
@@ -230,6 +234,16 @@ fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (count: 
     } else {
         block_len
     };
+    proof {
+        positions_are_apart(positions@, start as int, start + rest - 1);
+        if rest < left {
+            positions_are_apart(positions@, start as int, start + rest);
+        }
+    }
+    // Often all rows of the block are selected.
+    if ((positions[start + (rest - 1)] - first) as usize) < block_len {
+        return rest;
+    }
     // The last row that is known to be in the block.
     let mut last = 0;
     while rest > 1
@@ -239,6 +253,8 @@ fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (count: 
             start + last + rest <= positions.len(),
             first == positions[start as int],
             positions[start + last] - first < block_len,
+            start + last + rest < positions.len() ==> positions[start + last + rest] - first
+                >= block_len,
         decreases rest,
     {
         let half = rest / 2;
@@ -372,6 +388,21 @@ pub fn write_selected_rows<W: ColumnWriter>(
     } else {
         FEWEST_IN_BLOCK
     };
+    let row = (rows.positions[start] - rows.page_start) as usize;
+    if writer.can_pick_rows(open) {
+        go_to_row(open, row)?;
+        let ghost first = *open;
+        proof {
+            assert(first.has_same_page(page));
+        }
+        let end = pick_next_rows(open, rows, start, writer)?;
+        proof {
+            assert(page.page() == first.page());
+            assert(forall|column_type: Type, row: int| #[trigger]
+                page.value(column_type, row) == first.value(column_type, row));
+        }
+        return Ok(end);
+    }
     let mut block: Option<W::Block> = None;
     let mut done = write_next_rows(
         allocator,
@@ -469,10 +500,7 @@ fn write_next_rows<W: ColumnWriter>(
 {
     let ghost page = *open;
     let row = (rows.positions[start] - rows.page_start) as usize;
-    let left_out = row - open.count_done();
-    if left_out > 0 {
-        open.skip(left_out)?;
-    }
+    go_to_row(open, row)?;
     let ghost first = *open;
     let rows_left = open.count_rows() - row;
     proof {
@@ -494,6 +522,110 @@ fn write_next_rows<W: ColumnWriter>(
             page.value(column_type, row) == first.value(column_type, row));
     }
     Ok(end)
+}
+
+/// Leaves out the rows before the one at `row`.
+#[inline(always)]
+fn go_to_row(open: &mut OpenPage, row: usize) -> (result: Result<(), UnaryError>)
+    requires
+        old(open).is_valid(),
+        old(open).done() <= row <= old(open).page().row_count(),
+    ensures
+        result is Ok ==> {
+            &&& final(open).is_valid()
+            &&& final(open).has_same_page(*old(open))
+            &&& final(open).done() == row
+        },
+{
+    let left_out = row - open.count_done();
+    if left_out > 0 {
+        open.skip(left_out)?;
+    }
+    Ok(())
+}
+
+/// Writes the selected rows that `open` has from the one at `start` of them on, without reading
+/// those between them. `open` is at the first of them.
+fn pick_next_rows<W: ColumnWriter>(
+    open: &mut OpenPage,
+    rows: SelectedRows<'_>,
+    start: usize,
+    writer: &mut W,
+) -> (result: Result<usize, UnaryError>)
+    requires
+        old(open).is_valid(),
+        is_ascending(rows.positions@),
+        start < rows.positions.len(),
+        old(open).done() == rows.row(start as int),
+        old(open).done() < old(open).page().row_count(),
+        old(writer).is_valid(),
+        old(writer).can_write(*old(open)),
+        old(writer).row_count() + (rows.positions.len() - start) <= old(writer).capacity(),
+    ensures
+        result matches Ok(end) ==> {
+            &&& start < end <= rows.positions.len()
+            &&& are_next_rows_done(*final(open), *old(open), rows, start as int, end as int)
+            &&& has_selected_rows(
+                *final(writer),
+                *old(writer),
+                *old(open),
+                rows,
+                start as int,
+                end as int,
+            )
+        },
+{
+    let ghost page = *open;
+    let ghost before = *writer;
+    let rows_left = open.count_rows() - open.count_done();
+    let count = count_in_block(rows.positions, start, rows_left);
+    let picked = slice_subrange(rows.positions, start, start + count);
+    writer.pick_rows(open, picked)?;
+    proof {
+        picked_rows_are_selected(*writer, before, *open, page, rows, start as int, picked@);
+    }
+    Ok(start + count)
+}
+
+/// If the rows at `picked` were written, those are the next of the selected ones.
+proof fn picked_rows_are_selected<W: ColumnWriter>(
+    writer: W,
+    before: W,
+    page: OpenPage,
+    page_before: OpenPage,
+    rows: SelectedRows<'_>,
+    start: int,
+    picked: Seq<u32>,
+)
+    requires
+        is_ascending(rows.positions@),
+        0 <= start,
+        0 < picked.len(),
+        start + picked.len() <= rows.positions.len(),
+        picked == rows.positions@.subrange(start, start + picked.len()),
+        page_before.done() == rows.row(start),
+        rows.row(start + picked.len() - 1) < page_before.page().row_count(),
+        is_past_picked_rows(page, page_before, picked),
+        has_picked_rows(writer, before, page_before, picked),
+    ensures
+        are_next_rows_done(page, page_before, rows, start, start + picked.len()),
+        has_selected_rows(writer, before, page_before, rows, start, start + picked.len()),
+{
+    let end = start + picked.len();
+    assert forall|i: int| start <= i < end implies {
+        &&& 0 <= #[trigger] rows.row(i) < page_before.page().row_count()
+        &&& writer.has_row(
+            before.row_count() + (i - start),
+            page_before.value(before.column_type(), rows.row(i)),
+        )
+    } by {
+        let next = i - start;
+        positions_are_apart(rows.positions@, start, i);
+        positions_are_apart(rows.positions@, i, end - 1);
+        assert(picked[next] == rows.positions[i]);
+        assert(rows.row(i) == page_before.done() + (picked[next] - picked[0]));
+    }
+    assert(picked[picked.len() - 1] == rows.positions[end - 1]);
 }
 
 /// Writes `count` selected rows that follow each other, where `open` is at the first of them.
@@ -604,19 +736,7 @@ fn write_block<W: ColumnWriter>(
     let picked = slice_subrange(rows.positions, start, start + count);
     writer.write_picked_rows(allocator, open, picked, block)?;
     proof {
-        assert forall|i: int| start <= i < start + count implies {
-            &&& 0 <= #[trigger] rows.row(i) < page.page().row_count()
-            &&& writer.has_row(
-                before.row_count() + (i - start),
-                page.value(before.column_type(), rows.row(i)),
-            )
-        } by {
-            let next = i - start;
-            positions_are_apart(rows.positions@, start as int, i);
-            positions_are_apart(rows.positions@, i, start + count - 1);
-            assert(picked[next] == rows.positions[i]);
-            assert(rows.row(i) == page.done() + (picked[next] - picked[0]));
-        }
+        picked_rows_are_selected(*writer, before, *open, page, rows, start as int, picked@);
     }
     Ok(start + count)
 }
