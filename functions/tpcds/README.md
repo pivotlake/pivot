@@ -40,7 +40,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.53 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.89 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
-| `best_and_worst_items` | q44 | 2.23 s | 0.55 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
+| `best_and_worst_items` | q44 | 2.23 s | 0.515 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 1.04 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.56 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
@@ -49,12 +49,12 @@ query as it is, with its literals as arguments, and returns its answer.
 | `bulk_shoppers` | q34 | 0.55 s | 0.28 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.49 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.25 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `big_spenders_on_a_color` | q24 | 2.52 s | 1.30 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
+| `big_spenders_on_a_color` | q24 | 2.52 s | 1.20 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.79 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.74 s) |
-| `store_item_averages_by_shopper` | q07 | 0.41 s | 0.32 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
-| `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.18 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
-| `store_item_averages_by_state` | q27 | 0.33 s | 0.22 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
-| `customers_returning_most_to_stores` | q01 | 0.29 s | 0.10 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
+| `store_item_averages_by_shopper` | q07 | 0.41 s | 0.255 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
+| `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
+| `store_item_averages_by_state` | q27 | 0.33 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
+| `customers_returning_most_to_stores` | q01 | 0.29 s | 0.094 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
 | `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.36 s | the same row; also for other arguments (0.51 s → 0.33 s) |
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.35 s | the same row; also for other arguments |
 | `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |

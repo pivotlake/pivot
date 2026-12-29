@@ -1,5 +1,6 @@
-//! Reads the keys that a column of 32-bit integers has in a few rows of a range, from the pages
-//! of the column as they are stored.
+//! Reads the values that a column has in a few rows of a range, from the pages of the column
+//! as they are stored. The column has 32-bit integers, or decimals of at most 18 digits that
+//! the file stores as 32-bit integers. They are called keys here, as most of them are.
 //!
 //! Nothing is written for the rows in between. Whether they have a key is only counted, a run
 //! of levels at a time; the positions in the dictionary are stored in runs too, and those
@@ -11,15 +12,20 @@
 //! `read_keys_at_rows` returns `None` then.
 
 use super::page_column_rows::are_values_in_rows;
-use super::page_key_rows::{
-    a_number_is_its_key, a_page_has_the_value, a_position_is_the_key_of_its_entry, entry_key,
-    number_key, read_entry,
-};
+use super::page_key_rows::a_page_has_the_value;
 use super::page_levels::{LevelCursor, LevelPlace, level_says, values_before};
 use sql_semantics::examples::read_pages::columns::RowsToRead;
 use sql_semantics::examples::read_pages::open_page::joined_bytes_of;
+use sql_semantics::calculations::find_power_of_ten;
 use sql_semantics::pipeline::batch::ColumnValues;
+use sql_semantics::pipeline::bitmaps::ExBitmapBuilder;
+use sql_semantics::pipeline::bytes::{number_of, read_u32};
+use sql_semantics::pipeline::column_type::{has_digits, is_narrow_decimal};
 use sql_semantics::pipeline::column_value::value_or_null;
+use sql_semantics::pipeline::new_column::{
+    DecimalDigits, create_decimal_column, has_mark, most_digits, values_or_nulls,
+};
+use sql_semantics::pipeline::stored_integer::stored_value;
 use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::pipeline::ring_memory::{
@@ -33,8 +39,8 @@ use sql_semantics::scan::decoding::runs::{Run, RunReader, are_next_numbers, next
 use sql_semantics::scan::decoding::varints::skip_bytes;
 use sql_semantics::scan::delta_encoding::numbers_from_differences;
 use sql_semantics::scan::page_encoding::{
-    ValueEncoding, count_values, encoded_value, page_levels, page_positions, split_page,
-    value_in_page,
+    ValueEncoding, bytes_at, count_values, encoded_value, page_levels, page_positions,
+    plain_value, split_page, value_in_page, value_of_32_bits, value_of_digits,
 };
 use sql_semantics::scan::scan_operators::RowsToDecode;
 use sql_semantics::scan::stored_pages::{
@@ -46,7 +52,7 @@ use sql_semantics::sql::value::Value;
 use arrow_array::ArrayRef;
 use bytes::Bytes;
 use dispatch::UnaryError;
-use dispatch::arrays::SlabColumn;
+use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use parquet_engine::{DecodeRange, PageBytes, PhysicalType, StoredColumn, StoredPage};
 use planner::types::Type;
 use std::sync::Arc;
@@ -407,30 +413,173 @@ fn find_values_of_rows(
     Ok((cursor.place(), cursor.count_rows(), new_values))
 }
 
-/// A column with the key of the dictionary entry at the place `number_of_row` says, for each
-/// row for which `value_of_row` is not `u32::MAX`, and no key for the others.
-fn create_column_of_entries(
-    allocator: &mut SlabAllocator,
+/// Whether the values of a column of this type are read here, if the file stores them as
+/// 32-bit integers.
+pub open spec fn is_read_at_rows(column_type: Type) -> bool {
+    column_type is Int32 || is_narrow_decimal(column_type)
+}
+
+pub fn can_read_at_rows(column_type: &Type) -> (can_read: bool)
+    ensures
+        can_read == is_read_at_rows(*column_type),
+{
+    match column_type {
+        Type::Int32 => true,
+        Type::Decimal { precision, .. } => *precision <= 18,
+        _ => false,
+    }
+}
+
+/// The 32 bits that the entry at `place` of a dictionary has.
+spec fn entry_bits(dictionary: Seq<u8>, place: int) -> u32 {
+    number_of(dictionary.subrange(place * 4, place * 4 + 4)) as u32
+}
+
+/// Whether `bits` are what a row has: the 32 bits that `stored` has for each row for which
+/// `value_of_row` is not `u32::MAX`.
+spec fn are_bits_of_rows(value_of_row: Seq<u32>, bits: Seq<u32>, stored: spec_fn(int) -> u32) -> bool {
+    &&& bits.len() == value_of_row.len()
+    &&& forall|k: int|
+        0 <= k < value_of_row.len() && value_of_row[k] != u32::MAX ==> #[trigger] bits[k] == stored(
+            k,
+        )
+}
+
+/// Reads the entry of the dictionary at the place `number_of_row` says, for each row for which
+/// `value_of_row` is not `u32::MAX`.
+fn read_entries(
     dictionary: &[u8],
     value_of_row: &[u32],
     number_of_row: &[u32],
-) -> (result: Result<ArrayRef, UnaryError>)
+    bits_of_row: &mut [u32],
+)
     requires
-        value_of_row.len() == number_of_row.len() <= MAX_NEW_ROWS,
+        value_of_row.len() == number_of_row.len() == old(bits_of_row).len(),
         forall|k: int|
             0 <= k < value_of_row.len() && value_of_row[k] != u32::MAX ==> (
             #[trigger] number_of_row[k]) < dictionary.len() / 4,
     ensures
+        are_bits_of_rows(
+            value_of_row@,
+            final(bits_of_row)@,
+            |k: int| entry_bits(dictionary@, number_of_row[k] as int),
+        ),
+{
+    let row_count = value_of_row.len();
+    let ghost stored = |k: int| entry_bits(dictionary@, number_of_row[k] as int);
+    let mut k: usize = 0;
+    while k < row_count
+        invariant
+            k <= row_count == value_of_row.len() == number_of_row.len() == bits_of_row.len(),
+            stored == |k: int| entry_bits(dictionary@, number_of_row[k] as int),
+            forall|k: int|
+                0 <= k < value_of_row.len() && value_of_row[k] != u32::MAX ==> (
+                #[trigger] number_of_row[k]) < dictionary.len() / 4,
+            forall|j: int|
+                0 <= j < k && value_of_row[j] != u32::MAX ==> #[trigger] bits_of_row[j] == stored(j),
+        decreases row_count - k,
+    {
+        let ghost earlier = bits_of_row@;
+        if value_of_row[k] != u32::MAX {
+            let place = number_of_row[k] as usize;
+            bits_of_row[k] = read_u32(dictionary, place * 4);
+        }
+        proof {
+            assert forall|j: int| 0 <= j < k + 1 && value_of_row[j] != u32::MAX implies
+                #[trigger] bits_of_row[j] == stored(j) by {
+                if j < k {
+                    assert(bits_of_row[j] == earlier[j]);
+                }
+            }
+        }
+        k += 1;
+    }
+}
+
+/// Reads the 32 bits of the number at the place `start + value_of_row`, for each row for which
+/// `value_of_row` is not `u32::MAX`. Fails if there is no number at such a place.
+fn read_low_bits(numbers: &[u64], start: usize, value_of_row: &[u32], bits_of_row: &mut [u32]) -> (result:
+    Result<(), UnaryError>)
+    requires
+        value_of_row.len() == old(bits_of_row).len(),
+    ensures
+        final(bits_of_row).len() == value_of_row.len(),
+        result is Ok ==> {
+            &&& forall|k: int|
+                0 <= k < value_of_row.len() && #[trigger] value_of_row[k] != u32::MAX ==> start
+                    + value_of_row[k] < numbers.len()
+            &&& are_bits_of_rows(
+                value_of_row@,
+                final(bits_of_row)@,
+                |k: int| numbers[start + value_of_row[k]] as u32,
+            )
+        },
+{
+    let row_count = value_of_row.len();
+    let ghost stored = |k: int| numbers[start + value_of_row[k]] as u32;
+    let mut k: usize = 0;
+    while k < row_count
+        invariant
+            k <= row_count == value_of_row.len() == bits_of_row.len(),
+            stored == |k: int| numbers[start + value_of_row[k]] as u32,
+            forall|j: int|
+                0 <= j < k && #[trigger] value_of_row[j] != u32::MAX ==> start + value_of_row[j]
+                    < numbers.len(),
+            forall|j: int|
+                0 <= j < k && value_of_row[j] != u32::MAX ==> #[trigger] bits_of_row[j] == stored(j),
+        decreases row_count - k,
+    {
+        let ghost earlier = bits_of_row@;
+        if value_of_row[k] != u32::MAX {
+            let value = value_of_row[k] as usize;
+            if start >= numbers.len() || value >= numbers.len() - start {
+                return Err(create_error("a page has less values than rows"));
+            }
+            bits_of_row[k] = numbers[start + value] as u32;
+        }
+        proof {
+            assert forall|j: int| 0 <= j < k + 1 && value_of_row[j] != u32::MAX implies
+                #[trigger] bits_of_row[j] == stored(j) by {
+                if j < k {
+                    assert(bits_of_row[j] == earlier[j]);
+                }
+            }
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+/// Whether `values` are what rows have whose values are stored as `bits_of_row`, where they
+/// have one: no value for a row for which `value_of_row` is `u32::MAX`.
+spec fn are_values_of_bits(
+    values: Seq<Value>,
+    column_type: Type,
+    value_of_row: Seq<u32>,
+    bits_of_row: Seq<u32>,
+) -> bool {
+    &&& values.len() == value_of_row.len()
+    &&& forall|k: int|
+        0 <= k < value_of_row.len() ==> Some(#[trigger] values[k]) == if value_of_row[k]
+            == u32::MAX {
+            Some(Value::Null)
+        } else {
+            value_of_32_bits(bits_of_row[k], column_type)
+        }
+}
+
+/// A column of 32-bit integers with the values that are stored as `bits_of_row`.
+fn create_column_of_integers(
+    allocator: &mut SlabAllocator,
+    value_of_row: &[u32],
+    bits_of_row: &[u32],
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        value_of_row.len() == bits_of_row.len() <= MAX_NEW_ROWS,
+    ensures
         result matches Ok(column) ==> {
             &&& column.column_type() == Type::Int32
-            &&& column.values().len() == value_of_row.len()
-            &&& forall|k: int|
-                0 <= k < value_of_row.len() ==> #[trigger] column.values()[k] == if value_of_row[k]
-                    == u32::MAX {
-                    Value::Null
-                } else {
-                    Value::Integer(entry_key(dictionary@, number_of_row[k] as int))
-                }
+            &&& are_values_of_bits(column.values(), Type::Int32, value_of_row@, bits_of_row@)
         },
 {
     let row_count = value_of_row.len();
@@ -438,18 +587,15 @@ fn create_column_of_entries(
     let mut k: usize = 0;
     while k < row_count
         invariant
-            k <= row_count == value_of_row.len() == number_of_row.len(),
+            k <= row_count == value_of_row.len() == bits_of_row.len(),
             builder@.len() == k,
             builder.capacity() == row_count,
             builder.column_type() == Type::Int32,
-            forall|k: int|
-                0 <= k < value_of_row.len() && value_of_row[k] != u32::MAX ==> (
-                #[trigger] number_of_row[k]) < dictionary.len() / 4,
             forall|j: int|
-                0 <= j < k ==> #[trigger] builder@[j] == if value_of_row[j] == u32::MAX {
-                    Value::Null
+                0 <= j < k ==> Some(#[trigger] builder@[j]) == if value_of_row[j] == u32::MAX {
+                    Some(Value::Null)
                 } else {
-                    Value::Integer(entry_key(dictionary@, number_of_row[j] as int))
+                    value_of_32_bits(bits_of_row[j], Type::Int32)
                 },
         decreases row_count - k,
     {
@@ -457,15 +603,15 @@ fn create_column_of_entries(
         let key = if value_of_row[k] == u32::MAX {
             None
         } else {
-            Some(read_entry(dictionary, number_of_row[k] as usize))
+            Some(bits_of_row[k] as i32)
         };
         builder.push(allocator, key)?;
         proof {
-            assert forall|j: int| 0 <= j < k + 1 implies #[trigger] builder@[j] == if value_of_row[j]
-                == u32::MAX {
-                Value::Null
+            assert forall|j: int| 0 <= j < k + 1 implies Some(#[trigger] builder@[j])
+                == if value_of_row[j] == u32::MAX {
+                Some(Value::Null)
             } else {
-                Value::Integer(entry_key(dictionary@, number_of_row[j] as int))
+                value_of_32_bits(bits_of_row[j], Type::Int32)
             } by {
                 if j < k {
                     assert(builder@[j] == earlier[j]);
@@ -479,81 +625,120 @@ fn create_column_of_entries(
     Ok(builder.finish())
 }
 
-/// A column with the key that the number at the place `start + value_of_row` is, for each row
-/// for which `value_of_row` is not `u32::MAX`, and no key for the others. Fails if there is no
-/// number at such a place.
-fn create_column_of_numbers(
+/// A column of decimals with the digits that are stored as `bits_of_row`. Fails if a row has
+/// more digits than the column can have.
+fn create_column_of_decimals(
     allocator: &mut SlabAllocator,
-    numbers: &[u64],
-    start: usize,
+    column_type: &Type,
     value_of_row: &[u32],
+    bits_of_row: &[u32],
 ) -> (result: Result<ArrayRef, UnaryError>)
     requires
-        value_of_row.len() <= MAX_NEW_ROWS,
+        is_narrow_decimal(*column_type),
+        value_of_row.len() == bits_of_row.len() <= MAX_NEW_ROWS,
     ensures
         result matches Ok(column) ==> {
-            &&& column.column_type() == Type::Int32
-            &&& column.values().len() == value_of_row.len()
-            &&& forall|k: int|
-                0 <= k < value_of_row.len() && #[trigger] value_of_row[k] != u32::MAX ==> start
-                    + value_of_row[k] < numbers.len()
-            &&& forall|k: int|
-                0 <= k < value_of_row.len() ==> #[trigger] column.values()[k] == if value_of_row[k]
-                    == u32::MAX {
-                    Value::Null
-                } else {
-                    Value::Integer(number_key(numbers[start + value_of_row[k]]))
-                }
+            &&& column.column_type() == *column_type
+            &&& are_values_of_bits(column.values(), *column_type, value_of_row@, bits_of_row@)
         },
 {
+    let Type::Decimal { precision, .. } = column_type else {
+        return Err(create_error("a column of decimals has another type"));
+    };
+    let ghost digit_count = *precision as nat;
+    let limit = find_power_of_ten(*precision as u32) as i64;
     let row_count = value_of_row.len();
-    let mut builder = ColumnBuilder::<i32>::new(allocator, row_count);
+    let mut digits = create_slab_column::<i64>(allocator, row_count)?;
+    let mut marks = BitmapBuilder::with_capacity(allocator, row_count);
     let mut k: usize = 0;
     while k < row_count
         invariant
-            k <= row_count == value_of_row.len(),
-            builder@.len() == k,
-            builder.capacity() == row_count,
-            builder.column_type() == Type::Int32,
+            k <= row_count == value_of_row.len() == bits_of_row.len(),
+            limit == vstd::arithmetic::power::pow(10, digit_count),
+            0 < limit,
+            digits.values().len() == k,
+            digits.capacity() == row_count,
+            marks.values().len() == k,
+            marks.capacity() == row_count,
+            forall|j: int| 0 <= j < k ==> #[trigger] marks.values()[j] == (value_of_row[j] != u32::MAX),
             forall|j: int|
-                0 <= j < k && #[trigger] value_of_row[j] != u32::MAX ==> start + value_of_row[j]
-                    < numbers.len(),
-            forall|j: int|
-                0 <= j < k ==> #[trigger] builder@[j] == if value_of_row[j] == u32::MAX {
-                    Value::Null
-                } else {
-                    Value::Integer(number_key(numbers[start + value_of_row[j]]))
+                0 <= j < k && value_of_row[j] != u32::MAX ==> {
+                    &&& #[trigger] digits.values()[j] == bits_of_row[j] as i32 as i64
+                    &&& has_digits(digits.values()[j] as int, digit_count)
                 },
         decreases row_count - k,
     {
-        let ghost earlier = builder@;
-        let key = if value_of_row[k] == u32::MAX {
-            None
+        let ghost earlier_digits = digits.values();
+        let ghost earlier_marks = marks.values();
+        if value_of_row[k] == u32::MAX {
+            digits.push(0);
+            marks.append_run(false, 1);
         } else {
-            let value = value_of_row[k] as usize;
-            if start >= numbers.len() || value >= numbers.len() - start {
-                return Err(create_error("a page has less values than rows"));
+            let number = bits_of_row[k] as i32 as i64;
+            if number <= -limit || number >= limit {
+                return Err(create_error("a decimal has more digits than its column can have"));
             }
-            Some(numbers[start + value] as u32 as i32)
-        };
-        builder.push(allocator, key)?;
+            digits.push(number);
+            marks.append_run(true, 1);
+        }
         proof {
-            assert forall|j: int| 0 <= j < k + 1 implies #[trigger] builder@[j] == if value_of_row[j]
-                == u32::MAX {
-                Value::Null
-            } else {
-                Value::Integer(number_key(numbers[start + value_of_row[j]]))
+            assert forall|j: int| 0 <= j < k + 1 implies #[trigger] marks.values()[j] == (
+            value_of_row[j] != u32::MAX) by {
+                if j < k {
+                    assert(marks.values()[j] == earlier_marks[j]);
+                }
+            }
+            assert forall|j: int| 0 <= j < k + 1 && value_of_row[j] != u32::MAX implies {
+                &&& #[trigger] digits.values()[j] == bits_of_row[j] as i32 as i64
+                &&& has_digits(digits.values()[j] as int, digit_count)
             } by {
                 if j < k {
-                    assert(builder@[j] == earlier[j]);
-                } else {
-                    assert(builder@[j] == value_or_null(key));
+                    assert(digits.values()[j] == earlier_digits[j]);
                 }
             }
         }
         k += 1;
     }
-    Ok(builder.finish())
+    let ghost all_digits = digits.values();
+    let ghost all_marks = marks.values();
+    let column = create_decimal_column(digits, Some(marks), column_type)?;
+    proof {
+        assert forall|k: int| 0 <= k < value_of_row.len() implies Some(#[trigger] column.values()[k])
+            == if value_of_row[k] == u32::MAX {
+            Some(Value::Null)
+        } else {
+            value_of_32_bits(bits_of_row[k], *column_type)
+        } by {
+            assert(all_marks[k] == (value_of_row[k] != u32::MAX));
+            if value_of_row[k] != u32::MAX {
+                assert(all_digits[k] == bits_of_row[k] as i32 as i64);
+                assert(has_digits(all_digits[k] as int, digit_count));
+            }
+        }
+    }
+    Ok(column)
+}
+
+/// A column of type `column_type` with the values that are stored as `bits_of_row`.
+fn create_column_of_bits(
+    allocator: &mut SlabAllocator,
+    column_type: &Type,
+    value_of_row: &[u32],
+    bits_of_row: &[u32],
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        is_read_at_rows(*column_type),
+        value_of_row.len() == bits_of_row.len() <= MAX_NEW_ROWS,
+    ensures
+        result matches Ok(column) ==> {
+            &&& column.column_type() == *column_type
+            &&& are_values_of_bits(column.values(), *column_type, value_of_row@, bits_of_row@)
+        },
+{
+    match column_type {
+        Type::Int32 => create_column_of_integers(allocator, value_of_row, bits_of_row),
+        _ => create_column_of_decimals(allocator, column_type, value_of_row, bits_of_row),
+    }
 }
 
 /// What a page has in a row follows from the level of the row: no value, or the one of its
@@ -563,19 +748,20 @@ proof fn a_row_has_what_its_level_says(
     max_level: nat,
     row: nat,
     encoding: ValueEncoding,
+    column_type: Type,
 )
     requires
         split_page(page, max_level) is Some,
         level_says(split_page(page, max_level)->Some_0.0, max_level, row) is Some,
     ensures
-        value_in_page(page, max_level, row, encoding, PhysicalType::Int32, Type::Int32) == {
+        value_in_page(page, max_level, row, encoding, PhysicalType::Int32, column_type) == {
             let (level_bytes, value_bytes) = split_page(page, max_level)->Some_0;
             if level_says(level_bytes, max_level, row)->Some_0 {
                 encoded_value(
                     value_bytes,
                     encoding,
                     PhysicalType::Int32,
-                    Type::Int32,
+                    column_type,
                     values_before(level_bytes, max_level, row),
                 )
             } else {
@@ -586,8 +772,8 @@ proof fn a_row_has_what_its_level_says(
     hide(encoded_value);
 }
 
-/// A row of a page with positions in a dictionary has the key of the entry whose place was
-/// read for it, or no key.
+/// A row of a page with positions in a dictionary has the value that the entry is whose place
+/// was read for it, or no value.
 proof fn a_row_has_its_entry(
     page: Seq<u8>,
     max_level: nat,
@@ -597,6 +783,7 @@ proof fn a_row_has_its_entry(
     value_count: int,
     value: u32,
     number: u32,
+    column_type: Type,
 )
     requires
         split_page(page, max_level) matches Some((level_bytes, value_bytes)) && {
@@ -617,28 +804,35 @@ proof fn a_row_has_its_entry(
             row,
             ValueEncoding::Dictionary(dictionary),
             PhysicalType::Int32,
-            Type::Int32,
-        ) == Some(
-            if value == u32::MAX {
-                Value::Null
-            } else {
-                Value::Integer(entry_key(dictionary, number as int))
-            },
-        ),
+            column_type,
+        ) == if value == u32::MAX {
+            Some(Value::Null)
+        } else {
+            value_of_32_bits(entry_bits(dictionary, number as int), column_type)
+        },
 {
     hide(value_in_page);
-    hide(encoded_value);
     let (level_bytes, value_bytes) = split_page(page, max_level)->Some_0;
-    a_row_has_what_its_level_says(page, max_level, row, ValueEncoding::Dictionary(dictionary));
+    a_row_has_what_its_level_says(
+        page,
+        max_level,
+        row,
+        ValueEncoding::Dictionary(dictionary),
+        column_type,
+    );
     if value != u32::MAX {
         let earlier = values_before(level_bytes, max_level, row);
         let places = page_positions(value_bytes);
         assert(places.skip(values_done)[value as int] == places[earlier as int]);
-        a_position_is_the_key_of_its_entry(value_bytes, dictionary, earlier);
+        let place = places[earlier as int];
+        assert(bytes_at(dictionary, 4, place) == Some(
+            dictionary.subrange(place as int * 4, place as int * 4 + 4),
+        ));
     }
 }
 
-/// A row of a page with differences has the key that the number at its place is, or no key.
+/// A row of a page with differences has the value that the number at its place is, or no
+/// value.
 proof fn a_row_has_its_number(
     page: Seq<u8>,
     max_level: nat,
@@ -646,6 +840,7 @@ proof fn a_row_has_its_number(
     numbers: Seq<u64>,
     values_done: int,
     value: u32,
+    column_type: Type,
 )
     requires
         split_page(page, max_level) matches Some((level_bytes, value_bytes)) && {
@@ -661,23 +856,21 @@ proof fn a_row_has_its_number(
             row,
             ValueEncoding::DeltaBinaryPacked,
             PhysicalType::Int32,
-            Type::Int32,
-        ) == Some(
-            if value == u32::MAX {
-                Value::Null
-            } else {
-                Value::Integer(number_key(numbers[values_done + value]))
-            },
-        ),
+            column_type,
+        ) == if value == u32::MAX {
+            Some(Value::Null)
+        } else {
+            value_of_32_bits(numbers[values_done + value] as u32, column_type)
+        },
 {
     hide(value_in_page);
-    hide(encoded_value);
-    let (level_bytes, value_bytes) = split_page(page, max_level)->Some_0;
-    a_row_has_what_its_level_says(page, max_level, row, ValueEncoding::DeltaBinaryPacked);
-    if value != u32::MAX {
-        let earlier = values_before(level_bytes, max_level, row);
-        a_number_is_its_key(value_bytes, numbers, earlier);
-    }
+    a_row_has_what_its_level_says(
+        page,
+        max_level,
+        row,
+        ValueEncoding::DeltaBinaryPacked,
+        column_type,
+    );
 }
 
 /// How a page that is being read has its keys.
@@ -688,8 +881,8 @@ enum SparseValues {
     Numbers(SlabColumn<u64>),
 }
 
-/// A page of a column of 32-bit keys of which some rows are read. The next range often has
-/// rows after those that were read.
+/// A page of a column of which some rows are read. The next range often has rows after those
+/// that were read.
 struct OpenSparsePage {
     page: Arc<StoredPage>,
     row_count: usize,
@@ -755,15 +948,15 @@ impl OpenSparsePage {
         }
     }
 
-    /// The value of the page's row at `row`.
-    spec fn value(&self, row: int) -> Option<Value> {
+    /// The value of the page's row at `row`, for a column of type `column_type`.
+    spec fn value(&self, row: int, column_type: Type) -> Option<Value> {
         value_in_page(
             buffer_bytes(self.bytes),
             self.max_level as nat,
             row as nat,
             self.encoding(),
             PhysicalType::Int32,
-            Type::Int32,
+            column_type,
         )
     }
 
@@ -777,7 +970,7 @@ impl OpenSparsePage {
         &&& self.encoding() == other.encoding()
     }
 
-    /// Whether this is the page at `i` of a column of 32-bit integers.
+    /// Whether this is the page at `i` of a column that the file stores as 32-bit integers.
     spec fn is_page_at(&self, stored: StoredColumn<'_>, i: int) -> bool {
         &&& self.is_valid()
         &&& *self.page == *stored.pages()[i]
@@ -859,11 +1052,12 @@ impl OpenSparsePage {
         )
     }
 
-    /// Reads the keys of the rows at `positions` of the row group, which ascend. They are
-    /// among the `count` rows from the one at `first` of the row group on, which is the row at
-    /// `base` of the page. `dictionary` has the bytes of the dictionary, if the page has
-    /// positions in one.
-    fn read_keys_at(
+    /// Reads what the rows at `positions` of the row group have, which ascend: for each, into
+    /// `value_of_row` whether it has a value (`u32::MAX` if not), and into `bits_of_row` the 32
+    /// bits that its value is stored as. The rows are among the `count` rows from the one at
+    /// `first` of the row group on, which is the row at `base` of the page. `dictionary` has
+    /// the bytes of the dictionary, if the page has positions in one.
+    fn read_bits_at(
         &mut self,
         allocator: &mut SlabAllocator,
         base: usize,
@@ -871,26 +1065,37 @@ impl OpenSparsePage {
         count: usize,
         positions: &[u32],
         dictionary: &[u8],
-    ) -> (result: Result<ArrayRef, UnaryError>)
+        value_of_row: &mut [u32],
+        bits_of_row: &mut [u32],
+        column_type: Ghost<Type>,
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_valid(),
             old(self).row <= base,
             base + count <= old(self).row_count,
             0 < positions.len() <= MAX_NEW_ROWS,
+            old(value_of_row).len() == positions.len(),
+            old(bits_of_row).len() == positions.len(),
             forall|k: int|
                 0 <= k < positions.len() ==> first <= #[trigger] positions[k] < first + count,
             forall|j: int, k: int|
                 0 <= j < k < positions.len() ==> #[trigger] positions[j] < #[trigger] positions[k],
             old(self).values is Positions ==> dictionary@ == old(self).dictionary@,
         ensures
-            result matches Ok(values) ==> {
+            result is Ok ==> {
+                &&& final(value_of_row).len() == positions.len()
+                &&& final(bits_of_row).len() == positions.len()
                 &&& final(self).is_valid()
                 &&& final(self).has_same_page(*old(self))
-                &&& values.column_type() == Type::Int32
-                &&& values.values().len() == positions.len()
                 &&& forall|k: int|
-                    0 <= k < positions.len() ==> old(self).value(base + (positions[k] - first))
-                        == Some(#[trigger] values.values()[k])
+                    0 <= k < positions.len() ==> #[trigger] old(self).value(
+                        base + (positions[k] - first),
+                        column_type@,
+                    ) == if final(value_of_row)[k] == u32::MAX {
+                        Some(Value::Null)
+                    } else {
+                        value_of_32_bits(final(bits_of_row)[k], column_type@)
+                    }
             },
     {
         hide(value_in_page);
@@ -901,8 +1106,6 @@ impl OpenSparsePage {
         let start = self.values_done;
         let ghost done = start as int;
         let row_count = positions.len();
-        let mut values_column = create_slab_column::<u32>(allocator, row_count)?;
-        let value_of_row = values_column.spare_mut(row_count);
         let page: &[u8] = &self.bytes;
         let parts = find_page_parts(page, self.max_level)?;
         let (place, row, values_done) = find_values_of_rows(
@@ -921,7 +1124,7 @@ impl OpenSparsePage {
         if value_count > u32::MAX as usize {
             return Err(create_error("a page has more values than can be counted"));
         }
-        let column = match &mut self.values {
+        match &mut self.values {
             SparseValues::Positions(reader) => {
                 let mut numbers_column = create_slab_column::<u32>(allocator, row_count)?;
                 let number_of_row = numbers_column.spare_mut(row_count);
@@ -935,18 +1138,18 @@ impl OpenSparsePage {
                     number_of_row,
                     limit,
                 )?;
-                let column = create_column_of_entries(
-                    allocator,
-                    dictionary,
-                    value_of_row,
-                    number_of_row,
-                )?;
+                read_entries(dictionary, value_of_row, number_of_row, bits_of_row);
                 proof {
                     assert(page_positions(parts.values@).skip(done).skip(value_count as int)
                         =~= page_positions(parts.values@).skip(values_done as int));
-                    assert forall|k: int| 0 <= k < positions.len() implies before.value(
+                    assert forall|k: int| 0 <= k < positions.len() implies #[trigger] before.value(
                         base + (positions[k] - first),
-                    ) == Some(#[trigger] column.values()[k]) by {
+                        column_type@,
+                    ) == if value_of_row[k] == u32::MAX {
+                        Some(Value::Null)
+                    } else {
+                        value_of_32_bits(bits_of_row[k], column_type@)
+                    } by {
                         assert(is_number_of_row(
                             places,
                             value_count as int,
@@ -963,18 +1166,33 @@ impl OpenSparsePage {
                             value_count as int,
                             value_of_row[k],
                             number_of_row[k],
+                            column_type@,
                         );
+                        if value_of_row[k] != u32::MAX {
+                            assert(bits_of_row[k] == entry_bits(
+                                dictionary@,
+                                number_of_row[k] as int,
+                            ));
+                        }
                     }
                 }
-                column
             },
             SparseValues::Numbers(numbers) => {
                 let all = numbers.as_slice();
-                let column = create_column_of_numbers(allocator, all, start, value_of_row)?;
+                read_low_bits(all, start, value_of_row, bits_of_row)?;
                 proof {
-                    assert forall|k: int| 0 <= k < positions.len() implies before.value(
+                    assert forall|k: int| 0 <= k < positions.len() implies #[trigger] before.value(
                         base + (positions[k] - first),
-                    ) == Some(#[trigger] column.values()[k]) by {
+                        column_type@,
+                    ) == if value_of_row[k] == u32::MAX {
+                        Some(Value::Null)
+                    } else {
+                        value_of_32_bits(bits_of_row[k], column_type@)
+                    } by {
+                        if value_of_row[k] != u32::MAX {
+                            assert(start + value_of_row[k] < all.len());
+                            assert(bits_of_row[k] == all[start + value_of_row[k]] as u32);
+                        }
                         a_row_has_its_number(
                             page_bytes,
                             max_level,
@@ -982,16 +1200,16 @@ impl OpenSparsePage {
                             all@,
                             done,
                             value_of_row[k],
+                            column_type@,
                         );
                     }
                 }
-                column
             },
-        };
+        }
         self.place = place;
         self.row = row;
         self.values_done = values_done;
-        Ok(column)
+        Ok(())
     }
 }
 
@@ -1010,10 +1228,9 @@ proof fn a_row_has_the_value_of_its_page(
         0 <= row < stored.pages()[i].row_count(),
         open.is_page_at(stored, i),
         has_values_of(stored, range, column),
-        type_in_range(range, column) == Type::Int32,
         stored.pages()[i].first_row() + row < range.request().row_group_rows().len(),
     ensures
-        open.value(row) matches Some(value) ==> value_in_table(
+        open.value(row, type_in_range(range, column)) matches Some(value) ==> value_in_table(
             range,
             column,
             stored.pages()[i].first_row() + row,
@@ -1021,12 +1238,13 @@ proof fn a_row_has_the_value_of_its_page(
 {
     hide(value_in_page);
     let position = stored.pages()[i].first_row() + row;
+    let column_type = type_in_range(range, column);
     assert(has_position(*stored.pages()[i], position));
     a_page_has_the_value(stored, i, position);
     assert(encoded_page(stored.pages()[i].bytes(), stored.dictionary_page()) == Some(
         (buffer_bytes(open.bytes), open.encoding()),
     ));
-    assert(stored_at(stored, Type::Int32, position) == open.value(row));
+    assert(stored_at(stored, column_type, position) == open.value(row, column_type));
 }
 
 /// Whether each of `kept` is valid.
@@ -1034,7 +1252,7 @@ pub open spec fn are_all_kept(kept: Seq<KeptSparseKeys>) -> bool {
     forall|column: int| 0 <= column < kept.len() ==> (#[trigger] kept[column]).is_valid()
 }
 
-/// What a selector keeps between ranges of a column of which it reads the keys of some rows.
+/// What a selector keeps between ranges of a column of which it reads some rows.
 pub struct KeptSparseKeys {
     open: Option<OpenSparsePage>,
     /// The dictionary that the open page has positions in, if it has.
@@ -1163,33 +1381,43 @@ fn go_to_page(
     Ok(Some((Ghost(i as int), base)))
 }
 
-/// Reads the keys of the rows at `positions` from the open page, whose row at `base` is the
-/// one at `first` of its row group, and which has the `count - 1` rows after it.
-fn read_keys_of_open_page(
+/// Reads what the rows at `positions` have from the open page, whose row at `base` is the one
+/// at `first` of its row group, and which has the `count - 1` rows after it.
+fn read_bits_of_open_page(
     kept: &mut KeptSparseKeys,
     allocator: &mut SlabAllocator,
     base: usize,
     first: usize,
     count: usize,
     positions: &[u32],
-) -> (result: Result<ArrayRef, UnaryError>)
+    value_of_row: &mut [u32],
+    bits_of_row: &mut [u32],
+    column_type: Ghost<Type>,
+) -> (result: Result<(), UnaryError>)
     requires
         old(kept).is_valid(),
         old(kept).open matches Some(open) && open.row <= base && base + count <= open.row_count,
         0 < positions.len() <= MAX_NEW_ROWS,
+        old(value_of_row).len() == positions.len(),
+        old(bits_of_row).len() == positions.len(),
         forall|k: int| 0 <= k < positions.len() ==> first <= #[trigger] positions[k] < first + count,
         forall|j: int, k: int|
             0 <= j < k < positions.len() ==> #[trigger] positions[j] < #[trigger] positions[k],
     ensures
-        result matches Ok(values) ==> {
+        result is Ok ==> {
             let open = old(kept).open->Some_0;
+            &&& final(value_of_row).len() == positions.len()
+            &&& final(bits_of_row).len() == positions.len()
             &&& final(kept).is_valid()
-            &&& values.column_type() == Type::Int32
-            &&& values.values().len() == positions.len()
             &&& forall|k: int|
-                0 <= k < positions.len() ==> open.value(base + (positions[k] - first)) == Some(
-                    #[trigger] values.values()[k],
-                )
+                0 <= k < positions.len() ==> #[trigger] open.value(
+                    base + (positions[k] - first),
+                    column_type@,
+                ) == if final(value_of_row)[k] == u32::MAX {
+                    Some(Value::Null)
+                } else {
+                    value_of_32_bits(final(bits_of_row)[k], column_type@)
+                }
         },
 {
     hide(value_in_page);
@@ -1206,21 +1434,42 @@ fn read_keys_of_open_page(
             return Err(create_error("the dictionary of a page is missing"));
         };
         let entries: &[u8] = dictionary;
-        open.read_keys_at(allocator, base, first, count, positions, entries)
+        open.read_bits_at(
+            allocator,
+            base,
+            first,
+            count,
+            positions,
+            entries,
+            value_of_row,
+            bits_of_row,
+            column_type,
+        )
     } else {
         let no_entries: [u8; 0] = [];
-        open.read_keys_at(allocator, base, first, count, positions, &no_entries)
+        open.read_bits_at(
+            allocator,
+            base,
+            first,
+            count,
+            positions,
+            &no_entries,
+            value_of_row,
+            bits_of_row,
+            column_type,
+        )
     }
 }
 
-/// Reads the keys that `column` of `range` has in the rows at `positions`: positions in the row
-/// group, which ascend and are among the `count` rows of the range from `first` on. `None` if
-/// the column is not stored in a way that is read here.
+/// Reads the values that `column` of `range` has in the rows at `positions`: positions in the
+/// row group, which ascend and are among the `count` rows of the range from `first` on. `None`
+/// if the column is not stored in a way that is read here.
 pub fn read_keys_at_rows(
     kept: &mut KeptSparseKeys,
     allocator: &mut SlabAllocator,
     range: &DecodeRange,
     column: usize,
+    column_type: &Type,
     first: usize,
     count: usize,
     positions: &[u32],
@@ -1228,7 +1477,8 @@ pub fn read_keys_at_rows(
     requires
         old(kept).is_valid(),
         column < range.request().columns.len(),
-        type_in_range(*range, column as int) == Type::Int32,
+        *column_type == type_in_range(*range, column as int),
+        is_read_at_rows(*column_type),
         first + count <= range.request().row_group_rows().len(),
         0 < count,
         0 < positions.len() <= MAX_NEW_ROWS,
@@ -1254,7 +1504,23 @@ pub fn read_keys_at_rows(
     };
     let ghost i = page_index@;
     let ghost before = kept.open->Some_0;
-    let values = read_keys_of_open_page(kept, allocator, base, first, count, positions)?;
+    let row_count = positions.len();
+    let mut values_column = create_slab_column::<u32>(allocator, row_count)?;
+    let value_of_row = values_column.spare_mut(row_count);
+    let mut bits_column = create_slab_column::<u32>(allocator, row_count)?;
+    let bits_of_row = bits_column.spare_mut(row_count);
+    read_bits_of_open_page(
+        kept,
+        allocator,
+        base,
+        first,
+        count,
+        positions,
+        value_of_row,
+        bits_of_row,
+        Ghost(*column_type),
+    )?;
+    let values = create_column_of_bits(allocator, column_type, value_of_row, bits_of_row)?;
     proof {
         let rows = RowsToRead::At(positions);
         assert forall|k: int| 0 <= k < rows.len() implies #[trigger] value_in_table(
@@ -1270,6 +1536,9 @@ pub fn read_keys_at_rows(
                 column as int,
                 base + (positions[k] - first),
             );
+            assert(before.value(base + (positions[k] - first), *column_type) == Some(
+                values.values()[k],
+            ));
         }
     }
     Ok(Some(values))

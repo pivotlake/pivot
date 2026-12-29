@@ -28,6 +28,23 @@
 //! smallest and largest value in the filter's column are outside the range of its keys is not
 //! read at all. A filter of the column that the table is stored by does that well, and does
 //! not have to come first for it.
+//!
+//! What a column costs depends on its place and on how the file stores it. A page is what one
+//! column has for one row group.
+//! - The first filter: a page with a dictionary costs a look at each run of its positions, and
+//!   a page that stores the differences between its values is decoded whole.
+//! - A later filter or a column that is only sent: a page without a row that is left is not
+//!   opened. In a page with one, everything before the last such row is still passed, because
+//!   runs have no index: one step for each run of levels and for each run of positions,
+//!   however few rows are read. A column whose values repeat over neighbouring rows has many
+//!   short runs and costs the most to pass; NULLs that are spread over the rows make as many
+//!   runs of levels.
+//! - A page that stores differences is decoded whole when its first row is read, as a value is
+//!   the sum of all differences before it: one row of it costs as much as all. The file
+//!   stores a column so that has too many distinct values for a dictionary.
+//! - This holds for columns of 32-bit integers and of decimals of at most 18 digits that the
+//!   file stores as 32-bit integers. Any other column is read by the reader of the spec
+//!   library, which first marks every row of the page that has a value.
 
 use super::kit_lost_rows::{has_all_but, sends_all_but};
 use super::kit_rows::sends_exactly;

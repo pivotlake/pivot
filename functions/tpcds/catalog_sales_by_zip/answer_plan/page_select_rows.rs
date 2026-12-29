@@ -9,6 +9,13 @@
 //! rows, the column of each later filter only at the rows that are left, and the columns to send
 //! only at the rows that passed every filter. NULL is not an allowed key.
 //!
+//! The column of the first filter is read from its pages as they are stored
+//! (`page_key_rows.rs`). So is a column that is read at some rows only, a later filter or a
+//! column to send, if it has 32-bit whole numbers, or decimals of at most 18 digits that the
+//! file stores as such (`page_sparse_keys.rs`). A column of another type, or one that is stored
+//! in a way that those do not read, is read with the reader of the spec library
+//! (`page_column_rows.rs`).
+//!
 //! `select_rows_after` is the chain. It sends exactly the rows of
 //! `project(filter(table, the keys are allowed), sent columns)`.
 //!
@@ -20,7 +27,9 @@ use super::page_column_rows::{
     are_in_row_group, are_values_in_rows, find_rows_of_range, read_column_rows,
 };
 use super::page_key_rows::{KeptKeys, find_rows_with_allowed_keys};
-use super::page_sparse_keys::{KeptSparseKeys, are_all_kept, read_keys_at_rows};
+use super::page_sparse_keys::{
+    KeptSparseKeys, are_all_kept, can_read_at_rows, read_keys_at_rows,
+};
 use super::page_ranges::{
     a_row_has_the_values_of_its_position, are_ranges_of, arrived_ranges_are_ranges_of,
     find_positions, has_positions_from, is_range_of, range_rows, read_ranges,
@@ -1010,8 +1019,9 @@ impl SelectorState {
 
 /// Reads the values that `column` of `range` has in the rows at `positions`: positions in the
 /// row group, which ascend and are among the `count` rows of the range from `first` on. A
-/// column of whole numbers is read from its pages as they are stored, where they are stored in
-/// a way that is read so; any other one with the reader that keeps `kept`.
+/// column of 32-bit whole numbers or of short decimals is read from its pages as they are
+/// stored, where they are stored in a way that is read so; any other one with the reader that
+/// keeps `kept`.
 fn read_values_at_rows(
     allocator: &mut SlabAllocator,
     kept: &mut KeptColumn,
@@ -1045,8 +1055,8 @@ fn read_values_at_rows(
         },
 {
     let at = RowsToRead::At(positions);
-    let from_pages = if matches!(column_type, Type::Int32) {
-        read_keys_at_rows(kept_keys, allocator, range, column, first, count, positions)?
+    let from_pages = if can_read_at_rows(column_type) {
+        read_keys_at_rows(kept_keys, allocator, range, column, column_type, first, count, positions)?
     } else {
         None
     };

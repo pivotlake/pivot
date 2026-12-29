@@ -2,7 +2,10 @@
 //! stored, without a column of all keys of the range.
 //!
 //! A page that has positions in a dictionary: whether a key is allowed is looked up once for
-//! each entry of the dictionary, and a row then only needs the flag of its entry. A page that
+//! each entry of the dictionary, and a key then only needs the flag of its entry. The positions
+//! are stored in runs, and a run that repeats one position needs the flag once, however many
+//! keys it has. Which rows the allowed keys are in is only counted from the marks of the rows
+//! afterwards, for those keys. A page that
 //! has the differences between its keys: the keys of the page are added up once, and tested
 //! where they are. A column that is stored in another way is left to the reader of the spec
 //! library: `find_rows_with_allowed_keys` returns `None` then.
@@ -21,9 +24,11 @@ use sql_semantics::scan::decoding::joined_buffers::join_buffers;
 use sql_semantics::scan::decoding::marks::{
     marks_count_values, read_marks, values_of_two_parts, zero_has_no_marks,
 };
-use sql_semantics::scan::decoding::packed_numbers::MAX_WIDTH;
+use sql_semantics::scan::decoding::packed_numbers::{MAX_WIDTH, unpack_numbers};
 use sql_semantics::scan::decoding::page_parts::{count_bits, find_page_parts};
-use sql_semantics::scan::decoding::runs::{RunReader, fill_places};
+use sql_semantics::scan::decoding::runs::{
+    Run, RunReader, are_next_numbers, fill_places, next_numbers_of_run,
+};
 use sql_semantics::scan::decoding::varints::skip_bytes;
 use sql_semantics::scan::delta_encoding::numbers_from_differences;
 use sql_semantics::scan::page_encoding::{
@@ -74,7 +79,7 @@ proof fn an_entry_is_its_key(dictionary: Seq<u8>, place: nat)
 }
 
 /// A page with positions in a dictionary has the key of an entry where it has its position.
-proof fn a_position_is_the_key_of_its_entry(value_bytes: Seq<u8>, dictionary: Seq<u8>, i: nat)
+pub proof fn a_position_is_the_key_of_its_entry(value_bytes: Seq<u8>, dictionary: Seq<u8>, i: nat)
     requires
         i < page_positions(value_bytes).len(),
         page_positions(value_bytes)[i as int] * 4 + 4 <= dictionary.len(),
@@ -93,7 +98,7 @@ proof fn a_position_is_the_key_of_its_entry(value_bytes: Seq<u8>, dictionary: Se
 }
 
 /// A page with differences has the keys that its numbers are.
-proof fn a_number_is_its_key(value_bytes: Seq<u8>, numbers: Seq<u64>, i: nat)
+pub proof fn a_number_is_its_key(value_bytes: Seq<u8>, numbers: Seq<u64>, i: nat)
     requires
         numbers_from_differences(value_bytes) matches Some((all, _)) && all == numbers,
         i < numbers.len(),
@@ -122,7 +127,7 @@ fn has_mark_at(marks: &[u8], bit: usize) -> (is_set: bool)
 
 /// The key of the entry at `place` of a dictionary.
 #[inline(always)]
-fn read_entry(dictionary: &[u8], place: usize) -> (key: i32)
+pub fn read_entry(dictionary: &[u8], place: usize) -> (key: i32)
     requires
         place * 4 + 4 <= dictionary.len(),
     ensures
@@ -300,6 +305,547 @@ proof fn set_bits_are_bounded(marks: Seq<u8>, first: int, count: nat)
     if count > 0 {
         set_bits_are_bounded(marks, first, (count - 1) as nat);
     }
+}
+
+/// Whether the row at `row` of a page has a key, where `marks` has a bit for each row if a key
+/// can be missing.
+spec fn has_key_at(marks: Seq<u8>, max_level: u16, row: int) -> bool {
+    max_level == 0 || is_bit_set(marks, row)
+}
+
+/// How many of the `count` rows from `first` on have a key.
+spec fn count_keys(marks: Seq<u8>, max_level: u16, first: int, count: int) -> int {
+    if max_level == 0 {
+        count
+    } else {
+        count_set_bits(marks, first, count as nat) as int
+    }
+}
+
+/// The bits of two parts that follow each other are counted together.
+proof fn set_bits_of_two_parts(marks: Seq<u8>, first: int, count: nat, more: nat)
+    ensures
+        count_set_bits(marks, first, count + more) == count_set_bits(marks, first, count)
+            + count_set_bits(marks, first + count, more),
+    decreases more,
+{
+    if more > 0 {
+        set_bits_of_two_parts(marks, first, count, (more - 1) as nat);
+        assert(count + more - 1 == count + (more - 1) as nat);
+    }
+}
+
+/// A row with a key has less keys before it than a later row has.
+proof fn a_later_row_has_more_keys_before(
+    marks: Seq<u8>,
+    max_level: u16,
+    first: int,
+    row: int,
+    later: int,
+)
+    requires
+        0 <= row < later,
+        has_key_at(marks, max_level, first + row),
+    ensures
+        count_keys(marks, max_level, first, row) < count_keys(marks, max_level, first, later),
+{
+    if max_level > 0 {
+        marked_rows_are_counted(marks, first, row, later);
+    }
+}
+
+/// Whether `hit_values` lists, in ascending order, which of the first `checked` of `places` have
+/// a set flag, and `hit_places` has the place of each. Only the first `written` of both count.
+/// Every one of those places has a flag.
+spec fn are_hits_among(
+    places: Seq<nat>,
+    flags: Seq<bool>,
+    hit_values: Seq<u32>,
+    hit_places: Seq<u32>,
+    written: int,
+    checked: int,
+) -> bool {
+    &&& 0 <= written <= checked <= places.len()
+    &&& written <= hit_values.len()
+    &&& written <= hit_places.len()
+    &&& forall|j: int| 0 <= j < checked ==> (#[trigger] places[j]) < flags.len()
+    &&& forall|a: int|
+        0 <= a < written ==> {
+            &&& (#[trigger] hit_values[a]) < checked
+            &&& hit_places[a] == places[hit_values[a] as int]
+            &&& flags[hit_places[a] as int]
+        }
+    &&& forall|a: int, b: int|
+        0 <= a < b < written ==> (#[trigger] hit_values[a]) < (#[trigger] hit_values[b])
+    &&& forall|j: int|
+        0 <= j < checked && flags[(#[trigger] places[j]) as int] ==> exists|a: int|
+            0 <= a < written && #[trigger] hit_values[a] == j
+}
+
+/// Looks up the flag of each of the next numbers that `reader` has in `bytes`, as many as
+/// `numbers` has places, and lists those whose flag is set: which of the numbers they are, and
+/// the numbers. A run that repeats one number takes one look. `numbers` is memory to work in.
+/// It fails if a number has no flag.
+fn find_flagged_values(
+    reader: &mut RunReader,
+    bytes: &[u8],
+    flags: &Vec<bool>,
+    numbers: &mut [u32],
+    hit_values: &mut [u32],
+    hit_places: &mut [u32],
+) -> (result: Result<usize, UnaryError>)
+    requires
+        old(reader).is_in(bytes@),
+        old(numbers).len() == old(hit_values).len() == old(hit_places).len(),
+        old(numbers).len() <= u32::MAX,
+    ensures
+        result matches Ok(written) ==> {
+            let all = old(reader).numbers_left(bytes@);
+            &&& final(numbers).len() == old(numbers).len()
+            &&& final(hit_values).len() == old(hit_values).len()
+            &&& final(hit_places).len() == old(hit_places).len()
+            &&& final(reader).is_in(bytes@)
+            &&& are_next_numbers(all, final(reader).numbers_left(bytes@), old(numbers).len())
+            &&& are_hits_among(
+                all,
+                flags@,
+                final(hit_values)@,
+                final(hit_places)@,
+                written as int,
+                old(numbers).len() as int,
+            )
+        },
+{
+    let value_count = numbers.len();
+    let ghost all = reader.numbers_left(bytes@);
+    let mut checked: usize = 0;
+    let mut written: usize = 0;
+    proof {
+        assert(all.skip(0) =~= all);
+    }
+    while checked < value_count
+        invariant
+            reader.is_in(bytes@),
+            numbers.len() == value_count == hit_values.len() == hit_places.len(),
+            value_count == old(numbers).len(),
+            value_count <= u32::MAX,
+            checked <= value_count,
+            are_next_numbers(all, reader.numbers_left(bytes@), checked),
+            are_hits_among(all, flags@, hit_values@, hit_places@, written as int, checked as int),
+        decreases value_count - checked,
+    {
+        let ghost left_before = reader.numbers_left(bytes@);
+        let Some(run) = reader.read_run(bytes, value_count - checked)? else {
+            return Err(create_error("a page has less numbers than rows"));
+        };
+        let count = run.count();
+        let width = reader.get_width();
+        let ghost of_run = run.numbers(width);
+        proof {
+            next_numbers_of_run(all, left_before, of_run, reader.numbers_left(bytes@), checked);
+        }
+        match run {
+            Run::Repeated { number, .. } => {
+                let place = number as usize;
+                if place >= flags.len() {
+                    return Err(create_error("a page has a position that its dictionary has not"));
+                }
+                if flags[place] {
+                    let mut j: usize = 0;
+                    while j < count
+                        invariant
+                            j <= count,
+                            checked + count <= value_count == hit_values.len() == hit_places.len(),
+                            value_count <= u32::MAX,
+                            checked + count <= all.len(),
+                            place == number < flags.len(),
+                            flags[place as int],
+                            of_run.len() == count,
+                            forall|i: int| 0 <= i < count ==> #[trigger] of_run[i] == all[checked + i],
+                            forall|i: int| 0 <= i < count ==> #[trigger] of_run[i] == number,
+                            are_hits_among(
+                                all,
+                                flags@,
+                                hit_values@,
+                                hit_places@,
+                                written as int,
+                                checked + j,
+                            ),
+                        decreases count - j,
+                    {
+                        let ghost values_before = hit_values@;
+                        let ghost places_before = hit_places@;
+                        hit_values[written] = (checked + j) as u32;
+                        hit_places[written] = number;
+                        proof {
+                            assert(of_run[j as int] == number);
+                            a_hit_is_listed(
+                                all,
+                                flags@,
+                                values_before,
+                                places_before,
+                                hit_values@,
+                                hit_places@,
+                                written as int,
+                                checked + j,
+                            );
+                        }
+                        written += 1;
+                        j += 1;
+                    }
+                } else {
+                    proof {
+                        assert forall|j: int|
+                            0 <= j < checked + count && flags[(#[trigger] all[j]) as int] implies exists|
+                            a: int,
+                        |
+                            0 <= a < written && #[trigger] hit_values[a] == j by {
+                            if j >= checked {
+                                assert(of_run[j - checked] == number);
+                            }
+                        }
+                        assert forall|j: int| 0 <= j < checked + count implies (#[trigger] all[j])
+                            < flags.len() by {
+                            if j >= checked {
+                                assert(of_run[j - checked] == number);
+                            }
+                        }
+                    }
+                }
+            },
+            Run::Packed { bytes: packed, first, .. } => {
+                let (places, _) = numbers.split_at_mut(count);
+                unpack_numbers(packed, width, first, places);
+                proof {
+                    assert forall|i: int| 0 <= i < count implies #[trigger] places[i] == of_run[i] by {}
+                }
+                let mut j: usize = 0;
+                while j < count
+                    invariant
+                        j <= count == places.len(),
+                        checked + count <= value_count == hit_values.len() == hit_places.len(),
+                        value_count <= u32::MAX,
+                        checked + count <= all.len(),
+                        of_run.len() == count,
+                        forall|i: int| 0 <= i < count ==> #[trigger] of_run[i] == all[checked + i],
+                        forall|i: int| 0 <= i < count ==> #[trigger] places[i] == of_run[i],
+                        are_hits_among(
+                            all,
+                            flags@,
+                            hit_values@,
+                            hit_places@,
+                            written as int,
+                            checked + j,
+                        ),
+                    decreases count - j,
+                {
+                    let number = places[j];
+                    let place = number as usize;
+                    if place >= flags.len() {
+                        return Err(
+                            create_error("a page has a position that its dictionary has not"),
+                        );
+                    }
+                    proof {
+                        assert(places[j as int] == of_run[j as int]);
+                        assert(all[checked + j] == number);
+                    }
+                    if flags[place] {
+                        let ghost values_before = hit_values@;
+                        let ghost places_before = hit_places@;
+                        hit_values[written] = (checked + j) as u32;
+                        hit_places[written] = number;
+                        proof {
+                            a_hit_is_listed(
+                                all,
+                                flags@,
+                                values_before,
+                                places_before,
+                                hit_values@,
+                                hit_places@,
+                                written as int,
+                                checked + j,
+                            );
+                        }
+                        written += 1;
+                    } else {
+                        proof {
+                            a_miss_is_not_listed(
+                                all,
+                                flags@,
+                                hit_values@,
+                                hit_places@,
+                                written as int,
+                                checked + j,
+                            );
+                        }
+                    }
+                    j += 1;
+                }
+            },
+        }
+        checked += count;
+    }
+    Ok(written)
+}
+
+/// The list goes on with a number whose flag is set.
+proof fn a_hit_is_listed(
+    places: Seq<nat>,
+    flags: Seq<bool>,
+    values_before: Seq<u32>,
+    places_before: Seq<u32>,
+    hit_values: Seq<u32>,
+    hit_places: Seq<u32>,
+    written: int,
+    checked: int,
+)
+    requires
+        are_hits_among(places, flags, values_before, places_before, written, checked),
+        checked < places.len(),
+        checked <= u32::MAX,
+        written < values_before.len(),
+        written < places_before.len(),
+        places[checked] < flags.len(),
+        flags[places[checked] as int],
+        hit_values == values_before.update(written, checked as u32),
+        hit_places == places_before.update(written, places[checked] as u32),
+        places[checked] <= u32::MAX,
+    ensures
+        are_hits_among(places, flags, hit_values, hit_places, written + 1, checked + 1),
+{
+    assert forall|a: int| 0 <= a < written + 1 implies {
+        &&& (#[trigger] hit_values[a]) < checked + 1
+        &&& hit_places[a] == places[hit_values[a] as int]
+        &&& flags[hit_places[a] as int]
+    } by {
+        if a < written {
+            assert(hit_values[a] == values_before[a]);
+            assert(hit_places[a] == places_before[a]);
+        }
+    }
+    assert forall|a: int, b: int| 0 <= a < b < written + 1 implies (#[trigger] hit_values[a]) < (
+    #[trigger] hit_values[b]) by {
+        assert(hit_values[a] == values_before[a]);
+        if b < written {
+            assert(hit_values[b] == values_before[b]);
+        }
+    }
+    assert forall|j: int| 0 <= j < checked + 1 && flags[(#[trigger] places[j]) as int] implies exists|
+        a: int,
+    |
+        0 <= a < written + 1 && #[trigger] hit_values[a] == j by {
+        if j < checked {
+            let a = choose|a: int| 0 <= a < written && #[trigger] values_before[a] == j;
+            assert(hit_values[a] == j);
+        } else {
+            assert(hit_values[written] == j);
+        }
+    }
+}
+
+/// The list stays as it is after a number whose flag is not set.
+proof fn a_miss_is_not_listed(
+    places: Seq<nat>,
+    flags: Seq<bool>,
+    hit_values: Seq<u32>,
+    hit_places: Seq<u32>,
+    written: int,
+    checked: int,
+)
+    requires
+        are_hits_among(places, flags, hit_values, hit_places, written, checked),
+        checked < places.len(),
+        places[checked] < flags.len(),
+        !flags[places[checked] as int],
+    ensures
+        are_hits_among(places, flags, hit_values, hit_places, written, checked + 1),
+{
+}
+
+/// Goes on from the row at `row`, which has `keys_before` rows with a key before it among the
+/// rows from `done` on, to the row with a key that has `wanted` of them before it. The marks
+/// are counted a word at a time up to the word that has the row. It returns `count` if none of
+/// the first `count` rows is that row.
+fn find_row_with_keys_before(
+    marks: &[u8],
+    done: usize,
+    count: usize,
+    row: usize,
+    keys_before: usize,
+    wanted: usize,
+) -> (found: usize)
+    requires
+        done + count <= 8 * marks.len(),
+        done + count <= usize::MAX,
+        row <= count,
+        keys_before <= wanted,
+        keys_before == count_set_bits(marks@, done as int, row as nat),
+    ensures
+        row <= found <= count,
+        found < count ==> is_bit_set(marks@, done + found) && count_set_bits(
+            marks@,
+            done as int,
+            found as nat,
+        ) == wanted,
+{
+    let mut at = row;
+    let mut seen = keys_before;
+    while wanted - seen >= 64 && count - at >= 64
+        invariant
+            done + count <= 8 * marks.len(),
+            done + count <= usize::MAX,
+            row <= at <= count,
+            seen <= wanted,
+            seen == count_set_bits(marks@, done as int, at as nat),
+        decreases count - at,
+    {
+        let ones = count_set(marks, done + at, 64);
+        proof {
+            set_bits_of_two_parts(marks@, done as int, at as nat, 64);
+            set_bits_are_bounded(marks@, done + at, 64);
+        }
+        seen += ones;
+        at += 64;
+    }
+    while at < count
+        invariant
+            done + count <= 8 * marks.len(),
+            done + count <= usize::MAX,
+            row <= at <= count,
+            seen <= wanted,
+            seen == count_set_bits(marks@, done as int, at as nat),
+        decreases count - at,
+    {
+        if has_mark_at(marks, done + at) {
+            if seen == wanted {
+                return at;
+            }
+            seen += 1;
+        }
+        at += 1;
+    }
+    count
+}
+
+/// Finds the rows of the keys that `hit_values` lists: `hit_values[a]` says how many rows with
+/// a key come before the row, among the `count` rows from `done` on. It collects the positions
+/// of those rows in the row group, where the first of the `count` rows is at `first`, and the
+/// keys, which are the entries of `dictionary` at `hit_places`.
+fn find_rows_of_values(
+    marks: &[u8],
+    max_level: u16,
+    done: usize,
+    count: usize,
+    first: usize,
+    hit_values: &[u32],
+    hit_places: &[u32],
+    written: usize,
+    dictionary: &[u8],
+    positions: &mut Vec<u32>,
+    found: &mut Vec<i32>,
+) -> (result: Result<Ghost<Seq<u32>>, UnaryError>)
+    requires
+        max_level > 0 ==> done + count <= 8 * marks.len(),
+        done + count <= usize::MAX,
+        first + count <= u32::MAX,
+        written <= hit_values.len(),
+        written <= hit_places.len(),
+        forall|a: int, b: int|
+            0 <= a < b < written ==> (#[trigger] hit_values[a]) < (#[trigger] hit_values[b]),
+        forall|a: int| 0 <= a < written ==> (#[trigger] hit_places[a]) * 4 + 4 <= dictionary.len(),
+        max_level == 0 ==> forall|a: int| 0 <= a < written ==> (#[trigger] hit_values[a]) < count,
+        old(positions).len() == 0,
+        old(found).len() == 0,
+    ensures
+        result matches Ok(indexes) ==> {
+            &&& indexes@.len() == written == final(found).len()
+            &&& are_at(final(positions)@, indexes@, first as int)
+            &&& forall|a: int|
+                0 <= a < written ==> {
+                    &&& (#[trigger] indexes@[a]) < count
+                    &&& has_key_at(marks@, max_level, done + indexes@[a])
+                    &&& count_keys(marks@, max_level, done as int, indexes@[a] as int)
+                        == hit_values[a]
+                    &&& final(found)[a] == entry_key(dictionary@, hit_places[a] as int)
+                }
+            &&& forall|a: int, b: int|
+                0 <= a < b < written ==> (#[trigger] indexes@[a]) < (#[trigger] indexes@[b])
+        },
+{
+    let ghost mut indexes = Seq::<u32>::empty();
+    // The next row to look at, and how many rows before it have a key.
+    let mut row: usize = 0;
+    let mut keys_before: usize = 0;
+    let mut a: usize = 0;
+    while a < written
+        invariant
+            max_level > 0 ==> done + count <= 8 * marks.len(),
+            done + count <= usize::MAX,
+            first + count <= u32::MAX,
+            a <= written <= hit_values.len(),
+            written <= hit_places.len(),
+            forall|a: int|
+                0 <= a < written - 1 ==> (#[trigger] hit_values[a]) < hit_values[a + 1],
+            forall|a: int|
+                0 <= a < written ==> (#[trigger] hit_places[a]) * 4 + 4 <= dictionary.len(),
+            max_level == 0 ==> forall|a: int| 0 <= a < written ==> (#[trigger] hit_values[a]) < count,
+            row <= count,
+            max_level > 0 ==> keys_before == count_set_bits(marks@, done as int, row as nat),
+            a < written ==> keys_before <= hit_values[a as int],
+            max_level == 0 && a < written ==> row <= hit_values[a as int],
+            indexes.len() == a == found.len() == positions.len(),
+            forall|earlier: int|
+                0 <= earlier < a ==> {
+                    &&& (#[trigger] indexes[earlier]) < row
+                    &&& positions[earlier] == first + indexes[earlier]
+                    &&& has_key_at(marks@, max_level, done + indexes[earlier])
+                    &&& count_keys(marks@, max_level, done as int, indexes[earlier] as int)
+                        == hit_values[earlier]
+                    &&& found[earlier] == entry_key(dictionary@, hit_places[earlier] as int)
+                },
+            forall|earlier: int, later: int|
+                0 <= earlier < later < a ==> (#[trigger] indexes[earlier]) < (
+                #[trigger] indexes[later]),
+        decreases written - a,
+    {
+        let wanted = hit_values[a] as usize;
+        if max_level == 0 {
+            row = wanted;
+        } else {
+            row = find_row_with_keys_before(marks, done, count, row, keys_before, wanted);
+            if row >= count {
+                return Err(create_error("a page has less rows with a key than keys"));
+            }
+            keys_before = wanted;
+            proof {
+                assert(count_set_bits(marks@, done as int, (row + 1) as nat) == wanted + 1);
+            }
+        }
+        let ghost before = indexes;
+        positions.push((first + row) as u32);
+        found.push(read_entry(dictionary, hit_places[a] as usize));
+        proof {
+            indexes = indexes.push(row as u32);
+            assert forall|earlier: int, later: int| 0 <= earlier < later < a + 1 implies (
+            #[trigger] indexes[earlier]) < (#[trigger] indexes[later]) by {
+                assert(indexes[earlier] == before[earlier]);
+                if later < a {
+                    assert(indexes[later] == before[later]);
+                }
+            }
+            if a + 1 < written {
+                assert(hit_values[a as int] < hit_values[a + 1]);
+            }
+        }
+        keys_before += 1;
+        row += 1;
+        a += 1;
+    }
+    proof {
+        assert(are_at(positions@, indexes, first as int));
+    }
+    Ok(Ghost(indexes))
 }
 
 impl OpenKeyPage {
@@ -617,6 +1163,134 @@ impl OpenKeyPage {
         Ok(())
     }
 
+    /// The rows that `find_rows_of_values` found for the keys that `find_flagged_values` listed
+    /// are the rows that pass, and `found` has their keys.
+    proof fn rows_of_flagged_values_pass(
+        &self,
+        entries: EntryFlags,
+        keys: KeySet,
+        rows: Seq<Row>,
+        passes: spec_fn(Row) -> bool,
+        count: int,
+        value_count: int,
+        hit_values: Seq<u32>,
+        hit_places: Seq<u32>,
+        written: int,
+        indexes: Seq<u32>,
+        found: Seq<i32>,
+    )
+        requires
+            self.is_valid(),
+            self.values is Positions,
+            self.done + count <= self.row_count,
+            entries.is_valid(keys),
+            buffer_bytes(entries.bytes) == self.dictionary@,
+            count == rows.len(),
+            value_count == count_keys(
+                self.marks.values(),
+                self.max_level,
+                self.done as int,
+                count,
+            ),
+            self.values_done + value_count <= page_positions(buffer_bytes(self.value_bytes)).len(),
+            forall|i: int|
+                0 <= i < count ==> (self.value(self.done + i) matches Some(value) ==> passes(
+                    #[trigger] rows[i],
+                ) == is_allowed_key(keys, value)),
+            are_hits_among(
+                page_positions(buffer_bytes(self.value_bytes)).skip(self.values_done as int),
+                entries.flags@,
+                hit_values,
+                hit_places,
+                written,
+                value_count,
+            ),
+            indexes.len() == written == found.len(),
+            forall|a: int|
+                0 <= a < written ==> {
+                    &&& (#[trigger] indexes[a]) < count
+                    &&& has_key_at(self.marks.values(), self.max_level, self.done + indexes[a])
+                    &&& count_keys(
+                        self.marks.values(),
+                        self.max_level,
+                        self.done as int,
+                        indexes[a] as int,
+                    ) == hit_values[a]
+                    &&& found[a] == entry_key(self.dictionary@, hit_places[a] as int)
+                },
+            forall|a: int, b: int|
+                0 <= a < b < written ==> (#[trigger] indexes[a]) < (#[trigger] indexes[b]),
+        ensures
+            are_passing_positions(indexes, rows, passes, count),
+            forall|a: int|
+                0 <= a < indexes.len() ==> self.value(self.done + indexes[a]) == Some(
+                    Value::Integer(#[trigger] found[a] as int),
+                ),
+    {
+        hide(value_in_page);
+        hide(encoded_value);
+        let value_bytes = buffer_bytes(self.value_bytes);
+        let all = page_positions(value_bytes);
+        let places = all.skip(self.values_done as int);
+        let dictionary = self.dictionary@;
+        let marks = self.marks.values();
+        let max_level = self.max_level;
+        let done = self.done as int;
+        let flags = entries.flags@;
+        // What each row has, and whether it passes.
+        assert forall|i: int| 0 <= i < count implies {
+            let j = count_keys(marks, max_level, done, i);
+            &&& has_key_at(marks, max_level, done + i) ==> 0 <= j < value_count && self.value(
+                done + i,
+            ) == Some(Value::Integer(entry_key(dictionary, places[j] as int))) && passes(
+                #[trigger] rows[i],
+            ) == flags[places[j] as int]
+            &&& !has_key_at(marks, max_level, done + i) ==> !passes(rows[i])
+        } by {
+            self.next_row_has_value(i, count);
+            let j = count_keys(marks, max_level, done, i);
+            if has_key_at(marks, max_level, done + i) {
+                assert(places[j] == all[self.values_done + j]);
+                assert(places[j] < flags.len());
+                a_position_is_the_key_of_its_entry(
+                    value_bytes,
+                    dictionary,
+                    (self.values_done + j) as nat,
+                );
+                let key = entry_key(dictionary, places[j] as int);
+                assert(flags[places[j] as int] == keys(key));
+                assert(is_allowed_key(keys, Value::Integer(key)) == keys(key));
+            }
+        }
+        assert forall|a: int| 0 <= a < indexes.len() implies indexes[a] < count && passes(
+            rows[indexes[a] as int],
+        ) && self.value(done + indexes[a]) == Some(Value::Integer(#[trigger] found[a] as int)) by {
+            let i = indexes[a] as int;
+            let j = hit_values[a] as int;
+            assert(passes(rows[i]) == flags[places[j] as int]);
+            assert(hit_places[a] == places[j]);
+        }
+        assert forall|position: u32|
+            position < count && #[trigger] passes(rows[position as int]) implies indexes.contains(
+            position,
+        ) by {
+            let p = position as int;
+            let j = count_keys(marks, max_level, done, p);
+            assert(passes(rows[p]));
+            assert(has_key_at(marks, max_level, done + p));
+            assert(flags[places[j] as int]);
+            let a = choose|a: int| 0 <= a < written && #[trigger] hit_values[a] == j;
+            let i = indexes[a] as int;
+            if i < p {
+                a_later_row_has_more_keys_before(marks, max_level, done, i, p);
+            }
+            if p < i {
+                a_later_row_has_more_keys_before(marks, max_level, done, p, i);
+            }
+            assert(indexes[a] == position);
+        }
+    }
+
     /// Collects the positions of the next `count` rows whose key is allowed, and their keys, in
     /// a page that has positions in the dictionary of `entries`. The first of the rows is at
     /// `first` of its row group.
@@ -664,178 +1338,78 @@ impl OpenKeyPage {
         let Some(values_done) = self.values_done.checked_add(value_count) else {
             return Err(create_error("a page has less values than rows"));
         };
-        let mut column = create_slab_column::<u32>(allocator, value_count)?;
-        let places = column.spare_mut(value_count);
-        match &mut self.values {
+        let mut numbers_column = create_slab_column::<u32>(allocator, value_count)?;
+        let mut values_column = create_slab_column::<u32>(allocator, value_count)?;
+        let mut places_column = create_slab_column::<u32>(allocator, value_count)?;
+        let numbers = numbers_column.spare_mut(value_count);
+        let hit_values = values_column.spare_mut(value_count);
+        let hit_places = places_column.spare_mut(value_count);
+        let ghost value_bytes = buffer_bytes(self.value_bytes);
+        let ghost all = page_positions(value_bytes);
+        let written = match &mut self.values {
             KeyValues::Positions(reader) => {
                 let bytes: &[u8] = &self.value_bytes;
-                reader.read_numbers(skip_bytes(bytes, 1), places)?;
+                let written = find_flagged_values(
+                    reader,
+                    skip_bytes(bytes, 1),
+                    &entries.flags,
+                    numbers,
+                    hit_values,
+                    hit_places,
+                )?;
                 proof {
-                    let all = page_positions(bytes@);
                     assert(all.skip(self.values_done as int).skip(value_count as int) =~= all.skip(
                         values_done as int,
                     ));
                 }
+                written
             },
             KeyValues::Numbers(_) => {
                 return Err(create_error("a page has no positions"));
             },
-        }
-        let ghost read = places@;
+        };
+        let ghost listed_values = hit_values@;
+        let ghost listed_places = hit_places@;
         proof {
-            assert(column.values() =~= read);
+            assert(values_column.values() =~= listed_values);
+            assert(places_column.values() =~= listed_places);
+            assert forall|a: int| 0 <= a < written implies (#[trigger] listed_places[a]) * 4 + 4
+                <= buffer_bytes(entries.bytes).len() by {
+                assert(listed_values[a] < value_count);
+            }
         }
-        let numbers = column.as_slice();
-        let marks = self.marks.as_slice();
         let dictionary: &[u8] = &entries.bytes;
-        let done = self.done;
-        let ghost value_bytes = buffer_bytes(self.value_bytes);
-        let ghost all = page_positions(value_bytes);
-        let ghost mut indexes = Seq::<u32>::empty();
-        let mut i: usize = 0;
-        if value_count == count {
-            // Every row has a key.
-            while i < count
-                invariant
-                    before.is_valid(),
-                    before.values is Positions,
-                    before.done == done,
-                    done + count <= before.row_count,
-                    before.dictionary@ == dictionary@,
-                    value_bytes == buffer_bytes(before.value_bytes),
-                    all == page_positions(value_bytes),
-                    before.max_level > 0 ==> count_set_bits(
-                        before.marks.values(),
-                        done as int,
-                        count as nat,
-                    ) == count,
-                    entries.is_valid(keys@),
-                    dictionary@ == buffer_bytes(entries.bytes),
-                    numbers.len() == count,
-                    before.values_done + count <= all.len(),
-                    forall|k: int|
-                        0 <= k < count ==> #[trigger] numbers[k] == all[before.values_done + k],
-                    first + count <= u32::MAX,
-                    i <= count == rows@.len(),
-                    forall|k: int|
-                        0 <= k < count ==> (before.value(done + k) matches Some(value) ==> (
-                        passes@)(#[trigger] rows@[k]) == is_allowed_key(keys@, value)),
-                    are_at(positions@, indexes, first as int),
-                    are_passing_positions(indexes, rows@, passes@, i as int),
-                    positions.len() <= i,
-                    found.len() == indexes.len(),
-                    forall|a: int|
-                        0 <= a < indexes.len() ==> before.value(done + indexes[a]) == Some(
-                            Value::Integer(#[trigger] found[a] as int),
-                        ),
-                decreases count - i,
-            {
-                let place = numbers[i] as usize;
-                if place >= entries.flags.len() {
-                    return Err(create_error("a page has a position that its dictionary has not"));
-                }
-                let is_allowed = entries.flags[place];
-                proof {
-                    before.next_row_has_value(i as int, count as int);
-                    a_position_is_the_key_of_its_entry(
-                        value_bytes,
-                        dictionary@,
-                        (before.values_done + i) as nat,
-                    );
-                    let key = entry_key(dictionary@, place as int);
-                    assert(before.value(done + i) == Some(Value::Integer(key)));
-                    assert(is_allowed == (passes@)(rows@[i as int]));
-                    add_passing_position(indexes, rows@, passes@, i as u32);
-                }
-                if is_allowed {
-                    positions.push((first + i) as u32);
-                    found.push(read_entry(dictionary, place));
-                    proof {
-                        indexes = indexes.push(i as u32);
-                    }
-                }
-                i += 1;
-            }
-        } else {
-            let mut seen: usize = 0;
-            while i < count
-                invariant
-                    before.is_valid(),
-                    before.values is Positions,
-                    before.done == done,
-                    done + count <= before.row_count,
-                    before.dictionary@ == dictionary@,
-                    value_bytes == buffer_bytes(before.value_bytes),
-                    all == page_positions(value_bytes),
-                    before.max_level > 0,
-                    marks@ == before.marks.values(),
-                    value_count == count_set_bits(before.marks.values(), done as int, count as nat),
-                    seen == count_set_bits(before.marks.values(), done as int, i as nat),
-                    entries.is_valid(keys@),
-                    dictionary@ == buffer_bytes(entries.bytes),
-                    numbers.len() == value_count,
-                    before.values_done + value_count <= all.len(),
-                    forall|k: int|
-                        0 <= k < value_count ==> #[trigger] numbers[k] == all[before.values_done
-                            + k],
-                    first + count <= u32::MAX,
-                    i <= count == rows@.len(),
-                    forall|k: int|
-                        0 <= k < count ==> (before.value(done + k) matches Some(value) ==> (
-                        passes@)(#[trigger] rows@[k]) == is_allowed_key(keys@, value)),
-                    are_at(positions@, indexes, first as int),
-                    are_passing_positions(indexes, rows@, passes@, i as int),
-                    positions.len() <= i,
-                    found.len() == indexes.len(),
-                    forall|a: int|
-                        0 <= a < indexes.len() ==> before.value(done + indexes[a]) == Some(
-                            Value::Integer(#[trigger] found[a] as int),
-                        ),
-                decreases count - i,
-            {
-                proof {
-                    before.next_row_has_value(i as int, count as int);
-                }
-                if has_mark_at(marks, done + i) {
-                    let place = numbers[seen] as usize;
-                    if place >= entries.flags.len() {
-                        return Err(
-                            create_error("a page has a position that its dictionary has not"),
-                        );
-                    }
-                    let is_allowed = entries.flags[place];
-                    proof {
-                        a_position_is_the_key_of_its_entry(
-                            value_bytes,
-                            dictionary@,
-                            (before.values_done + seen) as nat,
-                        );
-                        let key = entry_key(dictionary@, place as int);
-                        assert(before.value(done + i) == Some(Value::Integer(key)));
-                        assert(is_allowed == (passes@)(rows@[i as int]));
-                        add_passing_position(indexes, rows@, passes@, i as u32);
-                    }
-                    if is_allowed {
-                        positions.push((first + i) as u32);
-                        found.push(read_entry(dictionary, place));
-                        proof {
-                            indexes = indexes.push(i as u32);
-                        }
-                    }
-                    seen += 1;
-                } else {
-                    proof {
-                        assert(before.value(done + i) == Some(Value::Null));
-                        assert(!(passes@)(rows@[i as int]));
-                        add_passing_position(indexes, rows@, passes@, i as u32);
-                    }
-                }
-                i += 1;
-            }
+        let indexes = find_rows_of_values(
+            self.marks.as_slice(),
+            self.max_level,
+            self.done,
+            count,
+            first,
+            values_column.as_slice(),
+            places_column.as_slice(),
+            written,
+            dictionary,
+            positions,
+            found,
+        )?;
+        proof {
+            before.rows_of_flagged_values_pass(
+                *entries,
+                keys@,
+                rows@,
+                passes@,
+                count as int,
+                value_count as int,
+                listed_values,
+                listed_places,
+                written as int,
+                indexes@,
+                found@,
+            );
         }
         self.values_done = values_done;
         self.done += count;
-        Ok(Ghost(indexes))
+        Ok(indexes)
     }
 
     /// Collects the positions of the next `count` rows whose key is allowed, and their keys, in
@@ -1132,7 +1706,7 @@ impl OpenKeyPage {
 }
 
 /// No other page has the row.
-proof fn a_page_has_the_value(stored: StoredColumn<'_>, i: int, position: int)
+pub proof fn a_page_has_the_value(stored: StoredColumn<'_>, i: int, position: int)
     requires
         are_in_order(stored.pages()@),
         0 <= i < stored.pages().len(),
@@ -1316,6 +1890,74 @@ fn go_to_rows(
     Ok(Some(Ghost(i as int)))
 }
 
+/// Collects the positions of the next `count` rows of the open page whose key is allowed, and
+/// their keys. The first of the rows is at `first` of its row group.
+fn find_rows_in_open_page(
+    kept: &mut KeptKeys,
+    allocator: &mut SlabAllocator,
+    filter: &AllowedKeys,
+    first: usize,
+    count: usize,
+    positions: &mut Vec<u32>,
+    found: &mut Vec<i32>,
+    keys: Ghost<KeySet>,
+    rows: Ghost<Seq<Row>>,
+    passes: Ghost<spec_fn(Row) -> bool>,
+) -> (result: Result<Ghost<Seq<u32>>, UnaryError>)
+    requires
+        old(kept).is_valid(keys@),
+        old(kept).open matches Some(open) && open.done + count <= open.row_count && forall|k: int|
+            0 <= k < count ==> (open.value(open.done + k) matches Some(value) ==> (passes@)(
+                #[trigger] rows@[k],
+            ) == is_allowed_key(keys@, value)),
+        filter.are_keys(keys@),
+        first + count <= u32::MAX,
+        count == rows@.len(),
+        old(positions).len() == 0,
+        old(found).len() == 0,
+    ensures
+        result matches Ok(indexes) ==> {
+            let open = old(kept).open->Some_0;
+            &&& final(kept).is_valid(keys@)
+            &&& are_at(final(positions)@, indexes@, first as int)
+            &&& are_passing_positions(indexes@, rows@, passes@, count as int)
+            &&& final(positions).len() <= count
+            &&& final(found).len() == indexes@.len()
+            &&& forall|a: int|
+                0 <= a < indexes@.len() ==> open.value(open.done + indexes@[a]) == Some(
+                    Value::Integer(#[trigger] final(found)[a] as int),
+                )
+        },
+{
+    hide(value_in_page);
+    hide(encoded_value);
+    let Some(open) = &mut kept.open else {
+        return Err(create_error("a page was not opened"));
+    };
+    let is_dictionary = match &open.values {
+        KeyValues::Positions(_) => true,
+        KeyValues::Numbers(_) => false,
+    };
+    if is_dictionary {
+        let Some(entries) = &kept.entries else {
+            return Err(create_error("the flags of a dictionary are missing"));
+        };
+        open.find_rows_with_flagged_entries(
+            allocator,
+            count,
+            entries,
+            first,
+            positions,
+            found,
+            keys,
+            rows,
+            passes,
+        )
+    } else {
+        open.find_rows_with_allowed_numbers(count, filter, first, positions, found, keys, rows, passes)
+    }
+}
+
 /// Collects the positions in the row group of the rows of `range` whose key in `column` is
 /// allowed, and their keys. The rows of the range follow each other from `first` on. `None`
 /// if the column is not stored in a way that is read here; nothing was collected then.
@@ -1373,10 +2015,7 @@ pub fn find_rows_with_allowed_keys(
         return Ok(None);
     };
     let ghost i = page_index@;
-    let Some(open) = &mut kept.open else {
-        return Err(create_error("a page was not opened"));
-    };
-    let ghost before = *open;
+    let ghost before = kept.open->Some_0;
     proof {
         assert forall|k: int| 0 <= k < count implies (before.value(before.done + k) matches Some(
             value,
@@ -1391,37 +2030,18 @@ pub fn find_rows_with_allowed_keys(
             );
         }
     }
-    let is_dictionary = match &open.values {
-        KeyValues::Positions(_) => true,
-        KeyValues::Numbers(_) => false,
-    };
-    let indexes = if is_dictionary {
-        let Some(entries) = &kept.entries else {
-            return Err(create_error("the flags of a dictionary are missing"));
-        };
-        open.find_rows_with_flagged_entries(
-            allocator,
-            count,
-            entries,
-            first,
-            positions,
-            found,
-            keys,
-            rows,
-            passes,
-        )?
-    } else {
-        open.find_rows_with_allowed_numbers(
-            count,
-            filter,
-            first,
-            positions,
-            found,
-            keys,
-            rows,
-            passes,
-        )?
-    };
+    let indexes = find_rows_in_open_page(
+        kept,
+        allocator,
+        filter,
+        first,
+        count,
+        positions,
+        found,
+        keys,
+        rows,
+        passes,
+    )?;
     proof {
         assert forall|a: int| 0 <= a < indexes@.len() implies value_in_table(
             *range,
