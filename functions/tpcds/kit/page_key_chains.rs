@@ -9,7 +9,7 @@
 //! as SQL compares, to the value in the key column of one of the chain's rows.
 
 use super::kit_rows::sends_exactly;
-use super::page_select_rows::{AllowedKeys, KeySet};
+use super::page_select_rows::{AllowedKeys, KeyFlags, KeySet};
 use arrow_array::RecordBatch;
 use dispatch::{RecordBatchOperatorSpec, UnaryResult};
 use planner::types::Type;
@@ -46,9 +46,9 @@ broadcast use {
     a_vec_has_its_items,
 };
 
-/// The most flags that the keys of one chain get: one for each number from the smallest key to
-/// the largest.
-pub const MOST_FLAGS: usize = 0x100_0000;
+/// The most flags that the keys of one chain get: one bit for each number from the smallest key
+/// to the largest.
+pub const MOST_FLAGS: usize = 0x2000_0000;
 
 /// A batch of one of the chains that have keys, and which chain it is.
 pub struct KeyBatch {
@@ -552,9 +552,9 @@ fn flag_keys(
     batch: &RecordBatch,
     column: usize,
     first_key: i32,
-    flags: Vec<bool>,
+    flags: KeyFlags,
     Ghost(rows): Ghost<Rows>,
-) -> (marked: Vec<bool>)
+) -> (marked: KeyFlags)
     requires
         column < batch.column_types().len(),
         batch.column_types()[column as int] == Type::Int32,
@@ -562,20 +562,20 @@ fn flag_keys(
         forall|r: int|
             0 <= r < batch.rows().len() ==> is_in_key_range(
                 first_key as int,
-                first_key + flags.len() - 1,
+                first_key + flags@.len() - 1,
                 #[trigger] batch.rows()[r][column as int],
             ),
         forall|place: int|
-            0 <= place < flags.len() && #[trigger] flags[place] ==> is_equal_to_a_key(
+            0 <= place < flags@.len() && #[trigger] flags@[place] ==> is_equal_to_a_key(
                 Value::Integer(first_key + place),
                 rows,
                 column as int,
             ),
     ensures
-        marked.len() == flags.len(),
-        forall|place: int| 0 <= place < flags.len() && flags[place] ==> #[trigger] marked[place],
+        marked@.len() == flags@.len(),
+        forall|place: int| 0 <= place < flags@.len() && flags@[place] ==> #[trigger] marked@[place],
         forall|place: int|
-            0 <= place < marked.len() && #[trigger] marked[place] ==> is_equal_to_a_key(
+            0 <= place < marked@.len() && #[trigger] marked@[place] ==> is_equal_to_a_key(
                 Value::Integer(first_key + place),
                 rows,
                 column as int,
@@ -601,13 +601,13 @@ fn flag_keys(
             forall|row: int|
                 0 <= row < count ==> is_in_key_range(
                     first_key as int,
-                    first_key + flags.len() - 1,
+                    first_key + flags@.len() - 1,
                     #[trigger] batch.rows()[row][column as int],
                 ),
-            marked.len() == flags.len(),
-            forall|place: int| 0 <= place < flags.len() && flags[place] ==> #[trigger] marked[place],
+            marked@.len() == flags@.len(),
+            forall|place: int| 0 <= place < flags@.len() && flags@[place] ==> #[trigger] marked@[place],
             forall|place: int|
-                0 <= place < marked.len() && #[trigger] marked[place] ==> is_equal_to_a_key(
+                0 <= place < marked@.len() && #[trigger] marked@[place] ==> is_equal_to_a_key(
                     Value::Integer(first_key + place),
                     rows,
                     column as int,
@@ -623,7 +623,7 @@ fn flag_keys(
             let ghost row = batch.rows()[r as int];
             assert(batch.rows()[r as int][column as int] == Value::Integer(key as int));
             let place = (key as i64 - first_key as i64) as usize;
-            marked.set(place, true);
+            marked.set(place);
             proof {
                 assert(rows.count(row) > 0);
                 assert(are_equal(row[column as int], Value::Integer(key as int)));
@@ -712,7 +712,7 @@ pub fn list_keys_of_chain(
         }
     }
     if lowest > highest {
-        let allowed = AllowedKeys { first_key: 0, flags: Vec::new() };
+        let allowed = AllowedKeys { first_key: 0, flags: KeyFlags::create(0) };
         proof {
             assert forall|key: i32| #[trigger] allowed.has(key as int) == keys(key as int) by {
                 if keys(key as int) {
@@ -739,14 +739,7 @@ pub fn list_keys_of_chain(
         return Err("the keys of a filter are too far apart for one flag each");
     }
     let span = span as usize;
-    let mut flags: Vec<bool> = Vec::with_capacity(span);
-    for place in 0..span
-        invariant
-            flags.len() == place,
-            forall|other: int| 0 <= other < place ==> !(#[trigger] flags[other]),
-    {
-        flags.push(false);
-    }
+    let mut flags = KeyFlags::create(span);
     for i in 0..items.len()
         invariant
             are_batches_of_chains(items@, key_rows, key_types),
@@ -754,7 +747,7 @@ pub fn list_keys_of_chain(
             rows == key_rows[chain as int],
             column < key_types[chain as int].len(),
             key_types[chain as int][column as int] == Type::Int32,
-            flags.len() == span == highest - lowest + 1,
+            flags@.len() >= span == highest - lowest + 1,
             forall|other: int, r: int|
                 0 <= other < items.len() && items[other].chain == chain && 0 <= r
                     < items[other].batch.rows().len() ==> is_in_key_range(
@@ -763,7 +756,7 @@ pub fn list_keys_of_chain(
                     #[trigger] items[other].batch.rows()[r][column as int],
                 ),
             forall|place: int|
-                0 <= place < flags.len() && #[trigger] flags[place] ==> is_equal_to_a_key(
+                0 <= place < flags@.len() && #[trigger] flags@[place] ==> is_equal_to_a_key(
                     Value::Integer(lowest + place),
                     rows,
                     column as int,
@@ -799,7 +792,7 @@ pub fn list_keys_of_chain(
                 ));
             }
             if allowed.has(key as int) {
-                assert(allowed.flags[key - lowest]);
+                assert(allowed.flags@[key - lowest]);
             }
         }
     }

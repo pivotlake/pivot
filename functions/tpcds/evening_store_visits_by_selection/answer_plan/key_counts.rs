@@ -2,7 +2,7 @@
 //! to the largest one, made from the keys that `KeepKeys` sent.
 
 use super::keys::PassingKeys;
-use super::page_select_rows::{AllowedKeys, KeySet};
+use super::page_select_rows::{AllowedKeys, KeyFlags, KeySet};
 use super::totals::{count_key, counts_key, total_of_scaled_weights, totals_add_up};
 use sql_semantics::facts::row_bags::rows_of_items;
 use sql_semantics::pipeline::column_value::{ColumnValue, value_or_null};
@@ -87,13 +87,16 @@ impl KeyCounts {
         ensures
             allowed.are_keys(keys_of_rows(self.rows())),
     {
-        let mut flags: Vec<bool> = Vec::with_capacity(self.counts.len());
+        let mut flags = KeyFlags::create(self.counts.len());
         for i in 0..self.counts.len()
             invariant
-                flags.len() == i,
-                forall|k: int| 0 <= k < i ==> flags[k] == (self.counts[k] != 0),
+                flags@.len() >= self.counts.len(),
+                forall|k: int| 0 <= k < i ==> flags@[k] == (self.counts[k] != 0),
+                forall|k: int| i <= k < flags@.len() ==> !flags@[k],
         {
-            flags.push(self.counts[i] != 0);
+            if self.counts[i] != 0 {
+                flags.set(i);
+            }
         }
         let allowed = AllowedKeys { first_key: 0, flags };
         proof {

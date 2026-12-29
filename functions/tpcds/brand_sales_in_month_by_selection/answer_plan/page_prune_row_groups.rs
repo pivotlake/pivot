@@ -7,7 +7,9 @@
 //! only known while the query runs: whoever makes the `AllowedKeys` publishes their range with
 //! `KeyRange::publish` before it creates the operator that scans.
 
-use super::page_select_rows::{AllowedKeys, KeySet, is_allowed_key, leaves_out_only_without_keys};
+use super::page_select_rows::{
+    AllowedKeys, KeySet, MOST_WORDS_WITH_KEYS, is_allowed_key, leaves_out_only_without_keys,
+};
 use dispatch::{BoundarySlot, UnaryError};
 use parquet_engine::{ParquetTable, RowGroupFilter};
 use planner::catalog::DynamicScanPredicate;
@@ -82,20 +84,17 @@ impl KeyRange {
         let mut lowest: i32 = i32::MAX;
         let mut highest: i32 = i32::MIN;
         let first_key = allowed.first_key as i64;
-        for place in 0..allowed.flags.len()
-            invariant
-                first_key == allowed.first_key,
-                forall|other: int|
-                    0 <= other < place && allowed.flags[other] && first_key + other <= i32::MAX
-                        ==> lowest <= first_key + other <= highest,
-        {
-            if allowed.flags[place] && place as u64 <= (i32::MAX as i64 - first_key) as u64 {
-                let key = (first_key + place as i64) as i32;
-                if key < lowest {
-                    lowest = key;
-                }
-                if key > highest {
-                    highest = key;
+        let first_place = allowed.flags.find_first(MOST_WORDS_WITH_KEYS);
+        if let Some(place) = first_place {
+            let key = first_key + place as i64;
+            if key <= i32::MAX as i64 {
+                lowest = key as i32;
+                highest = i32::MAX;
+                if let Some(last_place) = allowed.flags.find_last(MOST_WORDS_WITH_KEYS) {
+                    let last_key = first_key + last_place as i64;
+                    if last_key <= i32::MAX as i64 {
+                        highest = last_key as i32;
+                    }
                 }
             }
         }
@@ -112,7 +111,7 @@ impl KeyRange {
             assert forall|key: i32| #[trigger] keys@(key as int) implies lowest <= key
                 <= highest by {
                 assert(allowed.has(key as int));
-                assert(allowed.flags[key - allowed.first_key]);
+                assert(allowed.flags@[key - allowed.first_key]);
             }
             assert(is_at_most_keys(keys@)(Value::Integer(lowest as int)));
             assert(is_at_least_keys(keys@)(Value::Integer(highest as int)));

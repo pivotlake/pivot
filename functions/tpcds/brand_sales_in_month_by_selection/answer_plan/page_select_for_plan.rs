@@ -16,8 +16,8 @@
 //! filter column after the scan leaves it out at the join.
 //!
 //! The first filter also leaves out whole row groups: those whose smallest and largest value in
-//! its column are outside the range of its keys. So it should be the filter of the column that
-//! the table is stored by.
+//! its column are outside the range of its keys are not read at all. So it should be the filter
+//! of the column that the table is stored by.
 
 use super::kit_lost_rows::{has_all_but, sends_all_but};
 use super::kit_rows::sends_exactly;
@@ -26,13 +26,16 @@ use super::page_key_chains::{
     list_keys_of_chain, unite_key_chains,
 };
 use super::page_prune_row_groups::{KeyRange, leave_out_row_groups_without_keys};
+use super::page_requested_ranges::{ReadRange, plan_late_requests, read_requested_ranges};
+use super::page_select_requested::{
+    RowGroupShare, SelectRequestedRows, select_requested_rows_after, selecting_definitions,
+};
 use super::page_select_rows::{
-    AllowedKeys, KeySet, Selection, SelectRows, are_filters_of, is_allowed_key,
-    select_rows_after, selects_rows,
+    AllowedKeys, KeySet, RowSelector, Selection, are_filters_of, is_allowed_key,
 };
 use arrow_array::RecordBatch;
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
-use parquet_engine::{DecodeRange, ParquetTable, RowGroupFilter};
+use parquet_engine::{ParquetTable, RowGroupFilter};
 use planner::types::Type;
 use sql_semantics::examples::scan_table::{
     a_scan_is_a_projection, rows_with_columns, scanned_rows_are_from_the_table,
@@ -48,6 +51,8 @@ use sql_semantics::pipeline::column_value::{ColumnValue, is_null_or};
 use sql_semantics::pipeline::operator::{Taken, UnarySpec};
 use sql_semantics::query::{rows_of_workers, table_rows};
 use sql_semantics::scan::parquet_table::{Table, has_readable_columns, has_types, rows_have_their_types};
+use sql_semantics::scan::request_injector::RequestSender;
+use sql_semantics::scan::table_reads::Request;
 use sql_semantics::sql::expression::{CompareType, Expression, compare, evaluate};
 use sql_semantics::sql::operator::{evaluate_each, passes_all, project, read_columns};
 use sql_semantics::sql::value::{Row, Rows, Value};
@@ -277,6 +282,7 @@ struct SelectorParts {
     /// Where the range of the keys of the first filter is published, for `pruning` to read.
     range: KeyRange,
     pruning: Option<RowGroupFilter>,
+    share: RowGroupShare,
 }
 
 impl SelectorParts {
@@ -288,6 +294,7 @@ impl SelectorParts {
     ) -> bool {
         &&& selection.is_valid()
         &&& selection.can_prune_with(self.pruning)
+        &&& self.share.is_for(selection)
         &&& self.range.is_of(selection.key_sets[0])
         &&& self.filter_columns@ == selection.filter_columns
         &&& self.column_types@ == selection.column_types
@@ -301,22 +308,23 @@ impl SelectorParts {
             }
     }
 
-    /// The operator of one worker: it makes the flags of the keys of each chain, and publishes
-    /// the range of the first. If it cannot, the operator fails when it gets rows to read.
+    /// The operator of one worker: it makes the flags of the keys of each chain, publishes the
+    /// range of the first, and asks for the row groups of the worker that can hold a key of
+    /// that range. If it cannot make the flags, the operator fails when it gets rows to read.
     fn create_operator(
         self,
         keys: AllSent<KeyBatch>,
         Ghost(selection): Ghost<Selection>,
         Ghost(key_rows): Ghost<Seq<Rows>>,
         Ghost(key_types): Ghost<Seq<Seq<Type>>>,
-    ) -> (operator: SelectRows)
+    ) -> (operator: SelectRequestedRows)
         requires
             self.are_for(selection, key_rows, key_types),
             are_batches_of_chains(keys@, key_rows, key_types),
         ensures
             operator.invariant(),
-            operator.definition() == selects_rows(selection),
-            operator.history() == Seq::<Taken<DecodeRange, RecordBatch>>::empty(),
+            operator.definition() == self.share.definition(selection),
+            operator.history() == Seq::<Taken<ReadRange, RecordBatch>>::empty(),
     {
         let mut filters: Vec<AllowedKeys> = Vec::new();
         let mut f: usize = 0;
@@ -341,7 +349,11 @@ impl SelectorParts {
                     filters.push(allowed);
                 },
                 Err(message) => {
-                    return SelectRows::create_failing(message, Ghost(selection));
+                    return SelectRequestedRows::create_failing(
+                        message,
+                        self.share,
+                        Ghost(selection),
+                    );
                 },
             }
             f += 1;
@@ -349,8 +361,9 @@ impl SelectorParts {
         match self.range.publish(&filters[0], Ghost(selection.key_sets[0])) {
             Ok(_) => {},
             Err(_) => {
-                return SelectRows::create_failing(
+                return SelectRequestedRows::create_failing(
                     "the range of the keys could not be published",
+                    self.share,
                     Ghost(selection),
                 );
             },
@@ -365,14 +378,16 @@ impl SelectorParts {
         }
         assert(sent_columns@ =~= selection.sent_columns);
         assert(are_filters_of(filters@, selection.key_sets));
-        SelectRows::create(
+        // Only row groups that the filter keeps are asked for, so the selector needs none.
+        let selector = RowSelector::create(
             filters,
             self.filter_columns,
             sent_columns,
             self.column_types,
-            self.pruning,
+            None,
             Ghost(selection),
-        )
+        );
+        SelectRequestedRows::create(selector, self.pruning, self.share, Ghost(selection))
     }
 }
 
@@ -382,7 +397,7 @@ fn create_with_keys(
     Ghost(selection): Ghost<Selection>,
     Ghost(key_rows): Ghost<Seq<Rows>>,
     Ghost(key_types): Ghost<Seq<Seq<Type>>>,
-) -> (create: impl FnOnce(AllSent<KeyBatch>) -> SelectRows)
+) -> (create: impl FnOnce(AllSent<KeyBatch>) -> SelectRequestedRows)
     requires
         parts.are_for(selection, key_rows, key_types),
     ensures
@@ -390,16 +405,16 @@ fn create_with_keys(
             are_batches_of_chains(keys@, key_rows, key_types) ==> #[trigger] creates_after(
                 create,
                 keys,
-                selects_rows(selection),
+                parts.share.definition(selection),
             ),
 {
-    move |keys: AllSent<KeyBatch>| -> (operator: SelectRows)
+    move |keys: AllSent<KeyBatch>| -> (operator: SelectRequestedRows)
         requires
             are_batches_of_chains(keys@, key_rows, key_types),
         ensures
             operator.invariant(),
-            operator.definition() == selects_rows(selection),
-            operator.history() == Seq::<Taken<DecodeRange, RecordBatch>>::empty(),
+            operator.definition() == parts.share.definition(selection),
+            operator.history() == Seq::<Taken<ReadRange, RecordBatch>>::empty(),
         { parts.create_operator(keys, Ghost(selection), Ghost(key_rows), Ghost(key_types)) }
 }
 
@@ -482,10 +497,20 @@ pub fn select_rows_with_keys(
     let keys = unite_key_chains(key_chains, Ghost(key_rows), Ghost(key_types));
     let first_column = columns[filter_columns[0]];
     let worker_count = dispatcher.worker_count();
+    let (ranges, senders, Ghost(requests)) = read_requested_ranges(
+        dispatcher,
+        table,
+        copy_numbers(&columns),
+    );
+    let ghost all_senders = senders@;
+    let ghost definitions = selecting_definitions(selection, requests);
     let mut create = Vec::new();
-    for worker in 0..worker_count
+    for sender in iter: senders
         invariant
-            create.len() == worker,
+            iter.seq() == all_senders,
+            all_senders.len() == worker_count == requests.len(),
+            create.len() == iter.index(),
+            definitions == selecting_definitions(selection, requests),
             selection == selection_with_keys(
                 &**table,
                 read,
@@ -495,6 +520,8 @@ pub fn select_rows_with_keys(
             ),
             selection.is_valid(),
             read == columns@,
+            columns.len() > 0,
+            has_readable_columns(table.column_types(), read),
             types@ == selection.column_types,
             first_column == columns[filter_columns[0] as int],
             first_column < table.column_types().len(),
@@ -505,10 +532,19 @@ pub fn select_rows_with_keys(
                     &&& (#[trigger] key_columns[f]) < key_types[f].len()
                     &&& key_types[f][key_columns[f] as int] == Type::Int32
                 },
+            forall|w: int|
+                0 <= w < all_senders.len() ==> {
+                    let sender = #[trigger] all_senders[w];
+                    &&& sender.plan() == plan_late_requests(**table, read)
+                    &&& sender.requests() == requests[w]
+                    &&& sender.sent() == Seq::<Request>::empty()
+                    &&& !sender.closed()
+                },
             forall|all_keys: AllSent<KeyBatch>, w: int|
                 are_batches_of_chains(all_keys@, key_rows, key_types) && 0 <= w < create.len()
-                    ==> #[trigger] creates_after(create[w], all_keys, selects_rows(selection)),
+                    ==> #[trigger] creates_after(create[w], all_keys, definitions[w]),
     {
+        let worker = create.len();
         let range = KeyRange::create(Ghost(selection.key_sets[0]));
         let pruning = leave_out_row_groups_without_keys(
             table,
@@ -516,16 +552,35 @@ pub fn select_rows_with_keys(
             &range,
             Ghost(selection.key_sets[0]),
         );
+        let share = RowGroupShare {
+            sender,
+            table: table.clone(),
+            columns: copy_numbers(&columns),
+            worker,
+            worker_count,
+        };
         let parts = SelectorParts {
             key_columns: copy_numbers(&key_columns),
             filter_columns: copy_numbers(&filter_columns),
             column_types: copy_types(types),
             range,
             pruning,
+            share,
         };
+        proof {
+            assert(share.definition(selection) == definitions[worker as int]);
+        }
         create.push(create_with_keys(parts, Ghost(selection), Ghost(key_rows), Ghost(key_types)));
     }
-    let rows = select_rows_after(dispatcher, table, columns, keys, create, Ghost(selection));
+    let rows = select_requested_rows_after(
+        dispatcher,
+        table,
+        ranges,
+        keys,
+        create,
+        Ghost(selection),
+        Ghost(requests),
+    );
     let chain = RecordBatchOperatorSpec::from_spec(rows);
     proof {
         let groups = table.rows_by_row_group();

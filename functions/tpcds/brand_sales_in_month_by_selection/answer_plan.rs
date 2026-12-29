@@ -21,7 +21,9 @@ mod page_column_rows;
 mod page_key_chains;
 mod page_prune_row_groups;
 mod page_ranges;
+mod page_requested_ranges;
 mod page_select_for_plan;
+mod page_select_requested;
 mod page_select_rows;
 mod plan_parts;
 

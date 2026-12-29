@@ -141,9 +141,11 @@ Notes:
 - `brand_sales_in_month_by_selection` is `brand_sales_in_month` with the selective scan under the
   same mirrored plan (`answer_plan/page_select_for_plan.rs`: the keys of the wanted days and of
   the wanted items are read first, and the scan of the sales sends only the rows that hold both).
-  It takes 0.108 s where the plain scan took 0.73 s; pivot's plan takes 0.048 s, because it does
-  not ask for the row groups of other months at all, while the selective scan still asks for
-  every row group and only skips decoding them.
+  It takes 0.064 s where the plain scan took 0.73 s; pivot's plan takes 0.047 s. The scan asks
+  for a row group only once the keys are read, and only if its smallest and largest value can
+  match a key (`page_requested_ranges.rs`, `page_select_requested.rs`); before that it asked for
+  every row group and took 0.108 s. What is left above pivot's plan is the cost for each row of
+  the row groups that are read, and the two small tables, which are read twice.
 - `customers_by_sales_after_returns` is a whole plan on the kit: the returns with the reason are
   read first, the selective scan sends the sales whose ticket has such a return, and the join,
   the CASE, the sums and the sort run on pivot's own operators. It reads only the ticket column

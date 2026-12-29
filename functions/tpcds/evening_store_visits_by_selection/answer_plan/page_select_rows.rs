@@ -2,8 +2,9 @@
 //! decodes only what it needs.
 //!
 //! A filter is a column of 32-bit whole numbers and the set of keys that it may hold, given as
-//! flags over a range of keys (`AllowedKeys`). The sets are built while the query runs, from
-//! everything that another chain sent, so the table is read only once that chain has finished.
+//! flags over a range of keys (`AllowedKeys`), one bit for each key. The sets are built while the
+//! query runs, from everything that another chain sent, so the table is read only once that
+//! chain has finished.
 //! For each range of rows, `RowSelector::select` reads the column of the first filter for all
 //! rows, the column of each later filter only at the rows that are left, and the columns to send
 //! only at the rows that passed every filter. NULL is not an allowed key.
@@ -104,16 +105,261 @@ pub open spec fn leaves_out_only_without_keys(
         )
 }
 
+/// Whether the bit of `word` at `place` is set.
+pub open spec fn has_bit(word: u64, place: int) -> bool {
+    (word >> (place as u64)) & 1u64 == 1u64
+}
+
+proof fn zero_has_no_bit(place: int)
+    requires
+        0 <= place < 64,
+    ensures
+        !has_bit(0u64, place),
+{
+    let bit = place as u64;
+    assert((0u64 >> bit) & 1u64 == 0u64) by (bit_vector)
+        requires
+            bit < 64,
+    ;
+}
+
+/// Setting one bit of a word sets that bit, and leaves the others as they are.
+proof fn one_more_bit_is_set(word: u64, place: int, marked: u64)
+    requires
+        0 <= place < 64,
+        marked == word | (1u64 << (place as u64)),
+    ensures
+        forall|other: int|
+            0 <= other < 64 ==> #[trigger] has_bit(marked, other) == (other == place || has_bit(
+                word,
+                other,
+            )),
+{
+    let bit = place as u64;
+    assert forall|other: int| 0 <= other < 64 implies #[trigger] has_bit(marked, other) == (other
+        == place || has_bit(word, other)) by {
+        let shift = other as u64;
+        assert(((marked >> shift) & 1u64 == 1u64) == (shift == bit || (word >> shift) & 1u64
+            == 1u64)) by (bit_vector)
+            requires
+                marked == word | (1u64 << bit),
+                bit < 64,
+                shift < 64,
+        ;
+    }
+}
+
+/// The most words of flags that can hold a key of 32 bits.
+pub const MOST_WORDS_WITH_KEYS: usize = 0x400_0000;
+
+/// One flag for each of some numbers from zero on: the bits of words of 64.
+pub struct KeyFlags {
+    pub words: Vec<u64>,
+}
+
+impl View for KeyFlags {
+    type V = Seq<bool>;
+
+    open spec fn view(&self) -> Seq<bool> {
+        Seq::new(
+            (self.words.len() * 64) as nat,
+            |place: int| has_bit(self.words[place / 64], place % 64),
+        )
+    }
+}
+
+impl KeyFlags {
+    /// At least `count` flags, of which none is set.
+    pub fn create(count: usize) -> (flags: Self)
+        ensures
+            flags@.len() >= count,
+            forall|place: int| 0 <= place < flags@.len() ==> !#[trigger] flags@[place],
+    {
+        let word_count = count / 64 + 1;
+        let mut words: Vec<u64> = Vec::with_capacity(word_count);
+        for index in 0..word_count
+            invariant
+                words.len() == index,
+                forall|other: int| 0 <= other < index ==> #[trigger] words[other] == 0u64,
+        {
+            words.push(0u64);
+        }
+        let flags = KeyFlags { words };
+        proof {
+            assert forall|place: int| 0 <= place < flags@.len() implies !#[trigger] flags@[place] by {
+                zero_has_no_bit(place % 64);
+            }
+        }
+        flags
+    }
+
+    /// Whether the flag at `place` is set. There is none past the last one.
+    #[inline(always)]
+    pub fn has(&self, place: usize) -> (is_set: bool)
+        ensures
+            is_set == (place < self@.len() && self@[place as int]),
+    {
+        let index = place / 64;
+        index < self.words.len() && (self.words[index] >> ((place % 64) as u64)) & 1u64 == 1u64
+    }
+
+    /// Sets the flag at `place`.
+    #[inline(always)]
+    pub fn set(&mut self, place: usize)
+        requires
+            place < old(self)@.len(),
+        ensures
+            final(self)@ == old(self)@.update(place as int, true),
+    {
+        let index = place / 64;
+        let word = self.words[index];
+        let marked = word | (1u64 << ((place % 64) as u64));
+        self.words.set(index, marked);
+        proof {
+            one_more_bit_is_set(word, place as int % 64, marked);
+            assert forall|other: int| 0 <= other < self@.len() implies self@[other] == old(
+                self,
+            )@.update(place as int, true)[other] by {
+                if other / 64 == index {
+                    assert(has_bit(marked, other % 64) == (other % 64 == place % 64 || has_bit(
+                        word,
+                        other % 64,
+                    )));
+                }
+            }
+            assert(self@ =~= old(self)@.update(place as int, true));
+        }
+    }
+
+    /// The first flag that is set among those of the first `most_words` words.
+    pub fn find_first(&self, most_words: usize) -> (first: Option<usize>)
+        requires
+            most_words <= MOST_WORDS_WITH_KEYS,
+        ensures
+            match first {
+                Some(place) => {
+                    &&& place < self@.len()
+                    &&& place < most_words * 64
+                    &&& self@[place as int]
+                    &&& forall|other: int| 0 <= other < place ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int|
+                    0 <= other < self@.len() && other < most_words * 64 ==> !#[trigger] self@[other],
+            },
+    {
+        let mut index: usize = 0;
+        while index < self.words.len() && index < most_words
+            invariant
+                index <= most_words <= MOST_WORDS_WITH_KEYS,
+                index <= self.words.len(),
+                forall|other: int| 0 <= other < index * 64 ==> !#[trigger] self@[other],
+            decreases most_words - index,
+        {
+            let word = self.words[index];
+            if word != 0 {
+                let mut bit: usize = 0;
+                while bit < 64
+                    invariant
+                        bit <= 64,
+                        index < self.words.len(),
+                        index < most_words <= MOST_WORDS_WITH_KEYS,
+                        forall|other: int| 0 <= other < index * 64 + bit ==> !#[trigger] self@[other],
+                    decreases 64 - bit,
+                {
+                    let place = index * 64 + bit;
+                    if self.has(place) {
+                        return Some(place);
+                    }
+                    bit += 1;
+                }
+            } else {
+                proof {
+                    assert forall|other: int|
+                        index * 64 <= other < index * 64 + 64 implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// The last flag that is set among those of the first `most_words` words.
+    pub fn find_last(&self, most_words: usize) -> (last: Option<usize>)
+        requires
+            most_words <= MOST_WORDS_WITH_KEYS,
+        ensures
+            match last {
+                Some(place) => {
+                    &&& place < self@.len()
+                    &&& place < most_words * 64
+                    &&& self@[place as int]
+                    &&& forall|other: int|
+                        place < other < self@.len() && other < most_words * 64
+                            ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int|
+                    0 <= other < self@.len() && other < most_words * 64 ==> !#[trigger] self@[other],
+            },
+    {
+        let word_count = if self.words.len() < most_words {
+            self.words.len()
+        } else {
+            most_words
+        };
+        let mut index: usize = word_count;
+        while index > 0
+            invariant
+                index <= word_count <= most_words <= MOST_WORDS_WITH_KEYS,
+                word_count <= self.words.len(),
+                word_count == self.words.len() || word_count == most_words,
+                forall|other: int| index * 64 <= other < word_count * 64 ==> !#[trigger] self@[other],
+            decreases index,
+        {
+            index -= 1;
+            let word = self.words[index];
+            if word != 0 {
+                let mut bit: usize = 64;
+                while bit > 0
+                    invariant
+                        bit <= 64,
+                        index < word_count <= most_words <= MOST_WORDS_WITH_KEYS,
+                        word_count <= self.words.len(),
+                        word_count == self.words.len() || word_count == most_words,
+                        forall|other: int|
+                            index * 64 + bit <= other < word_count * 64 ==> !#[trigger] self@[other],
+                    decreases bit,
+                {
+                    bit -= 1;
+                    let place = index * 64 + bit;
+                    if self.has(place) {
+                        return Some(place);
+                    }
+                }
+            } else {
+                proof {
+                    assert forall|other: int|
+                        index * 64 <= other < index * 64 + 64 implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// A set of keys: those from `first_key` on whose flag is set.
 pub struct AllowedKeys {
     pub first_key: i32,
-    pub flags: Vec<bool>,
+    pub flags: KeyFlags,
 }
 
 impl AllowedKeys {
     pub open spec fn has(&self, key: int) -> bool {
-        &&& self.first_key <= key < self.first_key + self.flags.len()
-        &&& self.flags[key - self.first_key]
+        &&& self.first_key <= key < self.first_key + self.flags@.len()
+        &&& self.flags@[key - self.first_key]
     }
 
     /// Whether these are `keys`, as far as 32 bits can tell.
@@ -127,7 +373,7 @@ impl AllowedKeys {
             has == self.has(key as int),
     {
         let offset = key as i64 - self.first_key as i64;
-        offset >= 0 && (offset as u64) < self.flags.len() as u64 && self.flags[offset as usize]
+        offset >= 0 && self.flags.has(offset as usize)
     }
 }
 
@@ -277,6 +523,10 @@ pub open spec fn are_keys_at(found: Seq<i32>, values: Seq<Value>, places: Seq<u3
         )
 }
 
+/// The most words of flags that stay in the memory next to the processor while a column is
+/// read. With more, looking up the flag of a key is what takes the time.
+const MOST_WORDS_AT_HAND: usize = 0x8000;
+
 /// Collects the positions of the rows whose key is allowed, and their keys, where `values` has
 /// the key of each row of a range that starts at `first` of its row group.
 fn find_allowed_rows(
@@ -309,48 +559,146 @@ fn find_allowed_rows(
         final(positions).len() <= count,
 {
     let column = Column::<i32>::new(values);
-    // Where the column is NULL, the slice has any number, so a key that is allowed only counts
-    // if the row has a value.
     let numbers = column.as_slice();
     let ghost mut indexes = Seq::<u32>::empty();
     let mut i: usize = 0;
-    while i < numbers.len()
-        invariant
-            i <= count == column@.len() == values.values().len() == rows@.len(),
-            first + count <= u32::MAX,
-            filter.are_keys(keys@),
-            forall|row: int|
-                0 <= row < count ==> #[trigger] values.values()[row] == value_or_null(column@[row]),
-            forall|i: int|
-                0 <= i < count ==> passes@(#[trigger] rows@[i]) == is_allowed_key(
-                    keys@,
-                    values.values()[i],
-                ),
-            are_at(positions@, indexes, first as int),
-            are_passing_positions(indexes, rows@, passes@, i as int),
-            are_keys_at(found@, values.values(), indexes),
-            positions.len() <= i,
-            numbers.len() == count,
-            forall|row: int|
-                0 <= row < count && column@[row] is Some ==> #[trigger] numbers[row]
-                    == column@[row]->Some_0,
-        decreases count - i,
-    {
-        let key = numbers[i];
-        let is_allowed = filter.has_key(key) && column.read(i as u32).is_some();
-        proof {
-            assert(values.values()[i as int] == value_or_null(column@[i as int]));
-            assert(is_allowed == passes@(rows@[i as int]));
-            add_passing_position(indexes, rows@, passes@, i as u32);
-        }
-        if is_allowed {
-            positions.push((first + i) as u32);
-            found.push(key);
-            proof {
-                indexes = indexes.push(i as u32);
+    if filter.flags.words.len() > MOST_WORDS_AT_HAND {
+        // Rows with the same key often follow each other, so the flag of a key is looked up
+        // once for each run of them. Finding the end of a run does not wait for that flag, so
+        // the flags of the next runs are already being fetched from memory by then.
+        while i < numbers.len()
+            invariant
+                i <= count == column@.len() == values.values().len() == rows@.len(),
+                first + count <= u32::MAX,
+                filter.are_keys(keys@),
+                forall|row: int|
+                    0 <= row < count ==> #[trigger] values.values()[row] == value_or_null(
+                        column@[row],
+                    ),
+                forall|i: int|
+                    0 <= i < count ==> passes@(#[trigger] rows@[i]) == is_allowed_key(
+                        keys@,
+                        values.values()[i],
+                    ),
+                are_at(positions@, indexes, first as int),
+                are_passing_positions(indexes, rows@, passes@, i as int),
+                are_keys_at(found@, values.values(), indexes),
+                positions.len() <= i,
+                numbers.len() == count,
+                forall|row: int|
+                    0 <= row < count && column@[row] is Some ==> #[trigger] numbers[row]
+                        == column@[row]->Some_0,
+            decreases count - i,
+        {
+            let key = numbers[i];
+            let mut end = i + 1;
+            while end < numbers.len() && numbers[end] == key
+                invariant
+                    i < end <= count == numbers.len(),
+                    forall|row: int| i <= row < end ==> #[trigger] numbers[row] == key,
+                decreases count - end,
+            {
+                end += 1;
+            }
+            if filter.has_key(key) {
+                while i < end
+                    invariant
+                        i <= end <= count == column@.len() == values.values().len() == rows@.len(),
+                        first + count <= u32::MAX,
+                        filter.are_keys(keys@),
+                        filter.has(key as int),
+                        forall|row: int| i <= row < end ==> #[trigger] numbers[row] == key,
+                        forall|row: int|
+                            0 <= row < count ==> #[trigger] values.values()[row] == value_or_null(
+                                column@[row],
+                            ),
+                        forall|i: int|
+                            0 <= i < count ==> passes@(#[trigger] rows@[i]) == is_allowed_key(
+                                keys@,
+                                values.values()[i],
+                            ),
+                        are_at(positions@, indexes, first as int),
+                        are_passing_positions(indexes, rows@, passes@, i as int),
+                        are_keys_at(found@, values.values(), indexes),
+                        positions.len() <= i,
+                        numbers.len() == count,
+                        forall|row: int|
+                            0 <= row < count && column@[row] is Some ==> #[trigger] numbers[row]
+                                == column@[row]->Some_0,
+                    decreases end - i,
+                {
+                    // Where the column is NULL, the slice has any number, so the key only counts
+                    // if the row has a value.
+                    let is_allowed = column.read(i as u32).is_some();
+                    proof {
+                        assert(values.values()[i as int] == value_or_null(column@[i as int]));
+                        assert(numbers[i as int] == key);
+                        assert(is_allowed == passes@(rows@[i as int]));
+                        add_passing_position(indexes, rows@, passes@, i as u32);
+                    }
+                    if is_allowed {
+                        positions.push((first + i) as u32);
+                        found.push(key);
+                        proof {
+                            indexes = indexes.push(i as u32);
+                        }
+                    }
+                    i += 1;
+                }
+            } else {
+                proof {
+                    assert forall|row: int| i <= row < end implies !passes@(#[trigger] rows@[row]) by {
+                        assert(values.values()[row] == value_or_null(column@[row]));
+                        assert(numbers[row] == key);
+                        assert(!filter.has(key as int));
+                    }
+                }
+                i = end;
             }
         }
-        i += 1;
+    } else {
+        while i < numbers.len()
+            invariant
+                i <= count == column@.len() == values.values().len() == rows@.len(),
+                first + count <= u32::MAX,
+                filter.are_keys(keys@),
+                forall|row: int|
+                    0 <= row < count ==> #[trigger] values.values()[row] == value_or_null(
+                        column@[row],
+                    ),
+                forall|i: int|
+                    0 <= i < count ==> passes@(#[trigger] rows@[i]) == is_allowed_key(
+                        keys@,
+                        values.values()[i],
+                    ),
+                are_at(positions@, indexes, first as int),
+                are_passing_positions(indexes, rows@, passes@, i as int),
+                are_keys_at(found@, values.values(), indexes),
+                positions.len() <= i,
+                numbers.len() == count,
+                forall|row: int|
+                    0 <= row < count && column@[row] is Some ==> #[trigger] numbers[row]
+                        == column@[row]->Some_0,
+            decreases count - i,
+        {
+            let key = numbers[i];
+            // Where the column is NULL, the slice has any number, so a key that is allowed
+            // only counts if the row has a value.
+            let is_allowed = filter.has_key(key) && column.read(i as u32).is_some();
+            proof {
+                assert(values.values()[i as int] == value_or_null(column@[i as int]));
+                assert(is_allowed == passes@(rows@[i as int]));
+                add_passing_position(indexes, rows@, passes@, i as u32);
+            }
+            if is_allowed {
+                positions.push((first + i) as u32);
+                found.push(key);
+                proof {
+                    indexes = indexes.push(i as u32);
+                }
+            }
+            i += 1;
+        }
     }
     Ghost(indexes)
 }
@@ -1267,6 +1615,49 @@ pub proof fn select_rows_is_proved()
 {
 }
 
+/// What is sent of each item, where `rows_of` says which rows of the table an item stands for.
+pub open spec fn selected_of_each<T>(
+    selection: Selection,
+    rows_of: spec_fn(T) -> Rows,
+) -> spec_fn(T) -> Rows {
+    |item: T| selection.selected_of(rows_of(item))
+}
+
+/// If each worker sent what is sent of the items that it took in, all workers together sent
+/// what is sent of the rows of all items.
+pub proof fn sent_rows_are_selected<T>(
+    selection: Selection,
+    taken: Seq<Seq<T>>,
+    sent: Seq<Seq<RecordBatch>>,
+    rows_of: spec_fn(T) -> Rows,
+)
+    requires
+        taken.len() == sent.len(),
+        forall|w: int|
+            0 <= w < sent.len() ==> rows_of_items(#[trigger] sent[w], rows_in()) == rows_of_items(
+                taken[w],
+                selected_of_each(selection, rows_of),
+            ),
+    ensures
+        rows_of_items(sent.flatten_alt(), rows_in()) == selection.selected_of(
+            rows_of_items(taken.flatten_alt(), rows_of),
+        ),
+{
+    let selected = selected_of_each(selection, rows_of);
+    let passes = selection.passes();
+    let expressions = read_columns(selection.sent_columns);
+    let rows_sent = |items: Seq<RecordBatch>| rows_of_items(items, rows_in());
+    let rows_selected = |items: Seq<T>| rows_of_items(items, selected);
+    same_rows_of_each(sent, rows_sent, taken, rows_selected);
+    rows_of_lists(sent, rows_in());
+    rows_of_lists(taken, selected);
+    let all_taken = taken.flatten_alt();
+    let passing = |item: T| rows_of(item).filter(passes);
+    assert(selected =~= (|item: T| project(passing(item), expressions)));
+    projecting_each_item_projects_all(all_taken, passing, expressions);
+    filtering_each_item_filters_all(all_taken, rows_of, passes);
+}
+
 /// What the selecting operators of all workers send are the rows of the table that hold allowed
 /// keys, once the ranges that they took in are all ranges of the table.
 proof fn selected_rows_arrive(
@@ -1295,30 +1686,23 @@ proof fn selected_rows_arrive(
         }),
 {
     let definitions = Seq::new(taken.len(), |w: int| selects_rows(selection));
-    let selected = selection.selected_rows();
     let passes = selection.passes();
     let expressions = read_columns(selection.sent_columns);
-    let rows_sent = |items: Seq<RecordBatch>| rows_of_items(items, rows_in());
-    let rows_selected = |items: Seq<DecodeRange>| rows_of_items(items, selected);
+    assert(selection.selected_rows() =~= selected_of_each(selection, range_rows()));
     assert forall|w: int| 0 <= w < sent.len() implies {
-        &&& rows_sent(#[trigger] sent[w]) == rows_selected(taken[w])
+        &&& rows_of_items(#[trigger] sent[w], rows_in()) == rows_of_items(
+            taken[w],
+            selected_of_each(selection, range_rows()),
+        )
         &&& forall|i: int|
             0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).column_types()
                 == selection.sent_types()
     } by {
         assert(operator_can_send(definitions[w], taken[w], sent[w], is_finished));
     }
-    same_rows_of_each(sent, rows_sent, taken, rows_selected);
-    rows_of_lists(sent, rows_in());
-    rows_of_lists(taken, selected);
-    let all_taken = taken.flatten_alt();
-    let passing = |range: DecodeRange| range_rows()(range).filter(passes);
-    assert(selected =~= (|range: DecodeRange| project(passing(range), expressions)));
-    projecting_each_item_projects_all(all_taken, passing, expressions);
-    filtering_each_item_filters_all(all_taken, range_rows(), passes);
-    let rows_taken = rows_of_items(all_taken, range_rows());
+    sent_rows_are_selected(selection, taken, sent, range_rows());
+    let rows_taken = rows_of_items(taken.flatten_alt(), range_rows());
     let all = rows_with_columns(selection.table.rows_by_row_group(), selection.columns);
-    assert(rows_of_items(all_taken, selected) == project(rows_taken.filter(passes), expressions));
     assert(rows_taken.filter(passes).subset_of(all.filter(passes)));
     fewer_rows_have_fewer_projected(rows_taken.filter(passes), all.filter(passes), expressions);
 }
