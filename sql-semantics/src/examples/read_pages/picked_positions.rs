@@ -116,7 +116,8 @@ pub fn read_picked_positions<T: Copy>(
         }
         let ghost before = reader.numbers_left(bytes.bytes());
         reader.go_to_next_run(bytes)?;
-        let run = reader.take_run(row_count - passed, Ghost(bytes.bytes()));
+        let most = row_count - passed;
+        let run = reader.take_run(most, most, Ghost(bytes.bytes()));
         let run = run.find_in(&reader.piece, Ghost(width));
         let ghost of_run = run.numbers(width);
         let run_end = passed + run.count();

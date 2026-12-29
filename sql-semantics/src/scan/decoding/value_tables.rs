@@ -152,7 +152,8 @@ impl<T: Copy> ValueTable<T> {
             width <= MAX_WIDTH,
             has_all_positions ==> pow2(width as nat) <= self.values().len(),
             run.is_complete(width),
-            0 < run.numbers(width).len() == old(places).len() <= POSITIONS_AT_ONCE,
+            0 < run.numbers(width).len() == old(places).len(),
+            run is Packed ==> old(places).len() <= POSITIONS_AT_ONCE,
         ensures
             final(places).len() == old(places).len(),
             result is Ok ==> forall|i: int|
@@ -397,12 +398,12 @@ impl<T: Copy> ValueTable<T> {
             }
             let ghost before = reader.numbers_left(bytes.bytes());
             reader.go_to_next_run(bytes)?;
-            let most = if len - done < POSITIONS_AT_ONCE {
+            let most_packed = if len - done < POSITIONS_AT_ONCE {
                 len - done
             } else {
                 POSITIONS_AT_ONCE
             };
-            let run = reader.take_run(most, Ghost(bytes.bytes()));
+            let run = reader.take_run(len - done, most_packed, Ghost(bytes.bytes()));
             let run = run.find_in(&reader.piece, Ghost(width));
             let count = run.count();
             let ghost earlier = places@;

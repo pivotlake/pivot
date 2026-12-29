@@ -6,6 +6,7 @@ use super::selected_rows::{positions_are_apart, rows_are_neighbors};
 use crate::facts::row_bags::is_ascending;
 #[cfg(verus_only)]
 use crate::pipeline::bitmaps::is_bit_set;
+use crate::pipeline::blocks::write_block;
 #[cfg(verus_only)]
 use crate::pipeline::column::is_marked;
 #[cfg(verus_only)]
@@ -179,7 +180,7 @@ pub fn pick_values<T: Copy, F: Fn(usize) -> T>(read: F, picked: &[u32], places: 
 }
 
 /// Writes what `read` returns for `count` rows that follow each other to the places from `done` on.
-/// The compiler can read all of them at once.
+/// These are whole groups, and the values of a group are written at once.
 #[inline(always)]
 fn read_neighbors<T: Copy, F: Fn(usize) -> T>(
     read: &F,
@@ -189,6 +190,7 @@ fn read_neighbors<T: Copy, F: Fn(usize) -> T>(
     count: usize,
 )
     requires
+        count % GROUP_LEN == 0,
         done + count <= old(places).len(),
         start + count <= usize::MAX,
         forall|row: usize| start <= row < start + count ==> #[trigger] read.requires((row,)),
@@ -201,19 +203,53 @@ fn read_neighbors<T: Copy, F: Fn(usize) -> T>(
                 final(places)[i] == old(places)[i]
             },
 {
-    for i in 0..count
+    let mut written = 0;
+    while written < count
         invariant
+            written <= count,
+            written % GROUP_LEN == 0,
+            count % GROUP_LEN == 0,
             done + count <= places.len() == old(places).len(),
             start + count <= usize::MAX,
             forall|row: usize| start <= row < start + count ==> #[trigger] read.requires((row,)),
             forall|k: int|
-                0 <= k < places.len() ==> if done <= k < done + i {
+                0 <= k < places.len() ==> if done <= k < done + written {
                     read.ensures(((start + (k - done)) as usize,), #[trigger] places[k])
                 } else {
                     places[k] == old(places)[k]
                 },
+        decreases count - written,
     {
-        places[done + i] = read(start + i);
+        let row = start + written;
+        let group = [
+            read(row),
+            read(row + 1),
+            read(row + 2),
+            read(row + 3),
+            read(row + 4),
+            read(row + 5),
+            read(row + 6),
+            read(row + 7),
+        ];
+        let ghost before = places@;
+        write_block(places, done + written, group);
+        proof {
+            assert forall|k: int| 0 <= k < places.len() implies if done <= k < done + written
+                + GROUP_LEN {
+                read.ensures(((start + (k - done)) as usize,), #[trigger] places[k])
+            } else {
+                places[k] == old(places)[k]
+            } by {
+                let in_group = k - done - written;
+                if 0 <= in_group < GROUP_LEN {
+                    assert(places[k] == group[in_group]);
+                    assert(read.ensures(((row + in_group) as usize,), group[in_group]));
+                } else {
+                    assert(places[k] == before[k]);
+                }
+            }
+        }
+        written += GROUP_LEN;
     }
 }
 

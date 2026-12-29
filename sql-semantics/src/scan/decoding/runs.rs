@@ -129,6 +129,7 @@ impl RunPlace {
         ensures
             run.numbers(width@) == self.numbers(bytes@, width@),
             run.is_complete(width@),
+            run is Packed == self is Packed,
     {
         match self {
             RunPlace::Repeated { number, count } => Run::Repeated { number, count },
@@ -343,7 +344,7 @@ impl RunReader {
                 self.width,
             ).len());
         }
-        let run = self.take_run(most, Ghost(bytes@));
+        let run = self.take_run(most, most, Ghost(bytes@));
         Ok(Some(run.find_in(bytes, Ghost(self.width))))
     }
 
@@ -377,14 +378,21 @@ impl RunReader {
         true
     }
 
-    /// Takes numbers of the run that it went to, `most` at the most.
+    /// Takes numbers of the run that it went to, `most` at the most, and not more than
+    /// `most_packed` if they are packed.
     #[inline(always)]
-    pub fn take_run(&mut self, most: usize, bytes: Ghost<Seq<u8>>) -> (run: RunPlace)
+    pub fn take_run(
+        &mut self,
+        most: usize,
+        most_packed: usize,
+        bytes: Ghost<Seq<u8>>,
+    ) -> (run: RunPlace)
         requires
             old(self).is_in(bytes@),
             old(self).has_run(),
-            most > 0,
+            0 < most_packed <= most,
         ensures
+            run matches RunPlace::Packed { count, .. } ==> count <= most_packed,
             final(self).width() == old(self).width(),
             final(self).is_in(bytes@),
             final(self).end(bytes@) == old(self).end(bytes@),
@@ -407,10 +415,10 @@ impl RunReader {
                 RunPlace::Repeated { number, count: taken }
             },
             RunPlace::Packed { start, first, count } => {
-                let taken = if count < most {
+                let taken = if count < most_packed {
                     count
                 } else {
-                    most
+                    most_packed
                 };
                 self.run = RunPlace::Packed { start, first: first + taken, count: count - taken };
                 proof {
@@ -815,7 +823,8 @@ pub proof fn numbers_after_more(
 /// How many places are filled at once.
 const FILLED_AT_ONCE: usize = 8;
 
-/// The same if there are more than twice as many.
+/// The same if there are more than twice as many. For values with more than 8 bytes it is half of
+/// this, as an ARM instruction can only reach so far from the address that a block starts at.
 const MANY_FILLED_AT_ONCE: usize = 64;
 
 /// Writes `value` to each place.
@@ -836,8 +845,10 @@ pub fn fill_places<T: Copy>(places: &mut [T], value: T)
         }
     } else if len <= 2 * MANY_FILLED_AT_ONCE {
         fill_blocks::<T, FILLED_AT_ONCE>(places, value);
-    } else {
+    } else if size_of::<T>() <= 8 {
         fill_blocks::<T, MANY_FILLED_AT_ONCE>(places, value);
+    } else {
+        fill_blocks::<T, { MANY_FILLED_AT_ONCE / 2 }>(places, value);
     }
 }
 
