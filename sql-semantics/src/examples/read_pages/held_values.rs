@@ -127,11 +127,13 @@ pub trait HeldNumber: Copy + Sized {
     fn is_short(physical_type: PhysicalType, column_type: &Type) -> (is_short: bool)
         ensures
             is_short == Self::is_short_in(physical_type, *column_type),
+            is_short ==> physical_type is Int32 || physical_type is Float,
     ;
 
     fn is_long(physical_type: PhysicalType, column_type: &Type) -> (is_long: bool)
         ensures
             is_long == Self::is_long_in(physical_type, *column_type),
+            is_long ==> physical_type is Int64 || physical_type is Double,
     ;
 
     fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> (value: Self)

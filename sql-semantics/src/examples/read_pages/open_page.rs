@@ -734,8 +734,8 @@ impl OpenPage {
     }
 }
 
-/// The bytes of a page, which has these `buffers`. If it has texts one after the other, these can
-/// be read from several buffers. All others are read from a single one.
+/// The bytes of a page, which has these `buffers`. Positions in a dictionary and booleans are read
+/// from a single one, so the page is copied if it has several. All others are read where they are.
 pub fn open_bytes(
     allocator: &mut SlabAllocator,
     page: PageBytes<'_>,
@@ -745,7 +745,11 @@ pub fn open_bytes(
     ensures
         result matches Ok(bytes) ==> bytes.bytes() == joined(buffers@),
 {
-    if matches!((page, physical_type), (PageBytes::Plain(_), PhysicalType::ByteArray)) {
+    let needs_one_buffer = matches!(page, PageBytes::Dictionary(_)) || matches!(
+        physical_type,
+        PhysicalType::Boolean
+    );
+    if !needs_one_buffer {
         proof {
             assert(after(joined(buffers@), 0) =~= joined(buffers@));
         }

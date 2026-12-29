@@ -5,7 +5,7 @@ use crate::scan::delta_encoding::{
     number_from_differences, numbers_from_differences, signed_varint, smaller_of, sum_of_first,
 };
 use crate::scan::page_encoding::{after, unpack};
-use vstd::arithmetic::div_mod::lemma_add_mod_noop;
+use vstd::arithmetic::div_mod::{lemma_add_mod_noop, lemma_mul_mod_noop};
 use vstd::arithmetic::power2::lemma2_to64_rest;
 use vstd::prelude::*;
 
@@ -62,6 +62,18 @@ pub proof fn add_to_bits(left: int, right: int)
     let modulus = 0x1_0000_0000_0000_0000int;
     lemma2_to64_rest();
     lemma_add_mod_noop(left, right, modulus);
+}
+
+/// The bits of `number` times `count`.
+pub proof fn bits_of_product(number: i64, count: u64)
+    ensures
+        (number as u64).wrapping_mul(count) == bits_of(number * count),
+{
+    let modulus = 0x1_0000_0000_0000_0000int;
+    lemma2_to64_rest();
+    bits_of_signed(number);
+    lemma_mul_mod_noop(number as int, count as int, modulus);
+    lemma_mul_mod_noop(number as u64 as int, count as int, modulus);
 }
 
 /// The first `count` differences from the start of a part on, and where these end. `widths` are
