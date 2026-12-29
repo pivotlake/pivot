@@ -36,7 +36,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 8.03 s | 0.118 s | the same 2,513 rows in the same order; also for the first and the last year of sales (8.1 s → 0.22 s, 8.2 s → 0.14 s) |
 | `weekly_store_sales_growth` | q59 | 12.16 s | 0.41 s | the same 100 rows in the same order; also for another month (12.10 s → 0.41 s), and for the first and the last year of sales |
-| `customers_growing_online` | q74 | 7.65 s | 0.54 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
+| `customers_growing_online` | q74 | 7.65 s | 0.15 s | the same 100 rows in the same order; also for another year (7.67 s → 0.15 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 3.61 s → 4.40 s |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.38 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.76 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
@@ -119,17 +119,19 @@ Notes:
   then the later sums on week and store id; `kit/kit_join_order.rs` proves that three inputs can
   be joined in either grouping. The ending costs about 35 ms; nearly all of the time is the sums
   per week.
-- `customers_growing_online` reads the dates into a dense lookup of years, drops the sales of
-  other years and sends the rest in chunks to the worker that owns the customer (customer key
-  modulo the number of workers). Each worker adds the amounts into dense arrays by customer and
-  year, then picks its own customers by the query's conditions; pivot's operator sorts and
-  limits. The proof shows that the query's join of the four parts of its sub-query has one
-  optional row for each customer key. The scans of the sales leave out the row groups of other
-  years. Sales arrive order by order, about twelve rows in a row for one customer, so the
-  sending worker adds up consecutive sales of one customer and year into one entry before it
-  sends it; that is right for any order of the rows and took the time from 1.55 s to 0.68 s. The
-  query names the customers and the dates twice; the definition says each is one table, and they
-  are read once.
+- `customers_growing_online` answers from the customers with the first ids. The query returns
+  the first 100 customers by `c_customer_id`, so the function runs the whole plan, written with
+  the files in `kit/`, for the customers whose id is at most a bound (about two thousand of the
+  twelve million), and the scans of the sales read only the rows of these customers on the days
+  of the two years. `answer_plan/later_ids.rs` proves through every step of the plan that
+  leaving customers out loses only rows with a later id, and `first_rows.rs` that the first rows
+  of what was found are then the first rows of the query when enough were found. Otherwise a
+  second pass behind a gate reads all customers (`fallback_gate.rs`): the gate is a one-row
+  count joined on a constant, so the pass reads nothing when it is closed. The bound is picked
+  from the number of row groups of the customers and from how the ids are written (the key in
+  base 16, lowest digit first, in the letters A to P); only the time depends on that, the answer
+  is proved for any ids. The function before this one added up every sale of the two years in
+  dense arrays and took 0.54 s.
 - `items_selling_below_average` reads the dates first and publishes the first and last date key
   of the twelve months, so that the scans of the sales skip the other row groups. The scanning
   workers split the rows by store into chunks of (item, price) entries of 8 bytes and send them to

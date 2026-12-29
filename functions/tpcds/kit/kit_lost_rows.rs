@@ -119,7 +119,7 @@ pub proof fn more_rows_can_be_lost(
 }
 
 /// The rows that are missing.
-proof fn find_lost_rows(kept: Rows, all: Rows, is_lost: spec_fn(Row) -> bool) -> (lost: Rows)
+pub proof fn find_lost_rows(kept: Rows, all: Rows, is_lost: spec_fn(Row) -> bool) -> (lost: Rows)
     requires
         has_all_but(kept, all, is_lost),
     ensures
@@ -135,7 +135,7 @@ proof fn find_lost_rows(kept: Rows, all: Rows, is_lost: spec_fn(Row) -> bool) ->
 }
 
 /// Rows that are some others and more rows, all of which count as lost, have all but lost rows.
-proof fn rows_without_lost_have_all_but(
+pub proof fn rows_without_lost_have_all_but(
     kept: Rows,
     lost: Rows,
     all: Rows,
@@ -199,7 +199,7 @@ proof fn find_source_of_projected(input: Rows, expressions: Seq<Expression>, pro
 /// The rows of a join whose first input has lost rows: all of the plan's, but for rows made of
 /// a lost row. `is_lost_after` has to be true for the row that the join makes of a lost row of
 /// `all` and a row of `others`.
-proof fn join_has_all_but(
+pub proof fn join_has_all_but(
     kept: Rows,
     all: Rows,
     others: Rows,
@@ -243,7 +243,7 @@ proof fn join_has_all_but(
 }
 
 /// The same for a join whose second input has lost rows.
-proof fn join_with_lost_has_all_but(
+pub proof fn join_with_lost_has_all_but(
     others: Rows,
     kept: Rows,
     all: Rows,
