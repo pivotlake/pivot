@@ -460,6 +460,10 @@ impl KeyFlags {
 pub struct AllowedKeys {
     pub first_key: i32,
     pub flags: KeyFlags,
+    /// One flag for each word of `flags`, set where that word has a flag that is set. These are
+    /// 64 times fewer, so they stay in the memory next to the processor where the flags do
+    /// not, and a set of few keys that are far from each other has few such words.
+    pub words_with_keys: KeyFlags,
 }
 
 impl AllowedKeys {
@@ -468,9 +472,69 @@ impl AllowedKeys {
         &&& self.flags@[key - self.first_key]
     }
 
+    /// Whether every word of the flags that has a flag set is marked in `words_with_keys`.
+    pub open spec fn marks_words_with_keys(&self) -> bool {
+        forall|word: int|
+            0 <= word < self.flags.words.len() && (#[trigger] self.flags.words[word]) != 0 ==> word
+                < self.words_with_keys@.len() && self.words_with_keys@[word]
+    }
+
     /// Whether these are `keys`, as far as 32 bits can tell.
     pub open spec fn are_keys(&self, keys: KeySet) -> bool {
-        forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
+        &&& self.marks_words_with_keys()
+        &&& forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
+    }
+
+    /// The set of the keys from `first_key` on whose flag is set in `flags`.
+    pub fn create(first_key: i32, flags: KeyFlags) -> (allowed: Self)
+        ensures
+            allowed.first_key == first_key,
+            allowed.flags == flags,
+            allowed.marks_words_with_keys(),
+    {
+        let word_count = flags.words.len();
+        let mut words_with_keys = KeyFlags::create(word_count);
+        for word in 0..word_count
+            invariant
+                word_count == flags.words.len(),
+                words_with_keys@.len() >= word_count,
+                forall|earlier: int|
+                    0 <= earlier < word && (#[trigger] flags.words[earlier]) != 0
+                        ==> words_with_keys@[earlier],
+        {
+            if flags.words[word] != 0 {
+                words_with_keys.set(word);
+            }
+        }
+        AllowedKeys { first_key, flags, words_with_keys }
+    }
+
+    /// The same as `has_key`, for a set whose flags do not stay in the memory next to the
+    /// processor: the flag of a key is only looked up if its word has a key at all.
+    #[inline(always)]
+    pub fn has_far_key(&self, key: i32) -> (has: bool)
+        requires
+            self.marks_words_with_keys(),
+        ensures
+            has == self.has(key as int),
+    {
+        let offset = key as i64 - self.first_key as i64;
+        if offset < 0 {
+            return false;
+        }
+        let place = offset as usize;
+        let word = place / 64;
+        if !self.words_with_keys.has(word) {
+            proof {
+                if word < self.flags.words.len() {
+                    assert(self.flags.words[word as int] == 0);
+                    zero_has_no_bit(place as int % 64);
+                    assert(!self.flags@[place as int]);
+                }
+            }
+            return false;
+        }
+        self.flags.has(place)
     }
 
     #[inline(always)]
@@ -743,7 +807,7 @@ fn find_allowed_rows(
             {
                 end += 1;
             }
-            if filter.has_key(key) {
+            if filter.has_far_key(key) {
                 while i < end
                     invariant
                         i <= end <= count == column@.len() == values.values().len() == rows@.len(),

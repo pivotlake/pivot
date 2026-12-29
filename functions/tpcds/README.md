@@ -41,15 +41,15 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
-| `customers_by_sales_after_returns` | q93 | 1.45 s | 0.73 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
-| `stores_by_return_delay` | q50 | 1.57 s | 0.41 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
+| `customers_by_sales_after_returns` | q93 | 1.45 s | 0.64 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.64 s) |
+| `stores_by_return_delay` | q50 | 1.57 s | 0.37 s | the same 100 rows in the same order; also for another month (3.01 s → 0.48 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 | `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_by_coupon_and_profit` | q79 | 1.47 s | 0.18 s | the same 100 rows in the same order; also for other values (1.93 s → 0.23 s), for a NULL value (1.34 s → 0.18 s) and for values that no household has (no rows, 0.11 s) |
 | `bulk_shoppers` | q34 | 0.55 s | 0.135 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.225 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.124 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `big_spenders_on_a_color` | q24 | 2.52 s | 0.98 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
+| `big_spenders_on_a_color` | q24 | 2.52 s | 0.765 s | the same 403 rows in the same order; also for another market and color (2.90 s → 0.92 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.12 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.076 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
@@ -132,6 +132,23 @@ Notes:
   base 16, lowest digit first, in the letters A to P); only the time depends on that, the answer
   is proved for any ids. The function before this one added up every sale of the two years in
   dense arrays and took 0.54 s.
+- `big_spenders_on_a_color`, `customers_by_sales_after_returns` and `stores_by_return_delay`
+  select rows by their ticket, and the numbers of the tickets have nothing to do with the order
+  of the tables: in every row group they go through the whole range, so each test of a ticket
+  was a wait for memory, in flags of 30 MB. A profile of one call by intervals of 50 ms showed
+  it: the read of the returns in `big_spenders_on_a_color` took a quarter of a second, 81% of
+  it on the one instruction that loads the word of flags. Two changes of the page files, which
+  these three functions take and nothing else:
+  - `AllowedKeys` has one more flag for each word of flags, set where the word has a key
+    (`words_with_keys`, 64 times smaller, so it stays next to the processor). `has_far_key`
+    looks at it first; it is used where the flags are many. With the tickets of 13.8 million
+    sales, three words in four have no key.
+  - the reader of the first filter reads pages that store differences itself, a part of 256
+    numbers at a time (`find_rows_in_parts`, `find_rows_in_runs`), where it left them to the
+    reader of the spec library, and asks for the flags of later entries of a dictionary while
+    it looks up the earlier ones (`prefetch` of the spec library).
+  0.95 s to 0.765 s, 0.73 s to 0.64 s and 0.41 s to 0.37 s; with other arguments 1.44 s to
+  0.92 s, 1.03 s to 0.64 s and 0.76 s to 0.48 s.
 - `store_item_averages_by_shopper` answers from the items with the first ids. The query
   returns the first 100 ids of items with their averages, and nearly every id has a sale that
   is asked for, so the function runs the plan for the items whose id is at most a bound (about

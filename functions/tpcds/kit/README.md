@@ -242,7 +242,7 @@ below it.
 | `page_prune_row_groups.rs` | leaves out row groups by the smallest and largest key of any filter, and by the wide gaps between its keys |
 | `page_select_rows.rs` | `RowSelector`: the filters and the sent columns of one range, and the chain `select_rows_after` for a function without the kit |
 | `page_ranges.rs` | what a range of rows is in the table |
-| `page_key_rows.rs` | reader of the first filter: flags for each entry of a dictionary, one look at a run |
+| `page_key_rows.rs` | reader of the first filter: flags for each entry of a dictionary, one look at a run; a page that stores differences is tested a part at a time. Where the flags are many, the word of a key is first looked up in `words_with_keys` of `AllowedKeys` (`has_far_key`) |
 | `page_sparse_keys.rs` | reader of a later filter or a sent column at some rows: 32-bit integers, and decimals of at most 18 digits stored as such |
 | `page_levels.rs`, `page_level_counts.rs`, `page_runs.rs` | under `page_sparse_keys.rs`: levels counted a run at a time |
 | `page_differences.rs` | under `page_key_rows.rs` and `page_sparse_keys.rs`: a page that stores differences, read a part (256 numbers) at a time in 32 bits; a part without a row that is read is only added up. It needs `sql_semantics::simd::neon`; a function with this file builds on aarch64 only |
