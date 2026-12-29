@@ -290,6 +290,18 @@ impl ValueReader {
         Ok(())
     }
 
+    /// Whether it is known where each value is, without reading those before it. That would not help
+    /// for booleans, as eight of them are read at once.
+    pub fn can_find_each(&self) -> bool {
+        match self.kind {
+            ReaderKind::Own(ValuePlace::SameLength) => {
+                !matches!(self.physical_type, PhysicalType::Boolean)
+            },
+            ReaderKind::Own(_) => false,
+            ReaderKind::Positions(_) | ReaderKind::NoPositions => true,
+        }
+    }
+
     /// Whether going on after a few left out values takes less time than copying the others. The
     /// next text can be found with just the lengths of those before it.
     pub fn is_fast_in_stretches(&self) -> bool {

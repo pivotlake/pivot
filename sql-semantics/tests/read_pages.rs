@@ -383,10 +383,11 @@ fn reads_the_selected_rows() {
 
 /// Some rows are close to each other, some are in long stretches, and some are far from others.
 fn is_selected(row: u32) -> bool {
-    match row / 4_000 % 4 {
+    match row / 4_000 % 5 {
         0 => row * 7 % 10 < 4,
         1 => row % 600 < 250,
         2 => row % 977 == 5,
+        3 => row % 90 == 7,
         _ => row % 90 != 7,
     }
 }

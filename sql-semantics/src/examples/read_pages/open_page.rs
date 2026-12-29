@@ -8,7 +8,7 @@ use super::page_values::HeldValue;
 use super::page_values::{StoredAs, value_of_page};
 #[cfg(verus_only)]
 use super::picked_rows::BLOCK_LEN;
-use super::picked_rows::append_picked_bits;
+use super::picked_rows::{append_picked_bits, pick_marked};
 #[cfg(verus_only)]
 use super::selected_rows::positions_are_apart;
 use super::value_reader::ValueReader;
@@ -57,6 +57,13 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use group_ring_memory;
+
+/// See `find_fewest_in_block`.
+const FEWEST_IN_BLOCK: usize = 16;
+
+/// The same for a page with rows that have no value. These have to be counted for each step to a
+/// later row, which takes longer than leaving out values.
+const FEWEST_IN_BLOCK_WITH_MARKS: usize = 5;
 
 pub struct OpenPage {
     page: Arc<StoredPage>,
@@ -308,10 +315,20 @@ impl OpenPage {
         self.done < self.row_count
     }
 
-    /// Whether going from one selected row to the next does not take less time than reading a block
-    /// with both, as all differences have to be added up.
-    pub fn is_fast_in_blocks(&self) -> bool {
-        matches!(self.page.bytes(), PageBytes::DeltaBinaryPacked(_))
+    /// A block takes less time than going to each selected row if at least so many of its rows are
+    /// selected.
+    pub fn find_fewest_in_block(&self) -> (fewest: usize)
+        ensures
+            fewest > 0,
+    {
+        if matches!(self.page.bytes(), PageBytes::DeltaBinaryPacked(_)) {
+            // All differences have to be added up anyway.
+            1
+        } else if self.marks.is_some() && self.values.can_find_each() {
+            FEWEST_IN_BLOCK_WITH_MARKS
+        } else {
+            FEWEST_IN_BLOCK
+        }
     }
 
     /// Whether each long stretch of selected rows should be read on its own. It takes longer to go
@@ -519,6 +536,96 @@ impl OpenPage {
                     assert(places[i] == read[earlier]);
                     assert(read.take(value_count as int)[earlier] == read[earlier]);
                     assert(read[earlier].value_in(*column_type, buffers) == value_of_page(
+                        self.value_bytes(),
+                        self.encoding(),
+                        stored_as,
+                        first_value + earlier,
+                    ));
+                    reveal(value_of_page);
+                } else {
+                    assert(places[i] == zero);
+                    assert(zero.can_be_unmarked(buffers));
+                }
+            }
+        }
+        self.done += len;
+        Ok(())
+    }
+
+    /// Reads the values of the next rows, one for each of `block`, and writes those of the rows at
+    /// `picked` to `places`. The first and the last of these are the first and the last of the
+    /// block. This does not go through the other rows, so it takes less time than `read` if some
+    /// rows of the page have no value and few are picked. Fails if all rows have one.
+    pub fn read_few_of_block<T: HeldValue>(
+        &mut self,
+        column_type: &Type,
+        dictionary: Option<&ValueTable<T>>,
+        picked: &[u32],
+        block: &mut [T],
+        places: &mut [T],
+        buffers: &mut Vec<Bytes>,
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            old(self).is_valid(),
+            old(self).done() + old(block).len() <= old(self).page().row_count(),
+            T::is_for(*column_type),
+            0 < picked.len() == old(places).len(),
+            is_ascending(picked@),
+            picked[picked.len() - 1] - picked[0] + 1 == old(block).len(),
+            dictionary matches Some(dictionary) ==> {
+                &&& dictionary.is_valid()
+                &&& old(self).encoding() matches ValueEncoding::Dictionary(bytes)
+                    ==> is_dictionary_of(
+                    dictionary.values(),
+                    bytes,
+                    StoredAs { physical_type: old(self).physical_type(), column_type },
+                    bytes_of_buffers(old(buffers)@),
+                )
+            },
+        ensures
+            final(places).len() == old(places).len(),
+            result is Ok ==> {
+                let buffers_after = bytes_of_buffers(final(buffers)@);
+                &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
+                &&& final(self).is_valid()
+                &&& final(self).has_same_page(*old(self))
+                &&& final(self).done() == old(self).done() + old(block).len()
+                &&& old(self).has_picked_rows(final(places)@, *column_type, picked@, buffers_after)
+            },
+    {
+        hide(value_in_page);
+        let len = block.len();
+        let value_count = self.count_next_values(len);
+        let ghost first_value = self.values.done() as int;
+        let (values, _) = block.split_at_mut(value_count);
+        self.values.read(&self.value_bytes, column_type, dictionary, values, buffers)?;
+        let zero = T::create_zero();
+        let Some(marks) = &self.marks else {
+            return Err(create_error("all rows of a page have a value"));
+        };
+        pick_marked(values, marks.as_slice(), self.done, picked, zero, places);
+        proof {
+            let stored_as = StoredAs { physical_type: self.values.physical_type(), column_type };
+            let buffers = bytes_of_buffers(buffers@);
+            assert forall|i: int| 0 <= i < places.len() implies {
+                let row = self.done + (picked[i] - picked[0]);
+                is_row(
+                    #[trigger] places[i],
+                    old(self).has_value(row),
+                    old(self).value(*column_type, row),
+                    *column_type,
+                    buffers,
+                )
+            } by {
+                let row = picked[i] - picked[0];
+                positions_are_apart(picked@, 0, i);
+                positions_are_apart(picked@, i, picked.len() - 1);
+                old(self).next_row_has_value(*column_type, row, len as int);
+                let has_value = old(self).has_value(self.done + row);
+                if has_value {
+                    let earlier = old(self).count_marked(row as nat) as int;
+                    assert(places[i] == values[earlier]);
+                    assert(values[earlier].value_in(*column_type, buffers) == value_of_page(
                         self.value_bytes(),
                         self.encoding(),
                         stored_as,
@@ -917,7 +1024,7 @@ pub open spec fn joined_bytes_of(page: PageBytes<'_>) -> Option<Seq<u8>> {
 }
 
 /// If a bit is set, there are less before it than in total. If all are, each has all before it.
-proof fn marked_rows_are_counted(marks: Seq<u8>, first: int, i: int, count: int)
+pub proof fn marked_rows_are_counted(marks: Seq<u8>, first: int, i: int, count: int)
     requires
         0 <= i < count,
         is_bit_set(marks, first + i),

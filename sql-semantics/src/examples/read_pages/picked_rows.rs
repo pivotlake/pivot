@@ -1,17 +1,19 @@
 //! Picks the selected rows out of values or bits that were read for all rows of a block.
 
 #[cfg(verus_only)]
+use super::open_page::marked_rows_are_counted;
+#[cfg(verus_only)]
 use super::selected_rows::{positions_are_apart, rows_are_neighbors};
 #[cfg(verus_only)]
 use crate::facts::row_bags::is_ascending;
 #[cfg(verus_only)]
-use crate::pipeline::bitmaps::is_bit_set;
+use crate::pipeline::bitmaps::{count_set_bits, is_bit_set};
 use crate::pipeline::blocks::write_block;
 #[cfg(verus_only)]
 use crate::pipeline::column::is_marked;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::SlabValues;
-use dispatch::arrays::BitmapBuilder;
+use dispatch::arrays::{BitmapBuilder, count_set};
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;
 
@@ -22,6 +24,9 @@ pub const BLOCK_LEN: usize = 1024;
 
 /// How many rows are picked at once.
 const GROUP_LEN: usize = 8;
+
+/// If only one of so many rows of a block is picked, those between them should not be looked at.
+pub const FEW_IN_BLOCK: usize = 8;
 
 /// So many bits are copied at once if their rows follow each other.
 const LONG_GROUP_LEN: usize = 64;
@@ -52,6 +57,164 @@ pub fn pick_from_block<T: Copy>(read: &[T], picked: &[u32], places: &mut [T])
             - picked[0]] by {
             assert(get.ensures((row_in_block(picked@, i),), places[i]));
         }
+    }
+}
+
+/// What a row has if its values are `read`, which are those of all rows with a set bit in `marks`.
+/// The bit of the first row is at `first_bit`.
+spec fn marked_value<T>(read: Seq<T>, marks: Seq<u8>, first_bit: int, row: int, default: T) -> T {
+    if is_bit_set(marks, first_bit + row) {
+        read[count_set_bits(marks, first_bit, row as nat) as int]
+    } else {
+        default
+    }
+}
+
+/// Writes the values of the rows at `picked`, or `default` for one without a value. A row has one
+/// if its bit in `marks` is set, where that of the first one is at `first_bit`. The values of all
+/// rows up to the last one at `picked` are `read`.
+pub fn pick_marked<T: Copy>(
+    read: &[T],
+    marks: &[u8],
+    first_bit: usize,
+    picked: &[u32],
+    default: T,
+    places: &mut [T],
+)
+    requires
+        0 < picked.len() == old(places).len(),
+        is_ascending(picked@),
+        first_bit + (picked[picked.len() - 1] - picked[0]) < 8 * marks.len(),
+        first_bit + (picked[picked.len() - 1] - picked[0]) <= usize::MAX,
+        read.len() == count_set_bits(
+            marks@,
+            first_bit as int,
+            (picked[picked.len() - 1] - picked[0] + 1) as nat,
+        ),
+    ensures
+        final(places).len() == old(places).len(),
+        forall|i: int|
+            0 <= i < final(places).len() ==> {
+                let row = picked[i] - picked[0];
+                #[trigger] final(places)[i] == if is_bit_set(marks@, first_bit + row) {
+                    read[count_set_bits(marks@, first_bit as int, row as nat) as int]
+                } else {
+                    default
+                }
+            },
+{
+    let first = picked[0];
+    let ghost last = picked[picked.len() - 1] - first;
+    let mut passed: usize = 0;
+    let mut earlier: usize = 0;
+    for i in 0..picked.len()
+        invariant
+            0 < picked.len() == places.len() == old(places).len(),
+            is_ascending(picked@),
+            first == picked[0],
+            last == picked[picked.len() - 1] - first,
+            first_bit + last < 8 * marks.len(),
+            first_bit + last <= usize::MAX,
+            read.len() == count_set_bits(marks@, first_bit as int, (last + 1) as nat),
+            passed == if i == 0 {
+                0
+            } else {
+                picked[i - 1] - first
+            },
+            earlier == count_set_bits(marks@, first_bit as int, passed as nat),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] places[k] == marked_value(
+                    read@,
+                    marks@,
+                    first_bit as int,
+                    picked[k] - first,
+                    default,
+                ),
+    {
+        proof {
+            positions_are_apart(picked@, 0, i as int);
+            positions_are_apart(picked@, i as int, picked.len() - 1);
+            assert(i > 0 ==> picked[i - 1] < picked[i as int]);
+        }
+        let row = (picked[i] - first) as usize;
+        proof {
+            goes_on_to_row(marks@, first_bit as int, passed as nat, row as nat, (last + 1) as nat);
+        }
+        earlier += count_set(marks, first_bit + passed, row - passed);
+        passed = row;
+        places[i] = if count_set(marks, first_bit + row, 1) == 1 {
+            read[earlier]
+        } else {
+            default
+        };
+    }
+    proof {
+        assert forall|i: int| 0 <= i < places.len() implies {
+            let row = picked[i] - picked[0];
+            #[trigger] places[i] == if is_bit_set(marks@, first_bit + row) {
+                read[count_set_bits(marks@, first_bit as int, row as nat) as int]
+            } else {
+                default
+            }
+        } by {
+            assert(places[i] == marked_value(
+                read@,
+                marks@,
+                first_bit as int,
+                picked[i] - first,
+                default,
+            ));
+        }
+    }
+}
+
+/// How many bits are set before the one of `row`, if those before `passed` were counted. There are
+/// less than in all `count` bits if that of the row is set.
+proof fn goes_on_to_row(marks: Seq<u8>, first: int, passed: nat, row: nat, count: nat)
+    requires
+        passed <= row < count,
+    ensures
+        count_set_bits(marks, first, passed) + count_set_bits(
+            marks,
+            first + passed,
+            (row - passed) as nat,
+        ) == count_set_bits(marks, first, row),
+        count_set_bits(marks, first, row) <= row,
+        count_set_bits(marks, first + row, 1) == 1 <==> is_bit_set(marks, first + row),
+        is_bit_set(marks, first + row) ==> count_set_bits(marks, first, row) < count_set_bits(
+            marks,
+            first,
+            count,
+        ),
+{
+    bits_of_two_parts(marks, first, passed, (row - passed) as nat);
+    count_is_bounded(marks, first, row);
+    reveal_with_fuel(count_set_bits, 2);
+    if is_bit_set(marks, first + row) {
+        marked_rows_are_counted(marks, first, row as int, count as int);
+    }
+}
+
+/// The bits that are set in the first `count` and in the next `more` ones are those that are set in
+/// all of them.
+proof fn bits_of_two_parts(marks: Seq<u8>, first: int, count: nat, more: nat)
+    ensures
+        count_set_bits(marks, first, count + more) == count_set_bits(marks, first, count)
+            + count_set_bits(marks, first + count, more),
+    decreases more,
+{
+    if more > 0 {
+        bits_of_two_parts(marks, first, count, (more - 1) as nat);
+    }
+}
+
+proof fn count_is_bounded(marks: Seq<u8>, first: int, count: nat)
+    ensures
+        count_set_bits(marks, first, count) <= count,
+    decreases count,
+{
+    if count > 0 {
+        count_is_bounded(marks, first, (count - 1) as nat);
     }
 }
 
