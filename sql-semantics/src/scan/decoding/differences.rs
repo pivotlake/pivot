@@ -2,9 +2,14 @@
 
 #[cfg(verus_only)]
 use crate::facts::differences::{
-    a_block_starts_with_a_part, a_page_has_each_number, add_to_bits, bits_of_signed,
-    bytes_after_both, differences_from_part, number_after, small_numbers_are_their_bits,
-    sums_are_equal,
+    a_block_starts_with_a_part, a_page_has_each_number, add_to_bits, bits_of_product,
+    bits_of_signed, bytes_after_both, differences_from_part, number_after,
+    small_numbers_are_their_bits, sums_are_equal,
+};
+#[cfg(verus_only)]
+use crate::facts::first_bytes::{
+    delta_header_is_in_first_bytes, packed_number_is_in_first_bytes,
+    signed_varint_is_in_first_bytes,
 };
 #[cfg(verus_only)]
 use crate::facts::packed_bits::number_at_bit;
@@ -16,6 +21,9 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::numbers_without_bits_are_zeros;
 use crate::scan::decoding::packed_numbers::{GROUP_LEN, read_long_group, read_long_packed_number};
+use crate::scan::decoding::pieces::{BytesToRead, Piece};
+#[cfg(verus_only)]
+use crate::scan::decoding::split_bytes::is_part_at;
 use crate::scan::decoding::varints::{read_signed_varint, read_varint, skip_bytes};
 use crate::scan::delta_encoding::DeltaHeader;
 #[cfg(verus_only)]
@@ -52,10 +60,28 @@ pub fn read_numbers_from_differences(
             &&& read.numbers.values().len() <= most
         },
 {
+    read_all_numbers(allocator, BytesToRead::InOnePiece(bytes), most)
+}
+
+/// The same for bytes that can be split over several buffers.
+pub fn read_all_numbers(
+    allocator: &mut SlabAllocator,
+    bytes: BytesToRead<'_>,
+    most: usize,
+) -> (result: Result<NumbersOfPage, UnaryError>)
+    ensures
+        result matches Ok(read) ==> {
+            &&& numbers_from_differences(bytes.bytes()) == Some(
+                (read.numbers.values(), read.end as nat),
+            )
+            &&& read.numbers.values().len() <= most
+            &&& read.end <= bytes.bytes().len()
+        },
+{
     broadcast use group_ring_memory;
 
     let mut reader = DifferenceReader::new(bytes)?;
-    let count = reader.count_left(bytes, Ghost(0));
+    let count = reader.count_left(Ghost(bytes.bytes()), Ghost(0));
     if count > most {
         return Err(create_error("a page has more numbers than rows"));
     }
@@ -69,10 +95,10 @@ pub fn read_numbers_from_differences(
     let ghost read = places@;
     let end = reader.find_end(bytes, Ghost(count as nat))?;
     proof {
-        let (all, _) = numbers_from_differences(bytes@)->0;
+        let (all, _) = numbers_from_differences(bytes.bytes())->0;
         assert forall|i: int| 0 <= i < count implies #[trigger] read[i] == all[i] by {
-            a_page_has_each_number(bytes@, i as nat);
-            assert(is_converted(bytes@, i as nat, read[i], keep));
+            a_page_has_each_number(bytes.bytes(), i as nat);
+            assert(is_converted(bytes.bytes(), i as nat, read[i], keep));
         }
         assert(numbers.values() =~= all);
     }
@@ -149,6 +175,39 @@ fn read_header(bytes: &[u8]) -> (result: Result<(Header, usize), UnaryError>)
     }
     let header = Header { part_len, part_count: part_count as usize, count, first_number };
     Ok((header, len + part_count_len + count_len + first_number_len))
+}
+
+/// The most bytes that a header has, which are those of four numbers.
+const MOST_IN_HEADER: usize = 40;
+
+/// The same for a number.
+const MOST_IN_NUMBER: usize = 10;
+
+/// Goes to a piece with the bytes from `start` on, but not more than the next `most` of them.
+/// Returns how many it has at least.
+fn go_to_some<'a>(
+    piece: &mut Piece<'a>,
+    bytes: BytesToRead<'a>,
+    start: usize,
+    most: usize,
+) -> (result: Result<usize, UnaryError>)
+    requires
+        old(piece).is_of(bytes.bytes()),
+        start <= bytes.bytes().len(),
+    ensures
+        result matches Ok(count) ==> {
+            &&& final(piece).is_of(bytes.bytes())
+            &&& final(piece).has(start as int, count as int)
+        },
+{
+    let left = bytes.count_bytes()? - start;
+    let count = if left < most {
+        left
+    } else {
+        most
+    };
+    piece.go_to(bytes, start, count)?;
+    Ok(count)
 }
 
 /// Goes through the numbers of a page. It unpacks `GROUP_LEN` differences at a time.
@@ -294,11 +353,19 @@ impl DifferenceReader {
         }
     }
 
-    pub fn new(bytes: &[u8]) -> (result: Result<Self, UnaryError>)
+    pub fn new(bytes: BytesToRead<'_>) -> (result: Result<Self, UnaryError>)
         ensures
-            result matches Ok(reader) ==> reader.is_in(bytes@, 0),
+            result matches Ok(reader) ==> reader.is_in(bytes.bytes(), 0),
     {
-        let (header, header_len) = read_header(bytes)?;
+        let ghost all = bytes.bytes();
+        let mut piece = Piece::create_empty();
+        go_to_some(&mut piece, bytes, 0, MOST_IN_HEADER)?;
+        let first_bytes = piece.get_from(0, Ghost(all));
+        let (header, header_len) = read_header(first_bytes)?;
+        proof {
+            assert(all.take(first_bytes.len() as int) =~= first_bytes@);
+            delta_header_is_in_first_bytes(all, first_bytes@);
+        }
         if header.count > usize::MAX as u64 {
             return Err(create_error("a page has more numbers than rows"));
         }
@@ -326,19 +393,19 @@ impl DifferenceReader {
             differences: Ghost(Seq::empty()),
         };
         proof {
-            let header = delta_header(bytes@)->0;
+            let header = delta_header(all)->0;
             bits_of_signed(header.first_number as i64);
-            assert(reader.widths(bytes@) =~= Seq::empty());
+            assert(reader.widths(all) =~= Seq::empty());
             assert forall|count: nat| count <= reader.left implies #[trigger] reader.can_go_on(
-                bytes@,
+                all,
                 header,
                 count,
             ) by {
-                if let Some((later, _)) = reader.later_differences(bytes@, count) {
-                    assert(reader.differences_here(bytes@, 0) =~= Seq::empty());
+                if let Some((later, _)) = reader.later_differences(all, count) {
+                    assert(reader.differences_here(all, 0) =~= Seq::empty());
                     assert(Seq::<int>::empty() + later =~= later);
                     let blocks = differences_in_blocks(
-                        after(bytes@, header.len),
+                        after(all, header.len),
                         header.part_len,
                         header.part_count,
                         count,
@@ -349,18 +416,18 @@ impl DifferenceReader {
             if count > 0 {
                 let none = Seq::<int>::empty();
                 assert(differences_in_blocks(
-                    after(bytes@, header.len),
+                    after(all, header.len),
                     header.part_len,
                     header.part_count,
                     0,
                 ) == Some((none, 0nat)));
-                assert(number_from_differences(bytes@, 0) == Some(first_number));
+                assert(number_from_differences(all, 0) == Some(first_number));
             }
         }
         Ok(reader)
     }
 
-    pub fn count_left(&self, bytes: &[u8], done: Ghost<nat>) -> (count: usize)
+    pub fn count_left(&self, bytes: Ghost<Seq<u8>>, done: Ghost<nat>) -> (count: usize)
         requires
             self.is_in(bytes@, done@),
         ensures
@@ -370,22 +437,27 @@ impl DifferenceReader {
     }
 
     /// Where the bytes of the numbers end, after all of them were read.
-    pub fn find_end(&self, bytes: &[u8], done: Ghost<nat>) -> (result: Result<usize, UnaryError>)
+    pub fn find_end(
+        &self,
+        bytes: BytesToRead<'_>,
+        done: Ghost<nat>,
+    ) -> (result: Result<usize, UnaryError>)
         requires
-            self.is_in(bytes@, done@),
+            self.is_in(bytes.bytes(), done@),
             self.numbers_left() == 0,
         ensures
             result matches Ok(end) ==> {
-                &&& numbers_from_differences(bytes@) matches Some((numbers, numbers_end))
+                &&& numbers_from_differences(bytes.bytes()) matches Some((numbers, numbers_end))
                     && numbers.len() == done@ && numbers_end == end
-                &&& end <= bytes.len()
+                &&& end <= bytes.bytes().len()
             },
     {
-        let end = self.find_part_end(bytes, Ghost(delta_header(bytes@)->0))?;
+        let ghost all = bytes.bytes();
+        let end = self.find_part_end(bytes, Ghost(delta_header(all)->0))?;
         proof {
-            let header = delta_header(bytes@)->0;
-            assert(self.can_go_on(bytes@, header, 0));
-            let none = self.differences_here(bytes@, 0) + Seq::<int>::empty();
+            let header = delta_header(all)->0;
+            assert(self.can_go_on(all, header, 0));
+            let none = self.differences_here(all, 0) + Seq::<int>::empty();
             assert(self.differences@ + none =~= self.differences@);
         }
         Ok(end)
@@ -395,39 +467,43 @@ impl DifferenceReader {
     /// if there are less.
     pub fn read<T: Copy, F: Fn(u64) -> T>(
         &mut self,
-        bytes: &[u8],
+        bytes: BytesToRead<'_>,
         places: &mut [T],
         convert: F,
         first: Ghost<nat>,
     ) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_in(bytes@, first@),
+            old(self).is_in(bytes.bytes(), first@),
             forall|number: u64| #[trigger] convert.requires((number,)),
         ensures
             final(places).len() == old(places).len(),
             result is Ok ==> {
-                &&& final(self).is_in(bytes@, (first@ + final(places).len()) as nat)
+                &&& final(self).is_in(bytes.bytes(), (first@ + final(places).len()) as nat)
                 &&& final(self).numbers_left() + final(places).len() == old(self).numbers_left()
                 &&& forall|i: int|
                     0 <= i < final(places).len() ==> is_converted(
-                        bytes@,
+                        bytes.bytes(),
                         (first@ + i) as nat,
                         #[trigger] final(places)[i],
                         convert,
                     )
             },
     {
+        let ghost all = bytes.bytes();
         let len = places.len();
+        let mut piece = Piece::create_empty();
         let mut done = 0;
         while done < len
             invariant
+                all == bytes.bytes(),
+                piece.is_of(all),
                 done <= len == places.len() == old(places).len(),
-                self.is_in(bytes@, (first@ + done) as nat),
+                self.is_in(all, (first@ + done) as nat),
                 self.numbers_left() + done == old(self).numbers_left(),
                 forall|number: u64| #[trigger] convert.requires((number,)),
                 forall|i: int|
                     0 <= i < done ==> is_converted(
-                        bytes@,
+                        all,
                         (first@ + i) as nat,
                         #[trigger] places[i],
                         convert,
@@ -438,13 +514,13 @@ impl DifferenceReader {
             let at = Ghost(first@ + done as nat);
             let (_, rest) = places.split_at_mut(done);
             let count = if self.kept_start < self.kept_end {
-                self.take_kept(bytes, rest, &convert, at)
+                self.take_kept(Ghost(all), rest, &convert, at)
             } else {
-                self.unpack_next(bytes, rest, &convert, at)?
+                self.unpack_next(bytes, &mut piece, rest, &convert, at)?
             };
             proof {
                 assert forall|i: int| 0 <= i < done + count implies is_converted(
-                    bytes@,
+                    all,
                     (first@ + i) as nat,
                     #[trigger] places[i],
                     convert,
@@ -461,37 +537,39 @@ impl DifferenceReader {
         Ok(())
     }
 
-    /// Leaves out the next `count` numbers. They have to be added up all the same.
-    pub fn skip(&mut self, bytes: &[u8], count: usize, first: Ghost<nat>) -> (result: Result<
-        (),
-        UnaryError,
-    >)
+    /// Leaves out the next `count` numbers. The differences that lead to them only have to be added
+    /// up, which takes less time than to find each number. Fails if there are less.
+    pub fn skip(&mut self, bytes: BytesToRead<'_>, count: usize, first: Ghost<nat>) -> (result:
+        Result<(), UnaryError>)
         requires
-            old(self).is_in(bytes@, first@),
+            old(self).is_in(bytes.bytes(), first@),
         ensures
-            result is Ok ==> final(self).is_in(bytes@, (first@ + count) as nat),
+            result is Ok ==> final(self).is_in(bytes.bytes(), (first@ + count) as nat),
     {
-        let mut unused = [0u64;NUMBERS_LEFT_OUT_AT_ONCE];
+        let ghost all = bytes.bytes();
+        let mut piece = Piece::create_empty();
         let mut done = 0;
         while done < count
             invariant
+                all == bytes.bytes(),
+                piece.is_of(all),
                 done <= count,
-                self.is_in(bytes@, (first@ + done) as nat),
-            decreases count - done,
+                self.is_in(all, (first@ + done) as nat),
+            decreases count - done, if self.has_kept() { 0int } else { 1 },
         {
-            let most = if self.kept_start < self.kept_end {
-                self.kept_end - self.kept_start
+            let at = Ghost(first@ + done as nat);
+            let most = count - done;
+            let kept_count = self.kept_end - self.kept_start;
+            let skipped = if kept_count == 0 {
+                self.skip_next(bytes, &mut piece, most, at)?
+            } else if kept_count < most {
+                self.leave_out_kept(Ghost(all), kept_count, at);
+                kept_count
             } else {
-                NUMBERS_LEFT_OUT_AT_ONCE
-            };
-            let next = if count - done < most {
-                count - done
-            } else {
+                self.leave_out_kept(Ghost(all), most, at);
                 most
             };
-            let (places, _) = unused.split_at_mut(next);
-            self.read(bytes, places, |number: u64| number, Ghost(first@ + done as nat))?;
-            done += next;
+            done += skipped;
         }
         Ok(())
     }
@@ -503,7 +581,7 @@ impl DifferenceReader {
     /// Reads numbers that were unpacked before, and returns how many.
     fn take_kept<T: Copy, F: Fn(u64) -> T>(
         &mut self,
-        bytes: &[u8],
+        bytes: Ghost<Seq<u8>>,
         places: &mut [T],
         convert: &F,
         first: Ghost<nat>,
@@ -551,6 +629,20 @@ impl DifferenceReader {
         {
             places[i] = convert(self.kept[self.kept_start + i]);
         }
+        self.leave_out_kept(bytes, count, first);
+        count
+    }
+
+    /// Leaves out `count` numbers that were unpacked before.
+    #[inline(always)]
+    fn leave_out_kept(&mut self, bytes: Ghost<Seq<u8>>, count: usize, first: Ghost<nat>)
+        requires
+            old(self).is_in(bytes@, first@),
+            old(self).kept_start + count <= old(self).kept_end,
+        ensures
+            final(self).is_in(bytes@, (first@ + count) as nat),
+            final(self).numbers_left() + count == old(self).numbers_left(),
+    {
         let ghost before = *self;
         self.kept_start += count;
         proof {
@@ -564,7 +656,6 @@ impl DifferenceReader {
                 self.goes_on_like(before, bytes@, header, later);
             }
         }
-        count
     }
 
     /// Only the numbers that were read or kept make a difference between the two.
@@ -586,14 +677,14 @@ impl DifferenceReader {
         assert(self.differences_here(bytes, here) =~= other.differences_here(bytes, here));
     }
 
-    fn find_part_end(&self, bytes: &[u8], header: Ghost<DeltaHeader>) -> (result: Result<
+    fn find_part_end(&self, bytes: BytesToRead<'_>, header: Ghost<DeltaHeader>) -> (result: Result<
         usize,
         UnaryError,
     >)
         requires
-            self.is_at_part(bytes@, header@),
+            self.is_at_part(bytes.bytes(), header@),
         ensures
-            result matches Ok(end) ==> end == self.part_end() && end <= bytes.len(),
+            result matches Ok(end) ==> end == self.part_end() && end <= bytes.bytes().len(),
     {
         proof {
             assert(self.part_len * self.width <= u32::MAX * 64) by (nonlinear_arith)
@@ -603,35 +694,47 @@ impl DifferenceReader {
             ;
         }
         let len = self.part_len * self.width as usize / 8;
-        if len > bytes.len() - self.part_start {
+        if len > bytes.count_bytes()? - self.part_start {
             return Err(create_error("a page ends before a block does"));
         }
         Ok(self.part_start + len)
     }
 
     /// Goes to the start of the next block.
-    fn start_block(&mut self, bytes: &[u8], header: Ghost<DeltaHeader>) -> (result: Result<
-        (),
-        UnaryError,
-    >)
+    fn start_block<'a>(
+        &mut self,
+        bytes: BytesToRead<'a>,
+        piece: &mut Piece<'a>,
+        header: Ghost<DeltaHeader>,
+    ) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_valid(bytes@, header@, 1),
+            old(piece).is_of(bytes.bytes()),
+            old(self).is_valid(bytes.bytes(), header@, 1),
             old(self).left > 0,
             old(self).unpacked == old(self).part_len,
             old(self).parts_left == 0,
         ensures
             result is Ok ==> {
-                &&& final(self).is_valid(bytes@, header@, 1)
+                &&& final(piece).is_of(bytes.bytes())
+                &&& final(self).is_valid(bytes.bytes(), header@, 1)
                 &&& final(self).unpacked == final(self).part_len
                 &&& final(self).parts_left > 0
                 &&& final(self).has_same_numbers(*old(self))
             },
     {
+        let ghost all = bytes.bytes();
+        let len = bytes.count_bytes()?;
         let end = self.find_part_end(bytes, header)?;
-        let block = skip_bytes(bytes, end);
-        let (smallest, smallest_len) = read_signed_varint(block)?;
+        go_to_some(piece, bytes, end, MOST_IN_NUMBER)?;
+        let first_bytes = piece.get_from(end, Ghost(all));
+        let (smallest, smallest_len) = read_signed_varint(first_bytes)?;
+        let ghost block = after(all, end as nat);
+        proof {
+            assert(block.take(first_bytes.len() as int) =~= first_bytes@);
+            signed_varint_is_in_first_bytes(block, first_bytes@);
+        }
         let widths_start = end + smallest_len;
-        if self.part_count > bytes.len() - widths_start {
+        if self.part_count > len - widths_start {
             return Err(create_error("a page ends before a block does"));
         }
         let ghost before = *self;
@@ -641,7 +744,7 @@ impl DifferenceReader {
         self.part_start = widths_start + self.part_count;
         self.width = 0;
         proof {
-            let bytes = bytes@;
+            let bytes = all;
             let header = header@;
             bytes_after_both(bytes, end as nat, smallest_len as nat);
             bytes_after_both(bytes, end as nat, (smallest_len + self.part_count) as nat);
@@ -653,7 +756,7 @@ impl DifferenceReader {
             ) by {
                 assert(before.can_go_on(bytes, header, count));
                 a_block_starts_with_a_part(
-                    block@,
+                    block,
                     header.part_len,
                     header.part_count,
                     smallest as int,
@@ -676,24 +779,37 @@ impl DifferenceReader {
     }
 
     /// Goes to the start of the next part of the block.
-    fn start_part(&mut self, bytes: &[u8], header: Ghost<DeltaHeader>) -> (result: Result<
-        (),
-        UnaryError,
-    >)
+    fn start_part<'a>(
+        &mut self,
+        bytes: BytesToRead<'a>,
+        piece: &mut Piece<'a>,
+        header: Ghost<DeltaHeader>,
+    ) -> (result: Result<(), UnaryError>)
         requires
-            old(self).is_valid(bytes@, header@, 1),
+            old(piece).is_of(bytes.bytes()),
+            old(self).is_valid(bytes.bytes(), header@, 1),
             old(self).left > 0,
             old(self).unpacked == old(self).part_len,
             old(self).parts_left > 0,
         ensures
             result is Ok ==> {
-                &&& final(self).is_valid(bytes@, header@, 1)
+                &&& final(piece).is_of(bytes.bytes())
+                &&& final(self).is_valid(bytes.bytes(), header@, 1)
                 &&& final(self).unpacked == 0
                 &&& final(self).has_same_numbers(*old(self))
             },
     {
+        let ghost all = bytes.bytes();
         let end = self.find_part_end(bytes, header)?;
-        let width = bytes[self.widths_start] as u32;
+        piece.go_to(bytes, self.widths_start, 1)?;
+        let widths = piece.get_from(self.widths_start, Ghost(all));
+        proof {
+            assert(widths[0] == all.subrange(
+                self.widths_start as int,
+                self.widths_start + widths.len(),
+            )[0]);
+        }
+        let width = widths[0] as u32;
         if width > 64 {
             return Err(create_error("a number has more than 64 bits"));
         }
@@ -709,7 +825,7 @@ impl DifferenceReader {
                     width <= 64,
             ;
         }
-        if (count * width as usize + 7) / 8 > bytes.len() - end {
+        if (count * width as usize + 7) / 8 > bytes.count_bytes()? - end {
             return Err(create_error("a page ends before a block does"));
         }
         let ghost before = *self;
@@ -719,7 +835,7 @@ impl DifferenceReader {
         self.widths_start += 1;
         self.parts_left -= 1;
         proof {
-            let bytes = bytes@;
+            let bytes = all;
             let header = header@;
             let part_len = self.part_len as nat;
             bytes_after_both(bytes, end as nat, part_len * width as nat / 8);
@@ -821,46 +937,43 @@ impl DifferenceReader {
         }
     }
 
-    /// Unpacks numbers of the next part. They are written to `places` as far as these have room
-    /// for all numbers of a group, and it returns how many. If there is no such group, it returns
-    /// 0, and some numbers are kept.
-    fn unpack_next<T: Copy, F: Fn(u64) -> T>(
+    /// Goes to the next part if all differences of the current one were unpacked, and to a piece
+    /// that has all of it that are needed. Returns how many differences these are.
+    #[inline(always)]
+    fn go_to_next_part<'a>(
         &mut self,
-        bytes: &[u8],
-        places: &mut [T],
-        convert: &F,
-        first: Ghost<nat>,
+        bytes: BytesToRead<'a>,
+        piece: &mut Piece<'a>,
+        header: Ghost<DeltaHeader>,
     ) -> (result: Result<usize, UnaryError>)
         requires
-            old(self).is_in(bytes@, first@),
-            !old(self).has_kept(),
-            old(places).len() > 0,
-            forall|number: u64| #[trigger] convert.requires((number,)),
+            old(piece).is_of(bytes.bytes()),
+            old(self).is_valid(bytes.bytes(), header@, 0),
         ensures
-            final(places).len() == old(places).len(),
-            result matches Ok(count) ==> {
-                &&& count <= final(places).len()
-                &&& count == 0 ==> final(self).has_kept()
-                &&& final(self).is_in(bytes@, (first@ + count) as nat)
-                &&& final(self).numbers_left() + count == old(self).numbers_left()
-                &&& forall|i: int|
-                    0 <= i < count ==> is_converted(
-                        bytes@,
-                        (first@ + i) as nat,
-                        #[trigger] final(places)[i],
-                        *convert,
-                    )
+            result matches Ok(here) ==> {
+                &&& final(piece).is_of(bytes.bytes())
+                &&& final(self).is_valid(bytes.bytes(), header@, 1)
+                &&& final(self).has_same_numbers(*old(self))
+                &&& 0 < here == smaller_of(
+                    (final(self).part_len - final(self).unpacked) as nat,
+                    final(self).left as nat,
+                )
+                &&& piece_has_numbers(
+                    *final(piece),
+                    final(self).part_start,
+                    final(self).width,
+                    final(self).unpacked + here,
+                )
             },
     {
-        let header = Ghost(delta_header(bytes@)->0);
         if self.left == 0 {
             return Err(create_error("a page has less numbers than rows"));
         }
         if self.unpacked == self.part_len {
             if self.parts_left == 0 {
-                self.start_block(bytes, header)?;
+                self.start_block(bytes, piece, header)?;
             }
-            self.start_part(bytes, header)?;
+            self.start_part(bytes, piece, header)?;
         }
         let part_left = self.part_len - self.unpacked;
         let here = if part_left < self.left {
@@ -868,7 +981,58 @@ impl DifferenceReader {
         } else {
             self.left
         };
-        let part = skip_bytes(bytes, self.part_start);
+        let end = self.unpacked + here;
+        proof {
+            assert(end == smaller_of(self.part_len as nat, (self.unpacked + self.left) as nat));
+            assert(end * self.width <= u32::MAX * 64) by (nonlinear_arith)
+                requires
+                    end <= u32::MAX,
+                    self.width <= 64,
+            ;
+        }
+        let len = (end * self.width as usize + 7) / 8;
+        piece.go_to(bytes, self.part_start, len)?;
+        Ok(here)
+    }
+
+    /// Unpacks numbers of the next part. They are written to `places` as far as these have room
+    /// for all numbers of a group, and it returns how many. If there is no such group, it returns
+    /// 0, and some numbers are kept.
+    fn unpack_next<'a, T: Copy, F: Fn(u64) -> T>(
+        &mut self,
+        bytes: BytesToRead<'a>,
+        piece: &mut Piece<'a>,
+        places: &mut [T],
+        convert: &F,
+        first: Ghost<nat>,
+    ) -> (result: Result<usize, UnaryError>)
+        requires
+            old(piece).is_of(bytes.bytes()),
+            old(self).is_in(bytes.bytes(), first@),
+            !old(self).has_kept(),
+            old(places).len() > 0,
+            forall|number: u64| #[trigger] convert.requires((number,)),
+        ensures
+            final(places).len() == old(places).len(),
+            result matches Ok(count) ==> {
+                &&& final(piece).is_of(bytes.bytes())
+                &&& count <= final(places).len()
+                &&& count == 0 ==> final(self).has_kept()
+                &&& final(self).is_in(bytes.bytes(), (first@ + count) as nat)
+                &&& final(self).numbers_left() + count == old(self).numbers_left()
+                &&& forall|i: int|
+                    0 <= i < count ==> is_converted(
+                        bytes.bytes(),
+                        (first@ + i) as nat,
+                        #[trigger] final(places)[i],
+                        *convert,
+                    )
+            },
+    {
+        let ghost bytes_of_page = bytes.bytes();
+        let header = Ghost(delta_header(bytes_of_page)->0);
+        let here = self.go_to_next_part(bytes, piece, header)?;
+        let part = piece.get_from(self.part_start, Ghost(bytes_of_page));
         let wanted = if here < places.len() {
             here
         } else {
@@ -877,24 +1041,21 @@ impl DifferenceReader {
         let first_group = self.unpacked / GROUP_LEN;
         let group_count = count_groups(part, self.width, first_group, wanted / GROUP_LEN);
         if group_count == 0 {
-            self.keep_next(bytes, part, here, header, first);
+            self.keep_next(Ghost(bytes_of_page), part, here, header, first);
             return Ok(0);
         }
         let count = GROUP_LEN * group_count;
         let ghost before = *self;
-        let ghost next = self.differences_here(bytes@, count as nat);
-        let ghost all = self.differences@ + next;
+        let ghost all = self.differences@ + self.differences_here(bytes_of_page, count as nat);
         let ghost start = self.differences@.len();
         proof {
-            sums_are_equal(self.differences@, all, start);
-            assert forall|i: int| 0 <= i < count implies #[trigger] all[start + i]
-                == before.smallest + packed_number(
-                part@,
-                before.width as nat,
-                GROUP_LEN * first_group + i,
-            ) by {
-                assert(all[start + i] == next[i]);
-            }
+            let width = self.width;
+            assert((self.unpacked + count) * width == 8 * ((first_group + group_count) * width))
+                by (nonlinear_arith)
+                requires
+                    self.unpacked + count == 8 * (first_group + group_count),
+            ;
+            self.has_differences_of_part(bytes_of_page, part@, count as nat);
         }
         self.last = read_groups_of(
             self.width,
@@ -913,24 +1074,179 @@ impl DifferenceReader {
         self.left -= count;
         self.differences = Ghost(all);
         proof {
-            before.next_numbers(bytes@, header@, count as nat);
-            self.stays_valid(before, bytes@, header@, count as nat);
+            self.stays_valid(before, bytes_of_page, header@, count as nat);
+            let read = places@.take(count as int);
+            before.are_converted(bytes_of_page, header@, first@, read, *convert);
             assert forall|i: int| 0 <= i < count implies is_converted(
-                bytes@,
+                bytes_of_page,
                 (first@ + i) as nat,
                 #[trigger] places[i],
                 *convert,
             ) by {
-                assert(first@ + i == start + (i + 1) as nat);
+                assert(read[i] == places[i]);
             }
         }
         Ok(count)
     }
 
+    /// The `places` have what the next numbers were converted to, and the first of these is the one
+    /// at `first`.
+    proof fn are_converted<T, F: Fn(u64) -> T>(
+        self,
+        bytes: Seq<u8>,
+        header: DeltaHeader,
+        first: nat,
+        places: Seq<T>,
+        convert: F,
+    )
+        requires
+            delta_header(bytes) == Some(header),
+            self.is_valid(bytes, header, 1),
+            places.len() <= self.left,
+            places.len() <= self.part_len - self.unpacked,
+            header.count > 0,
+            first == self.differences@.len() + 1,
+            forall|i: int|
+                0 <= i < places.len() ==> convert.ensures(
+                    (number_after(
+                        header.first_number,
+                        self.differences@ + self.differences_here(bytes, places.len()),
+                        (self.differences@.len() + i + 1) as nat,
+                    ),),
+                    #[trigger] places[i],
+                ),
+        ensures
+            forall|i: int|
+                0 <= i < places.len() ==> is_converted(
+                    bytes,
+                    (first + i) as nat,
+                    #[trigger] places[i],
+                    convert,
+                ),
+    {
+        self.next_numbers(bytes, header, places.len());
+        assert forall|i: int| 0 <= i < places.len() implies is_converted(
+            bytes,
+            (first + i) as nat,
+            #[trigger] places[i],
+            convert,
+        ) by {
+            assert(first + i == self.differences@.len() + (i + 1) as nat);
+        }
+    }
+
+    /// Leaves out some of the next `most` numbers, and returns how many. It returns 0 if there is
+    /// no whole group of them, and some numbers are kept.
+    fn skip_next<'a>(
+        &mut self,
+        bytes: BytesToRead<'a>,
+        piece: &mut Piece<'a>,
+        most: usize,
+        first: Ghost<nat>,
+    ) -> (result: Result<usize, UnaryError>)
+        requires
+            old(piece).is_of(bytes.bytes()),
+            old(self).is_in(bytes.bytes(), first@),
+            !old(self).has_kept(),
+        ensures
+            result matches Ok(count) ==> {
+                &&& final(piece).is_of(bytes.bytes())
+                &&& count <= most
+                &&& count == 0 ==> final(self).has_kept()
+                &&& final(self).is_in(bytes.bytes(), (first@ + count) as nat)
+            },
+    {
+        let ghost bytes_of_page = bytes.bytes();
+        let header = Ghost(delta_header(bytes_of_page)->0);
+        let here = self.go_to_next_part(bytes, piece, header)?;
+        let part = piece.get_from(self.part_start, Ghost(bytes_of_page));
+        let wanted = if here < most {
+            here
+        } else {
+            most
+        };
+        let first_group = self.unpacked / GROUP_LEN;
+        let group_count = count_groups(part, self.width, first_group, wanted / GROUP_LEN);
+        if group_count == 0 {
+            self.keep_next(Ghost(bytes_of_page), part, here, header, first);
+            return Ok(0);
+        }
+        let count = GROUP_LEN * group_count;
+        let ghost before = *self;
+        let ghost all = self.differences@ + self.differences_here(bytes_of_page, count as nat);
+        let ghost start = self.differences@.len();
+        proof {
+            let width = self.width;
+            assert((self.unpacked + count) * width == 8 * ((first_group + group_count) * width))
+                by (nonlinear_arith)
+                requires
+                    self.unpacked + count == 8 * (first_group + group_count),
+            ;
+            self.has_differences_of_part(bytes_of_page, part@, count as nat);
+        }
+        self.last = add_up_groups_of(
+            self.width,
+            part,
+            first_group,
+            group_count,
+            self.smallest,
+            self.last,
+            Ghost(header@.first_number),
+            Ghost(all),
+            Ghost(start),
+        );
+        self.unpacked += count;
+        self.left -= count;
+        self.differences = Ghost(all);
+        proof {
+            self.stays_valid(before, bytes_of_page, header@, count as nat);
+        }
+        Ok(count)
+    }
+
+    /// The next `count` differences are those that the numbers in `part` lead to, which are the
+    /// bytes from the start of the part on.
+    proof fn has_differences_of_part(self, bytes: Seq<u8>, part: Seq<u8>, count: nat)
+        requires
+            is_part_at(bytes, part, self.part_start as int),
+            (self.unpacked + count) * self.width <= 8 * part.len(),
+        ensures
+            ({
+                let earlier = self.differences@;
+                let all = earlier + self.differences_here(bytes, count);
+                &&& sum_of_first(all, earlier.len()) == sum_of_first(earlier, earlier.len())
+                &&& forall|i: int|
+                    0 <= i < count ==> #[trigger] all[earlier.len() + i] == self.smallest
+                        + packed_number(part, self.width as nat, self.unpacked + i)
+            }),
+    {
+        let earlier = self.differences@;
+        let here = self.differences_here(bytes, count);
+        let all = earlier + here;
+        let in_page = after(bytes, self.part_start as nat);
+        sums_are_equal(earlier, all, earlier.len());
+        assert(in_page.take(part.len() as int) =~= part);
+        assert forall|i: int| 0 <= i < count implies #[trigger] all[earlier.len() + i]
+            == self.smallest + packed_number(part, self.width as nat, self.unpacked + i) by {
+            assert(all[earlier.len() + i] == here[i]);
+            assert((self.unpacked + i + 1) * self.width <= (self.unpacked + count) * self.width)
+                by (nonlinear_arith)
+                requires
+                    i + 1 <= count,
+            ;
+            packed_number_is_in_first_bytes(
+                in_page,
+                part,
+                self.width as nat,
+                (self.unpacked + i) as nat,
+            );
+        }
+    }
+
     /// Unpacks up to `GROUP_LEN` of the next `here` numbers, and keeps them.
     fn keep_next(
         &mut self,
-        bytes: &[u8],
+        bytes: Ghost<Seq<u8>>,
         part: &[u8],
         here: usize,
         header: Ghost<DeltaHeader>,
@@ -940,7 +1256,8 @@ impl DifferenceReader {
             delta_header(bytes@) == Some(header@),
             old(self).is_valid(bytes@, header@, 1),
             first@ + old(self).left == header@.count,
-            part@ == after(bytes@, old(self).part_start as nat),
+            is_part_at(bytes@, part@, old(self).part_start as int),
+            (old(self).unpacked + here) * old(self).width <= 8 * part.len(),
             0 < here == smaller_of(
                 (old(self).part_len - old(self).unpacked) as nat,
                 old(self).left as nat,
@@ -959,20 +1276,12 @@ impl DifferenceReader {
         let ghost all = self.differences@ + self.differences_here(bytes@, count as nat);
         let ghost start = self.differences@.len();
         proof {
-            sums_are_equal(self.differences@, all, start);
-            let end = smaller_of(self.part_len as nat, (self.unpacked + self.left) as nat);
-            assert((self.unpacked + count) * self.width <= end * self.width) by (nonlinear_arith)
+            assert((self.unpacked + count) * self.width <= (self.unpacked + here) * self.width)
+                by (nonlinear_arith)
                 requires
-                    self.unpacked + count <= end,
+                    count <= here,
             ;
-            assert forall|i: int| 0 <= i < count implies #[trigger] all[start + i]
-                == before.smallest + packed_number(
-                part@,
-                before.width as nat,
-                before.unpacked + i,
-            ) by {
-                assert(all[start + i] == before.differences_here(bytes@, count as nat)[i]);
-            }
+            self.has_differences_of_part(bytes@, part@, count as nat);
         }
         let kept = read_few(
             part,
@@ -1041,8 +1350,10 @@ impl DifferenceReader {
 /// The most bits that a difference can have.
 const MOST_BITS: u32 = 64;
 
-/// How many numbers `skip` reads at once.
-const NUMBERS_LEFT_OUT_AT_ONCE: usize = 64;
+/// Whether the piece has the first `count` numbers of the part that starts at `part_start`.
+spec fn piece_has_numbers(piece: Piece<'_>, part_start: usize, width: u32, count: int) -> bool {
+    piece.has(part_start as int, 0) && count * width <= 8 * (piece.end() - part_start)
+}
 
 /// Adds the difference at `i`, which is `smallest + number`.
 proof fn add_difference(first_number: int, all: Seq<int>, i: nat, smallest: i64, number: u64)
@@ -1372,6 +1683,166 @@ fn read_groups<const WIDTH: u32, T: Copy, F: Fn(u64) -> T>(
     last
 }
 
+/// Finds the number after `group_count` groups of differences, as `read_groups` does, but not those
+/// before it.
+fn add_up_groups<const WIDTH: u32>(
+    part: &[u8],
+    first_group: usize,
+    group_count: usize,
+    smallest: i64,
+    last: u64,
+    first_number: Ghost<int>,
+    all: Ghost<Seq<int>>,
+    start: Ghost<nat>,
+) -> (new_last: u64)
+    requires
+        WIDTH <= 64,
+        first_group + group_count <= u32::MAX,
+        WIDTH == 0 || (first_group + group_count) * WIDTH + 8 <= part.len(),
+        start@ + GROUP_LEN * group_count <= all@.len(),
+        last == number_after(first_number@, all@, start@),
+        forall|i: int|
+            0 <= i < GROUP_LEN * group_count ==> #[trigger] all@[start@ + i] == smallest
+                + packed_number(part@, WIDTH as nat, GROUP_LEN * first_group + i),
+    ensures
+        new_last == number_after(
+            first_number@,
+            all@,
+            (start@ + GROUP_LEN * group_count) as nat,
+        ),
+{
+    let width = WIDTH as usize;
+    // The numbers at the same place of all groups are added up, so that the compiler can add
+    // several of them at once.
+    let mut sums = [0u64;GROUP_LEN];
+    let ghost mut added = Seq::new(GROUP_LEN as nat, |i: int| 0int);
+    proof {
+        small_numbers_are_their_bits(0);
+        assert(smallest * (GROUP_LEN * 0) == 0) by (nonlinear_arith);
+    }
+    for group in 0..group_count
+        invariant
+            width == WIDTH <= 64,
+            first_group + group_count <= u32::MAX,
+            WIDTH == 0 || (first_group + group_count) * WIDTH + 8 <= part.len(),
+            start@ + GROUP_LEN * group_count <= all@.len(),
+            forall|i: int|
+                0 <= i < GROUP_LEN * group_count ==> #[trigger] all@[start@ + i] == smallest
+                    + packed_number(part@, WIDTH as nat, GROUP_LEN * first_group + i),
+            added.len() == GROUP_LEN,
+            forall|i: int| 0 <= i < GROUP_LEN ==> #[trigger] sums[i] == bits_of(added[i]),
+            sum_of_first(all@, (start@ + GROUP_LEN * group) as nat) == sum_of_first(all@, start@)
+                + smallest * (GROUP_LEN * group) + sum_of_group(added),
+    {
+        let place = first_group + group;
+        proof {
+            assert(place * width + width <= (first_group + group_count) * width)
+                by (nonlinear_arith)
+                requires
+                    place + 1 <= first_group + group_count,
+            ;
+            assert((first_group + group_count) * width <= u32::MAX * 64) by (nonlinear_arith)
+                requires
+                    first_group + group_count <= u32::MAX,
+                    width <= 64,
+            ;
+        }
+        let group_start = place * width;
+        let numbers = read_long_group::<WIDTH>(part, group_start);
+        let ghost before = added;
+        proof {
+            let group_first = (start@ + GROUP_LEN * group) as nat;
+            assert forall|i: int| 0 <= i < GROUP_LEN implies all@[group_first + i] == smallest
+                + #[trigger] numbers[i] by {
+                let in_part = GROUP_LEN * first_group + (GROUP_LEN * group + i);
+                assert(all@[start@ + (GROUP_LEN * group + i)] == smallest + packed_number(
+                    part@,
+                    WIDTH as nat,
+                    in_part,
+                ));
+                assert(in_part * width == 8 * group_start + i * width) by (nonlinear_arith)
+                    requires
+                        in_part == 8 * (first_group + group) + i,
+                        group_start == (first_group + group) * width,
+                ;
+                assert(numbers[i] == number_at_bit(
+                    part@,
+                    (in_part * width) as nat,
+                    WIDTH as nat,
+                ));
+            }
+            add_group_to_sum(all@, group_first, smallest as int, numbers@);
+            added = Seq::new(GROUP_LEN as nat, |i: int| before[i] + numbers[i]);
+            assert(smallest * (GROUP_LEN * (group + 1)) == smallest * (GROUP_LEN * group)
+                + GROUP_LEN * smallest) by (nonlinear_arith);
+            assert forall|i: int| 0 <= i < GROUP_LEN implies bits_of(before[i]).wrapping_add(
+                #[trigger] numbers[i],
+            ) == bits_of(added[i]) by {
+                small_numbers_are_their_bits(numbers[i]);
+                add_to_bits(before[i], numbers[i] as int);
+            }
+        }
+        sums =
+        [
+            sums[0].wrapping_add(numbers[0]),
+            sums[1].wrapping_add(numbers[1]),
+            sums[2].wrapping_add(numbers[2]),
+            sums[3].wrapping_add(numbers[3]),
+            sums[4].wrapping_add(numbers[4]),
+            sums[5].wrapping_add(numbers[5]),
+            sums[6].wrapping_add(numbers[6]),
+            sums[7].wrapping_add(numbers[7]),
+        ];
+    }
+    let count = GROUP_LEN * group_count;
+    let first_half = sums[0].wrapping_add(sums[1]).wrapping_add(sums[2]).wrapping_add(sums[3]);
+    let all_sums = first_half.wrapping_add(sums[4]).wrapping_add(sums[5]).wrapping_add(
+        sums[6],
+    ).wrapping_add(sums[7]);
+    proof {
+        add_to_bits(added[0], added[1]);
+        add_to_bits(added[0] + added[1], added[2]);
+        add_to_bits(added[0] + added[1] + added[2], added[3]);
+        let half = added[0] + added[1] + added[2] + added[3];
+        add_to_bits(half, added[4]);
+        add_to_bits(half + added[4], added[5]);
+        add_to_bits(half + added[4] + added[5], added[6]);
+        add_to_bits(half + added[4] + added[5] + added[6], added[7]);
+        let before = first_number@ + sum_of_first(all@, start@);
+        bits_of_product(smallest, count as u64);
+        add_to_bits(before, smallest * count);
+        add_to_bits(before + smallest * count, sum_of_group(added));
+    }
+    last.wrapping_add((smallest as u64).wrapping_mul(count as u64)).wrapping_add(all_sums)
+}
+
+spec fn sum_of_group(numbers: Seq<int>) -> int {
+    numbers[0] + numbers[1] + numbers[2] + numbers[3] + numbers[4] + numbers[5] + numbers[6]
+        + numbers[7]
+}
+
+/// The sum with one more group, whose differences are `smallest` larger than `numbers`.
+proof fn add_group_to_sum(all: Seq<int>, start: nat, smallest: int, numbers: Seq<u64>)
+    requires
+        start + GROUP_LEN <= all.len(),
+        numbers.len() == GROUP_LEN,
+        forall|i: int| 0 <= i < GROUP_LEN ==> all[start + i] == smallest + #[trigger] numbers[i],
+    ensures
+        sum_of_first(all, start + GROUP_LEN as nat) == sum_of_first(all, start) + GROUP_LEN
+            * smallest + sum_of_group(numbers.map_values(|number: u64| number as int)),
+{
+    let at = start as int;
+    reveal_with_fuel(sum_of_first, 9);
+    assert(all[at + 0] == smallest + numbers[0]);
+    assert(all[at + 1] == smallest + numbers[1]);
+    assert(all[at + 2] == smallest + numbers[2]);
+    assert(all[at + 3] == smallest + numbers[3]);
+    assert(all[at + 4] == smallest + numbers[4]);
+    assert(all[at + 5] == smallest + numbers[5]);
+    assert(all[at + 6] == smallest + numbers[6]);
+    assert(all[at + 7] == smallest + numbers[7]);
+}
+
 /// Does what `read_groups` does if all differences of the part are the same. The compiler can then
 /// find several numbers at once.
 fn read_equal_differences<T: Copy, F: Fn(u64) -> T>(
@@ -1509,6 +1980,68 @@ macro_rules! read_groups_with_constant_width {
                     last,
                     places,
                     convert,
+                    first_number,
+                    all,
+                    start,
+                ),
+            }
+        }
+
+        /// `add_up_groups` for a width that is only known while the query runs.
+        fn add_up_groups_of(
+            width: u32,
+            part: &[u8],
+            first_group: usize,
+            group_count: usize,
+            smallest: i64,
+            last: u64,
+            first_number: Ghost<int>,
+            all: Ghost<Seq<int>>,
+            start: Ghost<nat>,
+        ) -> (new_last: u64)
+            requires
+                width <= 64,
+                first_group + group_count <= u32::MAX,
+                width == 0 || (first_group + group_count) * width + 8 <= part.len(),
+                start@ + GROUP_LEN * group_count <= all@.len(),
+                last == number_after(first_number@, all@, start@),
+                forall|i: int|
+                    0 <= i < GROUP_LEN * group_count ==> #[trigger] all@[start@ + i] == smallest
+                        + packed_number(part@, width as nat, GROUP_LEN * first_group + i),
+            ensures
+                new_last == number_after(
+                    first_number@,
+                    all@,
+                    (start@ + GROUP_LEN * group_count) as nat,
+                ),
+        {
+            match width {
+                0 => add_up_groups::<0>(
+                    part,
+                    first_group,
+                    group_count,
+                    smallest,
+                    last,
+                    first_number,
+                    all,
+                    start,
+                ),
+                $($width => add_up_groups::<$width>(
+                    part,
+                    first_group,
+                    group_count,
+                    smallest,
+                    last,
+                    first_number,
+                    all,
+                    start,
+                ),)+
+                _ => add_up_groups::<MOST_BITS>(
+                    part,
+                    first_group,
+                    group_count,
+                    smallest,
+                    last,
                     first_number,
                     all,
                     start,

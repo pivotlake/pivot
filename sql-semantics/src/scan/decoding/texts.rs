@@ -22,6 +22,7 @@ use crate::simd::prefetch::prefetch;
 use bytes::Bytes;
 use dispatch::UnaryError;
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 
@@ -400,17 +401,35 @@ fn read_split_text(
             &&& is_view_of(view, text_at(bytes.bytes(), i@ as nat), buffers_after)
         },
 {
-    let ghost before = bytes_of_buffers(buffers@);
-    let ghost all = bytes.bytes();
     let (len, end) = read_split_len(bytes, start)?;
     let text = bytes.get(start + 4, len as usize)?;
+    proof {
+        assert(text_end(bytes.bytes(), start as nat) == Some(end as nat));
+    }
+    Ok((create_view_of_buffer(text, buffers)?, end))
+}
+
+/// Creates the view of a `text` that no buffer of the column has. If it is a longer one, the column
+/// gets it as a buffer.
+fn create_view_of_buffer(text: Bytes, buffers: &mut Vec<Bytes>) -> (result: Result<
+    u128,
+    UnaryError,
+>)
+    ensures
+        result matches Ok(view) ==> {
+            let buffers_after = bytes_of_buffers(final(buffers)@);
+            &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
+            &&& is_view_of(view, Some(buffer_bytes(text)), buffers_after)
+        },
+{
+    let ghost before = bytes_of_buffers(buffers@);
     let number = buffers.len();
-    if number > u32::MAX as usize {
+    if number > u32::MAX as usize || text.len() > u32::MAX as usize {
         return Err(create_error("a column has more buffers than it can have"));
     }
+    let len = text.len() as u32;
     let view = create_view(&text, 0, len, number as u32);
     proof {
-        assert(text_end(all, start as nat) == Some(end as nat));
         assert(buffer_bytes(text).subrange(0, len as int) =~= buffer_bytes(text));
         keeps_buffers(before);
         assert(before.push(buffer_bytes(text)).take(before.len() as int) =~= before);
@@ -421,7 +440,7 @@ fn read_split_text(
             assert(bytes_of_buffers(buffers@) =~= before.push(buffer_bytes(text)));
         }
     }
-    Ok((view, end))
+    Ok(view)
 }
 
 /// Reads how long the text is that starts at `start`, and where it ends.
@@ -558,9 +577,9 @@ pub open spec fn starts_after_lengths(
         + len_of_texts(lengths, i as nat)
 }
 
-/// The same as `read_texts` for a `buffer` that starts with the lengths of all texts.
+/// The same as `read_texts` for `bytes` that start with the lengths of all texts.
 pub fn read_texts_after_lengths(
-    buffer: &Bytes,
+    bytes: &SplitBytes,
     lengths: &[u64],
     start: usize,
     places: &mut [u128],
@@ -568,49 +587,119 @@ pub fn read_texts_after_lengths(
     first: usize,
 ) -> (result: Result<usize, UnaryError>)
     requires
-        starts_after_lengths(buffer_bytes(*buffer), lengths@, first as int, start as int),
+        starts_after_lengths(bytes.bytes(), lengths@, first as int, start as int),
     ensures
         final(places).len() == old(places).len(),
         result matches Ok(end) ==> {
-            let bytes = buffer_bytes(*buffer);
+            let all = bytes.bytes();
             let buffers_after = bytes_of_buffers(final(buffers)@);
-            &&& starts_after_lengths(
-                bytes,
-                lengths@,
-                first + final(places).len(),
-                end as int,
-            )
+            &&& starts_after_lengths(all, lengths@, first + final(places).len(), end as int)
             &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
             &&& forall|i: int|
                 0 <= i < final(places).len() ==> is_view_of(
                     #[trigger] final(places)[i],
-                    text_after_lengths(bytes, (first + i) as nat),
+                    text_after_lengths(all, (first + i) as nat),
                     buffers_after,
                 )
         },
 {
-    let number = find_buffer_number(buffers, buffer)?;
-    let ghost before = bytes_of_buffers(buffers@);
+    let ghost all = bytes.bytes();
+    let ghost first_buffers = bytes_of_buffers(buffers@);
+    let len = places.len();
+    if lengths.len() - first < len {
+        return Err(create_error("a page has less texts than values"));
+    }
+    let byte_count = bytes.count_bytes()?;
+    let mut next = start;
+    let mut done = 0;
     proof {
-        keeps_buffers(before);
+        keeps_buffers(first_buffers);
     }
-    let (end, needs_buffer) = create_views_after_lengths(
-        buffer,
-        lengths,
-        start,
-        places,
-        number,
-        first,
-        Ghost(before),
-    )?;
-    if needs_buffer {
-        add_buffer(buffers, number, buffer);
+    while done < len
+        invariant
+            all == bytes.bytes(),
+            done <= len == places.len() == old(places).len(),
+            byte_count == all.len(),
+            first + len <= lengths.len(),
+            starts_after_lengths(all, lengths@, first + done, next as int),
+            has_buffers_of(bytes_of_buffers(buffers@), first_buffers),
+            first_buffers == bytes_of_buffers(old(buffers)@),
+            forall|i: int|
+                0 <= i < done ==> is_view_of(
+                    #[trigger] places[i],
+                    text_after_lengths(all, (first + i) as nat),
+                    bytes_of_buffers(buffers@),
+                ),
+        decreases len - done,
+    {
+        let ghost places_before = places@;
+        let ghost buffers_before = bytes_of_buffers(buffers@);
+        let ghost done_before = done;
+        if let Some((buffer, offset)) = bytes.find_buffer(next) {
+            let number = find_buffer_number(buffers, buffer)?;
+            let (_, rest) = places.split_at_mut(done);
+            let read = create_views_after_lengths(
+                buffer,
+                lengths,
+                offset,
+                rest,
+                number,
+                first + done,
+                Ghost(all),
+                Ghost(next - offset),
+                Ghost(buffers_before),
+            )?;
+            if read.needs_buffer {
+                add_buffer(buffers, number, buffer);
+            }
+            next = next - offset + read.end;
+            done += read.count;
+        }
+        proof {
+            let buffers = bytes_of_buffers(buffers@);
+            keeps_buffers(buffers_before);
+            has_buffers_of_all_before(buffers, buffers_before, first_buffers);
+            assert forall|i: int| 0 <= i < done implies is_view_of(
+                #[trigger] places[i],
+                text_after_lengths(all, (first + i) as nat),
+                buffers,
+            ) by {
+                if i < done_before {
+                    assert(places[i] == places_before[i]);
+                    a_text_stays(places[i], buffers_before, buffers);
+                }
+            }
+        }
+        if done < len {
+            // The next text is split over several buffers, or it is an empty one at the end.
+            let text_len = lengths[first + done] as u32 as usize;
+            let text = bytes.get(next, text_len)?;
+            let ghost places_before = places@;
+            let ghost buffers_before = bytes_of_buffers(buffers@);
+            places[done] = create_view_of_buffer(text, buffers)?;
+            next += text_len;
+            proof {
+                let buffers = bytes_of_buffers(buffers@);
+                has_buffers_of_all_before(buffers, buffers_before, first_buffers);
+                assert forall|i: int| 0 <= i < done + 1 implies is_view_of(
+                    #[trigger] places[i],
+                    text_after_lengths(all, (first + i) as nat),
+                    buffers,
+                ) by {
+                    if i < done {
+                        assert(places[i] == places_before[i]);
+                        a_text_stays(places[i], buffers_before, buffers);
+                    }
+                }
+            }
+            done += 1;
+        }
     }
-    Ok(end)
+    Ok(next)
 }
 
-/// Creates the views for `read_texts_after_lengths`. Returns where the text after the last one
-/// starts, and whether the column needs the buffer.
+/// Creates the views for `read_texts_after_lengths` of the texts that are completely in `bytes`,
+/// which are the part of `all` at `part_start`. The first one is at `start` of them.
 fn create_views_after_lengths(
     bytes: &[u8],
     lengths: &[u64],
@@ -618,100 +707,122 @@ fn create_views_after_lengths(
     places: &mut [u128],
     buffer: u32,
     first: usize,
+    all: Ghost<Seq<u8>>,
+    part_start: Ghost<int>,
     buffers: Ghost<Seq<Seq<u8>>>,
-) -> (result: Result<(usize, bool), UnaryError>)
+) -> (result: Result<TextsRead, UnaryError>)
     requires
-        starts_after_lengths(bytes@, lengths@, first as int, start as int),
+        start <= bytes.len(),
+        first + old(places).len() <= lengths.len(),
+        is_part_at(all@, bytes@, part_start@),
+        starts_after_lengths(all@, lengths@, first as int, part_start@ + start),
         can_be_buffer(buffers@, buffer as int, bytes@),
     ensures
         final(places).len() == old(places).len(),
-        result matches Ok((end, is_needed)) ==> {
+        result matches Ok(read) ==> {
+            &&& read.count <= final(places).len()
+            &&& start <= read.end <= bytes.len()
             &&& starts_after_lengths(
-                bytes@,
+                all@,
                 lengths@,
-                first + final(places).len(),
-                end as int,
+                first + read.count,
+                part_start@ + read.end,
             )
             &&& forall|i: int|
-                0 <= i < final(places).len() ==> is_view_of(
+                0 <= i < read.count ==> is_view_of(
                     #[trigger] final(places)[i],
-                    text_after_lengths(bytes@, (first + i) as nat),
-                    with_buffer(buffers@, buffer as int, bytes@, is_needed),
+                    text_after_lengths(all@, (first + i) as nat),
+                    with_buffer(buffers@, buffer as int, bytes@, read.needs_buffer),
                 )
         },
 {
     if bytes.len() > u32::MAX as usize {
         return Err(create_error("a page has more bytes than a column can have in a buffer"));
     }
-    if lengths.len() - first < places.len() {
-        return Err(create_error("a page has less texts than values"));
-    }
     let mut next = start;
-    let mut is_needed = false;
+    let mut needs_buffer = false;
     let ghost all_buffers = with_buffer(buffers@, buffer as int, bytes@, true);
     for i in 0..places.len()
         invariant
             places.len() == old(places).len(),
             first + places.len() <= lengths.len(),
             bytes.len() <= u32::MAX,
-            starts_after_lengths(bytes@, lengths@, first + i, next as int),
+            start <= next <= bytes.len(),
+            is_part_at(all@, bytes@, part_start@),
+            starts_after_lengths(all@, lengths@, first + i, part_start@ + next),
             can_be_buffer(buffers@, buffer as int, bytes@),
             all_buffers == with_buffer(buffers@, buffer as int, bytes@, true),
             forall|earlier: int|
                 #![trigger places[earlier]]
                 0 <= earlier < i ==> {
-                    let text = text_after_lengths(bytes@, (first + earlier) as nat);
+                    let text = text_after_lengths(all@, (first + earlier) as nat);
                     &&& is_view_of(places[earlier], text, all_buffers)
-                    &&& is_needed || is_view_of(places[earlier], text, buffers@)
+                    &&& needs_buffer || is_view_of(places[earlier], text, buffers@)
                 },
     {
         let len = lengths[first + i] as u32;
         if bytes.len() - next < len as usize {
-            return Err(create_error("a page ends before a text does"));
+            return Ok(TextsRead { count: i, end: next, needs_buffer });
+        }
+        proof {
+            let at = part_start@ + next;
+            assert(bytes@.subrange(next as int, next + len) =~= all@.subrange(at, at + len));
         }
         places[i] = create_view(bytes, next, len, buffer);
         if len > MOST_BYTES_IN_VIEW {
-            is_needed = true;
+            needs_buffer = true;
         }
         next += len as usize;
     }
-    Ok((next, is_needed))
+    Ok(TextsRead { count: places.len(), end: next, needs_buffer })
 }
 
 /// The same as `skip_texts` for `bytes` that start with the lengths of all texts.
 pub fn skip_texts_after_lengths(
-    bytes: &[u8],
+    bytes: &SplitBytes,
     lengths: &[u64],
     start: usize,
     first: usize,
     count: usize,
 ) -> (result: Result<usize, UnaryError>)
     requires
-        starts_after_lengths(bytes@, lengths@, first as int, start as int),
+        starts_after_lengths(bytes.bytes(), lengths@, first as int, start as int),
     ensures
         result matches Ok(end) ==> starts_after_lengths(
-            bytes@,
+            bytes.bytes(),
             lengths@,
             first + count,
             end as int,
         ),
 {
-    if lengths.len() - first < count {
+    if lengths.len() - first < count || count > u32::MAX as usize {
         return Err(create_error("a page has less texts than values"));
     }
-    let mut next = start;
+    let skipped = slice_subrange(lengths, first, first + count);
+    let mut len: u64 = 0;
     for i in 0..count
         invariant
+            count == skipped.len() <= u32::MAX,
             first + count <= lengths.len(),
-            starts_after_lengths(bytes@, lengths@, first + i, next as int),
+            skipped@ == lengths@.subrange(first as int, first + count),
+            len <= i * u32::MAX,
+            len == len_of_texts(lengths@, (first + i) as nat) - len_of_texts(
+                lengths@,
+                first as nat,
+            ),
     {
-        let len = lengths[first + i] as u32 as usize;
-        if bytes.len() - next < len {
-            return Err(create_error("a page ends before a text does"));
+        proof {
+            assert(i * u32::MAX + u32::MAX <= u64::MAX) by (nonlinear_arith)
+                requires
+                    i < u32::MAX,
+            ;
         }
-        next += len;
+        len += skipped[i] as u32 as u64;
     }
-    Ok(next)
+    if len > (bytes.count_bytes()? - start) as u64 {
+        return Err(create_error("a page ends before a text does"));
+    }
+    Ok(start + len as usize)
 }
 
 } // verus!

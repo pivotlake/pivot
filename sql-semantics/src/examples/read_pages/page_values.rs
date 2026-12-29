@@ -29,12 +29,15 @@ use crate::pipeline::views::{
 use crate::pipeline::views::{create_binary_column, create_text_column};
 #[cfg(verus_only)]
 use crate::scan::decoding::differences::is_converted;
-use crate::scan::decoding::differences::{DifferenceReader, read_numbers_from_differences};
+use crate::scan::decoding::differences::{DifferenceReader, read_all_numbers};
 use crate::scan::decoding::marks::append_booleans;
 use crate::scan::decoding::page_parts::find_boolean_runs;
+use crate::scan::decoding::pieces::{BytesToRead, Piece};
 use crate::scan::decoding::runs::RunReader;
 use crate::scan::decoding::signed_numbers::read_signed_number_at;
 use crate::scan::decoding::split_bytes::SplitBytes;
+#[cfg(verus_only)]
+use crate::scan::decoding::split_bytes::is_part_at;
 #[cfg(verus_only)]
 use crate::scan::decoding::texts::{
     has_buffers_of, is_view_of, keeps_buffers, starts_after_lengths,
@@ -327,14 +330,10 @@ impl ValuePlace {
             (PageBytes::Plain(_), PhysicalType::ByteArray) => Ok(ValuePlace::Texts(0)),
             (PageBytes::Plain(_), _) => Ok(ValuePlace::SameLength),
             (PageBytes::DeltaBinaryPacked(_), _) => {
-                Ok(ValuePlace::Integers(DifferenceReader::new(values.get_only_buffer()?)?))
+                Ok(ValuePlace::Integers(DifferenceReader::new(BytesToRead::Split(values))?))
             },
             (PageBytes::DeltaLengthByteArray(_), PhysicalType::ByteArray) => {
-                let values: &[u8] = values.get_only_buffer()?;
-                let read = read_numbers_from_differences(allocator, values, row_count)?;
-                if read.end > values.len() {
-                    return Err(create_error("a page ends before the lengths of its texts do"));
-                }
+                let read = read_all_numbers(allocator, BytesToRead::Split(values), row_count)?;
                 Ok(ValuePlace::TextsAfterLengths { lengths: read.numbers, next: read.end })
             },
             (PageBytes::Rle(_), PhysicalType::Boolean) => {
@@ -371,13 +370,12 @@ impl ValuePlace {
         match self {
             ValuePlace::SameLength => {},
             ValuePlace::Integers(reader) => {
-                reader.skip(values.get_only_buffer()?, count, Ghost(first as nat))?;
+                reader.skip(BytesToRead::Split(values), count, Ghost(first as nat))?;
             },
             ValuePlace::Texts(next) => {
                 *next = skip_texts(values, *next, count, Ghost(first as int))?;
             },
             ValuePlace::TextsAfterLengths { lengths, next } => {
-                let values: &[u8] = values.get_only_buffer()?;
                 *next = skip_texts_after_lengths(values, lengths.as_slice(), *next, first, count)?;
             },
             ValuePlace::Runs(reader) => {
@@ -515,13 +513,13 @@ pub open spec fn encoding_of(page: PageBytes<'_>) -> Option<ValueEncoding> {
 /// Reads numbers for `HeldValue::read_values`.
 fn read_numbers<T: HeldNumber>(
     place: &mut ValuePlace,
-    values: &[u8],
+    values: &SplitBytes,
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
 ) -> (result: Result<(), UnaryError>)
     requires
-        old(place).is_at(values@, stored_as.physical_type, first as nat),
+        old(place).is_at(values.bytes(), stored_as.physical_type, first as nat),
         T::is_number_for(*stored_as.column_type),
         first + old(places).len() <= usize::MAX,
     ensures
@@ -529,13 +527,13 @@ fn read_numbers<T: HeldNumber>(
         final(place).encoding() == old(place).encoding(),
         result is Ok ==> {
             &&& final(place).is_at(
-                values@,
+                values.bytes(),
                 stored_as.physical_type,
                 (first + final(places).len()) as nat,
             )
             &&& are_numbers_of(
                 final(places)@,
-                values@,
+                values.bytes(),
                 old(place).encoding(),
                 stored_as,
                 first as int,
@@ -579,26 +577,26 @@ pub open spec fn are_all_within<T: HeldNumber>(numbers: Seq<T>, size: u64) -> bo
 /// of them are within.
 fn read_next_numbers<T: HeldNumber>(
     place: &mut ValuePlace,
-    values: &[u8],
+    values: &SplitBytes,
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
 ) -> (result: Result<u64, UnaryError>)
     requires
-        old(place).is_at(values@, stored_as.physical_type, first as nat),
+        old(place).is_at(values.bytes(), stored_as.physical_type, first as nat),
     ensures
         final(places).len() == old(places).len(),
         final(place).encoding() == old(place).encoding(),
         result matches Ok(size) ==> {
             &&& are_all_within(final(places)@, size)
             &&& final(place).is_at(
-                values@,
+                values.bytes(),
                 stored_as.physical_type,
                 (first + final(places).len()) as nat,
             )
             &&& are_numbers_of(
                 final(places)@,
-                values@,
+                values.bytes(),
                 old(place).encoding(),
                 stored_as,
                 first as int,
@@ -610,22 +608,7 @@ fn read_next_numbers<T: HeldNumber>(
     let is_short = T::is_short(physical_type, column_type);
     let is_long = T::is_long(physical_type, column_type);
     match place {
-        ValuePlace::SameLength => {
-            let has_limit = matches!(column_type, Type::Decimal { .. });
-            if is_short && has_limit {
-                read_short_numbers::<T, true>(values, stored_as, first, places)
-            } else if is_short {
-                read_short_numbers::<T, false>(values, stored_as, first, places)
-            } else if is_long && has_limit {
-                read_long_numbers::<T, true>(values, stored_as, first, places)
-            } else if is_long {
-                read_long_numbers::<T, false>(values, stored_as, first, places)
-            } else if let PhysicalType::FixedLenByteArray(len) = physical_type {
-                read_digits_of_len(values, len, stored_as, first, places)
-            } else {
-                Err(create_error("a column has values of another type than its own"))
-            }
-        },
+        ValuePlace::SameLength => read_plain_numbers(values, stored_as, first, places),
         ValuePlace::Integers(reader) => {
             let first = Ghost(first as nat);
             let stored = Ghost((physical_type, *column_type));
@@ -640,14 +623,15 @@ fn read_next_numbers<T: HeldNumber>(
                             stored@.1,
                         ),
                     { T::of_short(number as u32, stored) };
-                reader.read(values, places, convert, first)?;
+                reader.read(BytesToRead::Split(values), places, convert, first)?;
                 proof {
                     assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
-                        value_of_page(values@, place.encoding(), stored_as, first@ + i),
+                        value_of_page(values.bytes(), place.encoding(), stored_as, first@ + i),
                         (#[trigger] places[i]).held(),
                         *column_type,
                     ) by {
-                        assert(is_converted(values@, (first@ + i) as nat, places[i], convert));
+                        let bytes = values.bytes();
+                        assert(is_converted(bytes, (first@ + i) as nat, places[i], convert));
                     }
                 }
             } else if is_long && matches!(physical_type, PhysicalType::Int64) {
@@ -661,14 +645,15 @@ fn read_next_numbers<T: HeldNumber>(
                             stored@.1,
                         ),
                     { T::of_long(number, stored) };
-                reader.read(values, places, convert, first)?;
+                reader.read(BytesToRead::Split(values), places, convert, first)?;
                 proof {
                     assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
-                        value_of_page(values@, place.encoding(), stored_as, first@ + i),
+                        value_of_page(values.bytes(), place.encoding(), stored_as, first@ + i),
                         (#[trigger] places[i]).held(),
                         *column_type,
                     ) by {
-                        assert(is_converted(values@, (first@ + i) as nat, places[i], convert));
+                        let bytes = values.bytes();
+                        assert(is_converted(bytes, (first@ + i) as nat, places[i], convert));
                     }
                 }
             } else {
@@ -683,6 +668,211 @@ fn read_next_numbers<T: HeldNumber>(
             Ok(u64::MAX)
         },
         _ => Err(create_error("a column of numbers has other values")),
+    }
+}
+
+/// How many bytes each value of a page has that stores them one after the other. `None` if it is
+/// not always the same number of whole bytes.
+fn find_value_len(physical_type: PhysicalType) -> (len: Option<usize>)
+    ensures
+        len matches Some(len) ==> len > 0 && len_of_value(physical_type) == len,
+{
+    match physical_type {
+        PhysicalType::Int32 | PhysicalType::Float => Some(4),
+        PhysicalType::Int64 | PhysicalType::Double => Some(8),
+        PhysicalType::FixedLenByteArray(len) if len > 0 => Some(len),
+        _ => None,
+    }
+}
+
+pub open spec fn len_of_value(physical_type: PhysicalType) -> nat {
+    match physical_type {
+        PhysicalType::Int32 | PhysicalType::Float => 4,
+        PhysicalType::Int64 | PhysicalType::Double => 8,
+        PhysicalType::FixedLenByteArray(len) => len as nat,
+        _ => 0,
+    }
+}
+
+/// A part of the values that starts with the one at `first` has the same ones from there on.
+pub proof fn a_part_has_the_same_values(
+    values: Seq<u8>,
+    part: Seq<u8>,
+    physical_type: PhysicalType,
+    column_type: Type,
+    first: nat,
+    i: nat,
+)
+    requires
+        len_of_value(physical_type) > 0,
+        is_part_at(values, part, (first * len_of_value(physical_type)) as int),
+        (i + 1) * len_of_value(physical_type) <= part.len(),
+    ensures
+        plain_value(part, physical_type, column_type, i) == plain_value(
+            values,
+            physical_type,
+            column_type,
+            first + i,
+        ),
+{
+    let len = len_of_value(physical_type) as int;
+    let start = (first + i) * len;
+    assert(start == first * len + i * len && (i + 1) * len == i * len + len && 0 <= i * len)
+        by (nonlinear_arith)
+        requires
+            start == (first + i) * len,
+            0 < len,
+            0 <= i,
+    ;
+    assert(part.subrange(i * len, i * len + len) =~= values.subrange(start, start + len));
+}
+
+/// Reads numbers that `values` have one after the other. Returns a size that all of them are
+/// within.
+fn read_plain_numbers<T: HeldNumber>(
+    values: &SplitBytes,
+    stored_as: StoredAs<'_>,
+    first: usize,
+    places: &mut [T],
+) -> (result: Result<u64, UnaryError>)
+    ensures
+        final(places).len() == old(places).len(),
+        result matches Ok(size) ==> {
+            &&& are_plain_numbers(final(places)@, values.bytes(), stored_as, first as int)
+            &&& are_all_within(final(places)@, size)
+        },
+{
+    let StoredAs { physical_type, column_type } = stored_as;
+    let ghost all = values.bytes();
+    let count = places.len();
+    let Some(len) = find_value_len(physical_type) else {
+        return Err(create_error("a column has values of another type than its own"));
+    };
+    let byte_count = values.count_bytes()?;
+    let there = byte_count / len;
+    if there < first || there - first < count {
+        return Err(create_error("a page has less values than rows"));
+    }
+    let mut piece = Piece::create_empty();
+    let mut size = 0;
+    let mut done = 0;
+    while done < count
+        invariant
+            piece.is_of(all),
+            all == values.bytes(),
+            0 < len == len_of_value(physical_type),
+            physical_type == stored_as.physical_type,
+            column_type == stored_as.column_type,
+            done <= count == places.len() == old(places).len(),
+            byte_count == all.len(),
+            first + count <= there == byte_count as nat / len as nat,
+            are_plain_numbers(places@.take(done as int), all, stored_as, first as int),
+            are_all_within(places@.take(done as int), size),
+        decreases count - done,
+    {
+        proof {
+            assert((first + done) * len + len <= there * len <= all.len()) by (nonlinear_arith)
+                requires
+                    first + done + 1 <= there,
+                    there == all.len() as int / len as int,
+                    len > 0,
+            ;
+        }
+        let start = (first + done) * len;
+        piece.go_to(BytesToRead::Split(values), start, len)?;
+        let part = piece.get_from(start, Ghost(all));
+        let in_part = part.len() / len;
+        let here = if in_part < count - done {
+            in_part
+        } else {
+            count - done
+        };
+        proof {
+            assert(0 < in_part && in_part * len <= part.len()) by (nonlinear_arith)
+                requires
+                    in_part == part.len() as int / len as int,
+                    0 < len <= part.len(),
+            ;
+        }
+        let ghost before = places@;
+        let ghost size_before = size;
+        let (_, rest) = places.split_at_mut(done);
+        let (places_here, _) = rest.split_at_mut(here);
+        let size_here = read_numbers_of_piece(part, stored_as, places_here)?;
+        size |= size_here;
+        proof {
+            assert(size_before <= size && size_here <= size) by (bit_vector)
+                requires
+                    size == size_before | size_here,
+            ;
+            assert forall|i: int| 0 <= i < done + here implies {
+                let place = #[trigger] places@.take(done + here)[i];
+                &&& place.is_within(size)
+                &&& is_stored_as(
+                    plain_value(all, physical_type, *column_type, (first + i) as nat),
+                    place.held(),
+                    *column_type,
+                )
+            } by {
+                if i < done {
+                    assert(places[i] == before.take(done as int)[i]);
+                    places[i].is_within_a_larger_one(size_before, size);
+                } else {
+                    let k = i - done;
+                    assert(places[i] == places_here[k]);
+                    places[i].is_within_a_larger_one(size_here, size);
+                    assert((k + 1) * len <= in_part * len) by (nonlinear_arith)
+                        requires
+                            k + 1 <= in_part,
+                    ;
+                    a_part_has_the_same_values(
+                        all,
+                        part@,
+                        physical_type,
+                        *column_type,
+                        (first + done) as nat,
+                        k as nat,
+                    );
+                }
+            }
+        }
+        done += here;
+    }
+    proof {
+        assert(places@.take(count as int) =~= places@);
+    }
+    Ok(size)
+}
+
+/// The same for the first numbers of `bytes`, which are in one piece.
+fn read_numbers_of_piece<T: HeldNumber>(
+    bytes: &[u8],
+    stored_as: StoredAs<'_>,
+    places: &mut [T],
+) -> (result: Result<u64, UnaryError>)
+    ensures
+        final(places).len() == old(places).len(),
+        result matches Ok(size) ==> {
+            &&& are_plain_numbers(final(places)@, bytes@, stored_as, 0)
+            &&& are_all_within(final(places)@, size)
+        },
+{
+    let StoredAs { physical_type, column_type } = stored_as;
+    let is_short = T::is_short(physical_type, column_type);
+    let is_long = T::is_long(physical_type, column_type);
+    let has_limit = matches!(column_type, Type::Decimal { .. });
+    if is_short && has_limit {
+        read_short_numbers::<T, true>(bytes, stored_as, 0, places)
+    } else if is_short {
+        read_short_numbers::<T, false>(bytes, stored_as, 0, places)
+    } else if is_long && has_limit {
+        read_long_numbers::<T, true>(bytes, stored_as, 0, places)
+    } else if is_long {
+        read_long_numbers::<T, false>(bytes, stored_as, 0, places)
+    } else if let PhysicalType::FixedLenByteArray(len) = physical_type {
+        read_digits_of_len(bytes, len, stored_as, 0, places)
+    } else {
+        Err(create_error("a column has values of another type than its own"))
     }
 }
 
@@ -1168,7 +1358,7 @@ impl HeldValue for u128 {
             },
             ValuePlace::TextsAfterLengths { lengths, next } => {
                 *next = read_texts_after_lengths(
-                    values.get_only_buffer()?,
+                    values,
                     lengths.as_slice(),
                     *next,
                     places,
@@ -1316,7 +1506,7 @@ macro_rules! hold_numbers {
                 proof {
                     keeps_buffers(bytes_of_buffers(buffers@));
                 }
-                read_numbers(place, values.get_only_buffer()?, stored_as, first, places)
+                read_numbers(place, values, stored_as, first, places)
             }
 
             fn can_pick(physical_type: PhysicalType, column_type: &Type) -> bool {
@@ -1330,7 +1520,7 @@ macro_rules! hold_numbers {
                 picked: &[u32],
                 places: &mut [$number],
             ) -> Result<(), UnaryError> {
-                read_picked_numbers(values.get_only_buffer()?, stored_as, first, picked, places)
+                read_picked_numbers(values, stored_as, first, picked, places)
             }
 
             fn create_zero() -> $number {

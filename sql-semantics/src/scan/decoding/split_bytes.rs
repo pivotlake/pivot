@@ -118,6 +118,33 @@ impl SplitBytes {
         Ok(&self.buffers[0])
     }
 
+    pub fn count_bytes(&self) -> (result: Result<usize, UnaryError>)
+        ensures
+            result matches Ok(count) ==> count == self.bytes().len(),
+    {
+        let mut count: usize = 0;
+        proof {
+            nothing_is_joined();
+            assert(self.buffers@.take(0) =~= Seq::empty());
+        }
+        for i in 0..self.buffers.len()
+            invariant
+                count == joined(self.buffers@.take(i as int)).len(),
+        {
+            proof {
+                joined_up_to(self.buffers@, i as int);
+            }
+            let Some(more) = count.checked_add(self.buffers[i].len()) else {
+                return Err(create_error("a page has more bytes than there can be"));
+            };
+            count = more;
+        }
+        proof {
+            assert(self.buffers@.take(self.buffers.len() as int) =~= self.buffers@);
+        }
+        Ok(count)
+    }
+
     /// The buffer that has the byte at `position`, and where. `None` if there are less bytes.
     pub fn find_buffer(&self, position: usize) -> (found: Option<(&Bytes, usize)>)
         ensures
