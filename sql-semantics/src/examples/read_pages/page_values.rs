@@ -467,10 +467,6 @@ pub open spec fn encoding_of(page: PageBytes<'_>) -> Option<ValueEncoding> {
     }
 }
 
-/// How many numbers are read before it is checked whether they fit. They are still in the cache
-/// then.
-const NUMBERS_AT_ONCE: usize = 1024;
-
 /// Reads numbers for `HeldValue::read_values`.
 fn read_numbers<T: HeldNumber>(
     place: &ValuePlace,
@@ -497,71 +493,9 @@ fn read_numbers<T: HeldNumber>(
             &&& do_all_fit(final(places)@, *stored_as.column_type)
         },
 {
-    let len = places.len();
-    let mut done = 0;
-    while done < len
-        invariant
-            done <= len == places.len() == old(places).len(),
-            first + len <= usize::MAX,
-            place.has_integers_of(values@),
-            done > 0 ==> place.is_at_any(),
-            T::is_number_for(*stored_as.column_type),
-            are_numbers_of(
-                places@.take(done as int),
-                values@,
-                place.encoding(),
-                stored_as,
-                first as int,
-            ),
-            do_all_fit(places@.take(done as int), *stored_as.column_type),
-        decreases len - done,
-    {
-        let ghost before = places@;
-        let count = if len - done < NUMBERS_AT_ONCE {
-            len - done
-        } else {
-            NUMBERS_AT_ONCE
-        };
-        let (_, rest) = places.split_at_mut(done);
-        let (next, _) = rest.split_at_mut(count);
-        read_next_numbers(place, values, stored_as, first + done, next)?;
-        if !T::do_fit(next, stored_as.column_type) {
-            return Err(create_error("a decimal has more digits than its column can have"));
-        }
-        let ghost read = next@;
-        done += count;
-        proof {
-            let all = places@.take(done as int);
-            assert forall|i: int| 0 <= i < done implies all[i] == if i < done - count {
-                before[i]
-            } else {
-                read[i - (done - count)]
-            } by {}
-            assert forall|i: int| 0 <= i < done implies #[trigger] fits(
-                all[i].held(),
-                *stored_as.column_type,
-            ) by {
-                if i < done - count {
-                    assert(all[i] == before.take(done - count)[i]);
-                }
-            }
-            assert forall|i: int| 0 <= i < done implies is_stored_as(
-                value_of_page(values@, place.encoding(), stored_as, first + i),
-                (#[trigger] all[i]).held(),
-                *stored_as.column_type,
-            ) by {
-                if i < done - count {
-                    assert(all[i] == before.take(done - count)[i]);
-                } else {
-                    let k = i - (done - count);
-                    assert(all[i] == read[k]);
-                    assert(first + (done - count) + k == first + i);
-                }
-            }
-        }
-    }
-    proof {
-        assert(places@.take(len as int) =~= places@);
+    read_next_numbers(place, values, stored_as, first, places)?;
+    if !T::do_fit(places, stored_as.column_type) {
+        return Err(create_error("a decimal has more digits than its column can have"));
     }
     Ok(())
 }
@@ -617,7 +551,7 @@ fn read_next_numbers<T: HeldNumber>(
             } else if is_long {
                 read_long_numbers(values, stored_as, first, places)
             } else if let PhysicalType::FixedLenByteArray(len) = physical_type {
-                read_digits(values, len, stored_as, first, places)
+                read_digits_of_len(values, len, stored_as, first, places)
             } else {
                 Err(create_error("a column has values of another type than its own"))
             }
@@ -823,70 +757,59 @@ fn read_long_numbers<T: HeldNumber>(
     Ok(())
 }
 
-/// Reads decimals that have `digits_len` bytes each, where the first one is the most significant.
-fn read_digits<T: HeldNumber>(
+/// Reads decimals that have `LEN` bytes each, where the first one is the most significant. The
+/// compiler knows how to shift each of them, because `LEN` is a constant.
+fn read_digits<T: HeldNumber, const LEN: usize>(
     values: &[u8],
-    digits_len: usize,
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
 ) -> (result: Result<(), UnaryError>)
     requires
-        stored_as.physical_type == PhysicalType::FixedLenByteArray(digits_len),
+        stored_as.physical_type == PhysicalType::FixedLenByteArray(LEN),
+        T::are_digits_in(*stored_as.column_type),
+        0 < LEN <= 16,
     ensures
         final(places).len() == old(places).len(),
         result is Ok ==> are_plain_numbers(final(places)@, values@, stored_as, first as int),
 {
-    let column_type = stored_as.column_type;
-    if digits_len == 0 || digits_len > 16 {
-        return Err(create_error("a decimal has more bytes than one can have"));
-    }
+    let ghost column_type = *stored_as.column_type;
     let len = places.len();
-    let bytes = find_bytes(values, digits_len, first, len)?;
+    let bytes = find_bytes(values, LEN, first, len)?;
     for i in 0..len
         invariant
             len == places.len() == old(places).len(),
-            0 < digits_len <= 16,
-            bytes.len() == len * digits_len,
-            (first + len) * digits_len <= values.len(),
-            bytes@ == values@.subrange(first * digits_len, (first + len) * digits_len),
-            stored_as.physical_type == PhysicalType::FixedLenByteArray(digits_len),
+            0 < LEN <= 16,
+            bytes.len() == len * LEN,
+            (first + len) * LEN <= values.len(),
+            bytes@ == values@.subrange(first * LEN, (first + len) * LEN),
+            stored_as.physical_type == PhysicalType::FixedLenByteArray(LEN),
             column_type == stored_as.column_type,
+            T::are_digits_in(column_type),
             are_plain_numbers(places@.take(i as int), values@, stored_as, first as int),
     {
         let ghost before = places@;
         proof {
-            assert(0 <= i * digits_len && i * digits_len + digits_len <= len * digits_len)
-                by (nonlinear_arith)
+            assert(0 <= i * LEN && i * LEN + LEN <= len * LEN) by (nonlinear_arith)
                 requires
                     i < len,
             ;
-            assert((first + i) * digits_len == first * digits_len + i * digits_len)
-                by (nonlinear_arith);
-            assert((first + len) * digits_len == first * digits_len + len * digits_len)
-                by (nonlinear_arith);
+            assert((first + i) * LEN == first * LEN + i * LEN) by (nonlinear_arith);
+            assert((first + len) * LEN == first * LEN + len * LEN) by (nonlinear_arith);
         }
-        let start = i * digits_len;
-        let digits = read_signed_number_at(bytes, start, digits_len);
-        let Some(value) = T::of_digits(digits, column_type) else {
+        let start = i * LEN;
+        let digits = read_signed_number_at(bytes, start, LEN);
+        let Some(value) = T::of_digits(digits, Ghost(column_type)) else {
             return Err(create_error("a decimal has more digits than its column can have"));
         };
         places[i] = value;
         proof {
-            let at = (first + i) * digits_len;
-            assert(bytes@.subrange(start as int, start + digits_len) =~= values@.subrange(
-                at,
-                at + digits_len,
-            ));
+            let at = (first + i) * LEN;
+            assert(bytes@.subrange(start as int, start + LEN) =~= values@.subrange(at, at + LEN));
             assert forall|j: int| 0 <= j < i + 1 implies is_stored_as(
-                plain_value(
-                    values@,
-                    stored_as.physical_type,
-                    *column_type,
-                    (first + j) as nat,
-                ),
+                plain_value(values@, stored_as.physical_type, column_type, (first + j) as nat),
                 (#[trigger] places@.take(i + 1)[j]).held(),
-                *column_type,
+                column_type,
             ) by {
                 if j < i {
                     assert(before.take(i as int)[j] == places@.take(i + 1)[j]);
@@ -1002,6 +925,47 @@ impl HeldValue for u128 {
 }
 
 } // verus!
+
+macro_rules! read_digits_with_constant_len {
+    ($($len:literal)+) => {
+        verus! {
+
+        /// `read_digits` for a length that is only known while the query runs.
+        fn read_digits_of_len<T: HeldNumber>(
+            values: &[u8],
+            digits_len: usize,
+            stored_as: StoredAs<'_>,
+            first: usize,
+            places: &mut [T],
+        ) -> (result: Result<(), UnaryError>)
+            requires
+                stored_as.physical_type == PhysicalType::FixedLenByteArray(digits_len),
+            ensures
+                final(places).len() == old(places).len(),
+                result is Ok ==> are_plain_numbers(
+                    final(places)@,
+                    values@,
+                    stored_as,
+                    first as int,
+                ),
+        {
+            if !T::are_digits(stored_as.column_type) {
+                return Err(create_error("a column has values of another type than its own"));
+            }
+            match digits_len {
+                $($len => read_digits::<T, $len>(values, stored_as, first, places),)+
+                _ => Err(create_error("a decimal has more bytes than one can have")),
+            }
+        }
+
+        } // verus!
+    };
+}
+
+read_digits_with_constant_len! {
+    1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+}
+
 /// Numbers of these types are read the same way.
 macro_rules! hold_numbers {
     ($($number:ident)+) => {

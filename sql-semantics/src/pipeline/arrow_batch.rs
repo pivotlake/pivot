@@ -12,7 +12,7 @@ use arrow_array::types::{Decimal64Type, Decimal128Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StructArray, make_array};
 use arrow_buffer::NullBuffer;
 use arrow_cast::{CastOptions, cast_with_options};
-use arrow_schema::{ArrowError, DataType, Schema};
+use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use dispatch::arrays::take;
 use dispatch::arrays::variant::unify_variant_layouts;
@@ -68,11 +68,15 @@ pub(crate) fn reinterpret_column(
 }
 
 /// The integers that Arrow holds for `column`, as values of a `data_type`.
-fn reinterpret_as_type(column: &ArrayRef, data_type: &DataType) -> Result<ArrayRef, ArrowError> {
+pub(crate) fn reinterpret_as_type(
+    column: &ArrayRef,
+    data_type: &DataType,
+) -> Result<ArrayRef, ArrowError> {
+    if column.data_type() == data_type {
+        return Ok(column.clone());
+    }
     // Arrow holds a boolean as a bit, so these need a new column.
-    if column.data_type() != data_type
-        && (*column.data_type() == DataType::Boolean || *data_type == DataType::Boolean)
-    {
+    if *column.data_type() == DataType::Boolean || *data_type == DataType::Boolean {
         return convert_to_type(column, data_type);
     }
     let data = column.to_data().into_builder().data_type(data_type.clone());
@@ -174,6 +178,22 @@ pub(crate) fn create(columns: Vec<ArrayRef>) -> RecordBatch {
         .enumerate()
         .map(|(i, column)| (i.to_string(), column, true));
     RecordBatch::try_from_iter_with_nullable(columns).expect("the columns have as many values")
+}
+
+pub(crate) fn create_with_last_schema(
+    columns: Vec<ArrayRef>,
+    last_schema: &mut Option<SchemaRef>,
+) -> RecordBatch {
+    let data_types = || columns.iter().map(|column| column.data_type());
+    if let Some(schema) = last_schema
+        && data_types().eq(schema.fields().iter().map(|field| field.data_type()))
+    {
+        return RecordBatch::try_new(schema.clone(), columns)
+            .expect("the columns have as many values");
+    }
+    let batch = create(columns);
+    *last_schema = Some(batch.schema());
+    batch
 }
 
 pub(crate) fn concat(batches: Vec<RecordBatch>) -> RecordBatch {

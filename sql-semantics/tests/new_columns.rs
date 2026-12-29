@@ -1,8 +1,8 @@
 //! Writes columns into the memory of the ring, and selects rows into it.
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Decimal64Array, Decimal128Array, Int64Array, RecordBatch,
-    StringViewArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Decimal128Array, Int32Array,
+    Int64Array, RecordBatch, StringViewArray,
 };
 use arrow_schema::DataType;
 use dispatch::UnaryError;
@@ -16,7 +16,7 @@ use sql_semantics::pipeline::column_value::{
 };
 use sql_semantics::pipeline::new_column::{
     ArrowNumber, ColumnBuilder, MAX_NEW_ROWS, create_boolean_column, create_column,
-    create_column_with_nulls, create_decimal_column,
+    create_column_with_nulls, create_decimal_column, reinterpret_values,
 };
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use std::sync::Arc;
@@ -249,6 +249,44 @@ fn a_list_of_digits_becomes_decimals() {
     ] {
         assert_eq!(column.data_type(), &physical_arrow_type(&column_type));
     }
+}
+
+#[test]
+fn the_integers_of_a_column_get_another_type() {
+    let days: ArrayRef = Arc::new(Int32Array::from(vec![Some(3), None, Some(-7)]));
+    let times: ArrayRef = Arc::new(Int64Array::from(vec![Some(i64::MIN), None]));
+
+    let same = reinterpret_values(&days, &Type::Int32).unwrap();
+    let dates = reinterpret_values(&days, &Type::Date).unwrap();
+    let timestamps = reinterpret_values(&times, &Type::Timestamp).unwrap();
+
+    assert_eq!(same.as_ref(), days.as_ref());
+    let expected = Date32Array::from(vec![Some(3), None, Some(-7)]);
+    assert_eq!(dates.as_ref(), &expected as &dyn Array);
+    assert_eq!(
+        timestamps.data_type(),
+        &physical_arrow_type(&Type::Timestamp)
+    );
+    let integers = reinterpret_values(&timestamps, &Type::Int64).unwrap();
+    assert_eq!(integers.as_ref(), times.as_ref());
+}
+
+#[test]
+fn batches_with_the_same_types_have_the_same_schema() {
+    let numbers = |value: i64| -> ArrayRef { Arc::new(Int64Array::from(vec![value; 3])) };
+    let days: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let mut last_schema = None;
+
+    let first = RecordBatch::create_with_last_schema(vec![numbers(1)], &mut last_schema);
+    let second = RecordBatch::create_with_last_schema(vec![numbers(2)], &mut last_schema);
+    let other = RecordBatch::create_with_last_schema(vec![days.clone()], &mut last_schema);
+    let both = RecordBatch::create_with_last_schema(vec![days, numbers(3)], &mut last_schema);
+
+    assert!(Arc::ptr_eq(&first.schema(), &second.schema()));
+    assert_eq!(second, RecordBatch::create(vec![numbers(2)]));
+    assert_eq!(other, RecordBatch::create(other.columns().to_vec()));
+    assert_eq!(both, RecordBatch::create(both.columns().to_vec()));
+    assert_eq!(last_schema, Some(both.schema()));
 }
 
 #[test]
