@@ -232,6 +232,25 @@ impl SplitRunReader {
         run
     }
 
+    /// Leaves out the next runs, as many as have `most` numbers together at the most. Returns how
+    /// many numbers they have. This stops where a run is not completely in the piece.
+    #[inline(always)]
+    pub fn pass_runs(&mut self, most: usize, all: Ghost<Seq<u8>>) -> (count: usize)
+        requires
+            old(self).is_in(all@),
+        ensures
+            count <= most,
+            final(self).is_in(all@),
+            final(self).width() == old(self).width(),
+            are_next_numbers(old(self).numbers_left(all@), final(self).numbers_left(all@), count),
+    {
+        let count = self.reader.pass_runs(&self.piece, most);
+        proof {
+            assert(old(self).numbers_left(all@).skip(count as int) =~= self.numbers_left(all@));
+        }
+        count
+    }
+
     /// Leaves out the next `count` numbers. Fails if there are less.
     pub fn skip_numbers(&mut self, all: &SplitBytes, count: usize) -> (result: Result<
         (),

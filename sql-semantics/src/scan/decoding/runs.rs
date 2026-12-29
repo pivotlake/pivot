@@ -230,7 +230,7 @@ pub proof fn runs_are_in_first_bytes(bytes: Seq<u8>, first: Seq<u8>, width: nat)
 const RUNS_LOOKED_AT: usize = 16;
 
 /// Runs with less numbers are short.
-const SHORT_RUN_LEN: usize = 32;
+pub const SHORT_RUN_LEN: usize = 32;
 
 /// Which of the numbers in the runs of a page is the next one. It does not have the bytes, so an
 /// operator can keep it until it gets to the later rows of the page.
@@ -602,6 +602,69 @@ impl RunReader {
         }
     }
 
+    /// Leaves out the next runs, as many as have `most` numbers together at the most. Returns how
+    /// many numbers they have. This only leaves out whole runs that are completely in `bytes`, and
+    /// none if there are numbers left of the last one.
+    #[inline(never)]
+    pub fn pass_runs(&mut self, bytes: &[u8], most: usize) -> (count: usize)
+        requires
+            old(self).is_in(bytes@),
+        ensures
+            count <= most,
+            final(self).is_in(bytes@),
+            final(self).width() == old(self).width(),
+            final(self).end(bytes@) == old(self).end(bytes@),
+            are_next_numbers(
+                old(self).numbers_left(bytes@),
+                final(self).numbers_left(bytes@),
+                count,
+            ),
+    {
+        let ghost all = self.numbers_left(bytes@);
+        let width = self.width;
+        proof {
+            assert(all.skip(0) =~= all);
+        }
+        let Some(start) = self.find_next_run() else {
+            return 0;
+        };
+        let mut next = start;
+        let mut passed = 0;
+        while next < bytes.len()
+            invariant
+                width <= MAX_WIDTH,
+                passed <= most,
+                next <= bytes.len(),
+                next + end_of_runs(after(bytes@, next as nat), width as nat) == self.end(bytes@),
+                are_next_numbers(
+                    all,
+                    numbers_in_runs(after(bytes@, next as nat), width as nat),
+                    passed,
+                ),
+            decreases bytes.len() - next,
+        {
+            let Some((count, end)) = find_end_of_run(bytes, width, next) else {
+                break ;
+            };
+            if count > most - passed {
+                break ;
+            }
+            proof {
+                numbers_after_more(
+                    all,
+                    numbers_in_runs(after(bytes@, next as nat), width as nat),
+                    numbers_in_runs(after(bytes@, end as nat), width as nat),
+                    passed,
+                    count,
+                );
+            }
+            next = end;
+            passed += count;
+        }
+        self.go_to_run(bytes, next);
+        passed
+    }
+
     /// Leaves out the next `count` numbers. Fails if there are less.
     pub fn skip_numbers(&mut self, bytes: &[u8], count: usize) -> (result: Result<(), UnaryError>)
         requires
@@ -718,6 +781,72 @@ impl RunReader {
         }
         Ok(())
     }
+}
+
+/// How many numbers the run has that starts at `start`, and where the next one does. `None` if not
+/// all of it is there. The two kinds of runs often take turns, so this is without a branch for them.
+#[inline(always)]
+fn find_end_of_run(bytes: &[u8], width: u32, start: usize) -> (found: Option<(usize, usize)>)
+    requires
+        width <= MAX_WIDTH,
+        start <= bytes.len(),
+    ensures
+        found matches Some((count, end)) ==> {
+            &&& start < end <= bytes.len()
+            &&& are_next_numbers(
+                numbers_in_runs(after(bytes@, start as nat), width as nat),
+                numbers_in_runs(after(bytes@, end as nat), width as nat),
+                count,
+            )
+            &&& start + end_of_runs(after(bytes@, start as nat), width as nat) == end
+                + end_of_runs(after(bytes@, end as nat), width as nat)
+        },
+{
+    let ghost rest = after(bytes@, start as nat);
+    let Ok((header, header_len)) = read_varint(skip_bytes(bytes, start)) else {
+        return None;
+    };
+    if header > u32::MAX as u64 {
+        return None;
+    }
+    let half = (header >> 1) as usize;
+    let is_repeated = header & 1 == 0;
+    proof {
+        assert(header >> 1 == header / 2) by (bit_vector);
+        assert(header & 1 == header % 2) by (bit_vector);
+        assert(half * width <= u32::MAX * MAX_WIDTH) by (nonlinear_arith)
+            requires
+                half <= u32::MAX,
+                width <= MAX_WIDTH,
+        ;
+    }
+    let count = if is_repeated {
+        half
+    } else {
+        half * 8
+    };
+    let len = if is_repeated {
+        (width as usize + 7) / 8
+    } else {
+        half * width as usize
+    };
+    if len > bytes.len() - start - header_len {
+        return None;
+    }
+    let end = start + header_len + len;
+    proof {
+        let run = after(rest, header_len as nat);
+        let later = numbers_in_runs(after(bytes@, end as nat), width as nat);
+        assert(after(run, len as nat) =~= after(bytes@, end as nat));
+        let numbers = if is_repeated {
+            repeat(number_of(run.take(len as int)), half as nat)
+        } else {
+            unpack(run, width as nat, count as nat)
+        };
+        assert(numbers_in_runs(rest, width as nat) == numbers + later);
+        assert((numbers + later).skip(count as int) =~= later);
+    }
+    Some((count, end))
 }
 
 /// The most numbers that a run has whose header is a single byte.

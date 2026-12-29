@@ -16,9 +16,9 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::packed_numbers::{GROUP_LEN, read_packed_number, unpack_numbers};
-use crate::scan::decoding::runs::{Run, fill_places};
+use crate::scan::decoding::runs::{Run, SHORT_RUN_LEN, fill_places};
 #[cfg(verus_only)]
-use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run};
+use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run, numbers_after_more};
 use crate::scan::decoding::split_bytes::SplitBytes;
 use crate::scan::decoding::split_runs::SplitRunReader;
 use crate::scan::decoding::value_tables::{ValueTable, are_less};
@@ -188,6 +188,21 @@ pub fn read_picked_positions<T: Copy>(
         }
         done += count;
         passed = run_end;
+        if count == 0 && run.count() < SHORT_RUN_LEN {
+            let ghost before = reader.numbers_left(bytes.bytes());
+            let rows_between = (picked[done] - first) as usize - passed;
+            let count = reader.pass_runs(rows_between, Ghost(bytes.bytes()));
+            proof {
+                numbers_after_more(
+                    all,
+                    before,
+                    reader.numbers_left(bytes.bytes()),
+                    passed,
+                    count,
+                );
+            }
+            passed += count;
+        }
     }
     Ok(())
 }
