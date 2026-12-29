@@ -42,6 +42,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `items_selling_below_average` | q65 | 3.22 s | 0.82 s | the same 100 rows in the same order; also for another month (3.31 s → 0.78 s) |
 | `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
 | `customers_by_sales_after_returns` | q93 | 1.42 s | 1.15 s | the same 100 rows in the same order; also for another reason (1.43 s → 1.15 s) |
+| `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -157,4 +158,9 @@ Notes:
   where pivot's plans take 0.52 s and 1.5 s. Each keeps the scan of the sales as a piece of its
   own, which the selective scan is to replace. They are about 900 lines each, of which about 350
   name the parts of the plan.
+- `counties_growing_on_web` follows the customers functions with addresses in place of customers:
+  the sales of one address and quarter are added up and sent to the worker that owns the
+  address, which adds them into the sums of its own counties; one worker merges the sums by the
+  county's name and makes the comparisons and ratios. Only the three quarters of the year are
+  read. Half of its samples are in pivot's scan.
 
