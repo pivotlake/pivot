@@ -71,9 +71,9 @@ impl StoredPage {
 /// What a range decodes one leaf from.
 pub struct RangeColumn {
     /// The leaf's dictionary, built once by the cutter, when its chunk has
-    /// one.
+    /// one and the cutter does not keep the page instead.
     pub dictionary: Option<SharedDictionary>,
-    /// The page the dictionary was built from, when the cutter keeps it.
+    /// The page with the dictionary, when the cutter keeps it.
     pub dictionary_page: Option<Arc<DictionaryPage>>,
     /// The pages holding the range's rows, in page order.
     pub pages: Vec<Arc<StoredPage>>,
@@ -229,6 +229,10 @@ impl RowGroupPages {
         &self.metadata
     }
 
+    pub(crate) fn plan(&self) -> &DecodePlan {
+        &self.plan
+    }
+
     pub(crate) fn range_count(&self) -> usize {
         self.ranges.len()
     }
@@ -238,7 +242,7 @@ impl RowGroupPages {
         self.columns[column].dictionary = Some(dictionary);
     }
 
-    /// Keeps the page the dictionary of `column` was built from.
+    /// Keeps the page with the dictionary of `column`.
     pub(crate) fn insert_dictionary_page(&mut self, column: usize, page: DictionaryPage) {
         self.columns[column].dictionary_page = Some(Arc::new(page));
     }
@@ -279,7 +283,8 @@ impl RowGroupPages {
             .columns
             .iter()
             .map(|pages| {
-                if pages.needs_dictionary && pages.dictionary.is_none() {
+                let has_dictionary = pages.dictionary.is_some() || pages.dictionary_page.is_some();
+                if pages.needs_dictionary && !has_dictionary {
                     0
                 } else {
                     pages.contiguous_end_row

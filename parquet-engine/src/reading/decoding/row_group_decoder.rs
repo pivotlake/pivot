@@ -126,6 +126,11 @@ impl DecodePlan {
         decoder.untransformed_leaf()
     }
 
+    /// Whether the dictionary of decoded leaf `leaf` can prune the row group.
+    pub fn has_eq_constant(&self, leaf: usize) -> bool {
+        self.eq_constants.iter().any(|&(own, _)| own == leaf)
+    }
+
     /// What output column `column` reads out of a variant, if it does.
     pub fn variant_read(&self, column: usize) -> Option<VariantRead<'_>> {
         self.column_decoders[column].variant_read()
