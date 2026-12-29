@@ -9,6 +9,9 @@ use crate::facts::packed_bits::number_is_a_bit;
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
 use crate::pipeline::bitmaps::is_bit_set;
+use crate::pipeline::blocks::write_block;
+#[cfg(verus_only)]
+use crate::pipeline::bytes::number_of;
 use crate::pipeline::bytes::{read_u32, read_u64};
 #[cfg(verus_only)]
 use crate::pipeline::new_column::{has_mark, values_or_nulls};
@@ -746,6 +749,133 @@ fn read_short_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
     Ok(size)
 }
 
+/// How many numbers are read together if there is a limit for them.
+const NUMBERS_AT_ONCE: usize = 8;
+
+/// Whether `number` is the one at `i` of those in `bytes`, which have 8 bytes each.
+spec fn is_long_number<T: HeldNumber>(
+    number: T,
+    bytes: Seq<u8>,
+    i: int,
+    stored: (PhysicalType, Type),
+) -> bool {
+    let bits = number_of(bytes.subrange(8 * i, 8 * i + 8)) as u64;
+    is_stored_as(value_of_long(bits, stored.0, stored.1), number.held(), stored.1)
+}
+
+#[inline(always)]
+fn read_long_number<T: HeldNumber>(
+    bytes: &[u8],
+    i: usize,
+    stored: Ghost<(PhysicalType, Type)>,
+) -> (number: T)
+    requires
+        T::is_long_in(stored@.0, stored@.1),
+        8 * i + 8 <= bytes.len(),
+    ensures
+        is_long_number(number, bytes@, i as int, stored@),
+{
+    T::of_long(read_u64(bytes, 8 * i), stored)
+}
+
+/// Reads as many of the numbers in `bytes` as there are in whole groups. Returns a size that all of
+/// them are within. Each place of a group has a size of its own, so that the compiler can read and
+/// check several numbers at once.
+fn read_groups_of_long_numbers<T: HeldNumber>(
+    bytes: &[u8],
+    places: &mut [T],
+    stored: Ghost<(PhysicalType, Type)>,
+) -> (size: u64)
+    requires
+        T::is_long_in(stored@.0, stored@.1),
+        bytes.len() == 8 * old(places).len(),
+    ensures
+        final(places).len() == old(places).len(),
+        forall|i: int|
+            0 <= i < final(places).len() / NUMBERS_AT_ONCE * NUMBERS_AT_ONCE ==> {
+                &&& is_long_number(#[trigger] final(places)[i], bytes@, i, stored@)
+                &&& final(places)[i].is_within(size)
+            },
+{
+    let group_count = places.len() / NUMBERS_AT_ONCE;
+    let mut sizes = [0u64;NUMBERS_AT_ONCE];
+    for group in 0..group_count
+        invariant
+            T::is_long_in(stored@.0, stored@.1),
+            bytes.len() == 8 * places.len(),
+            places.len() == old(places).len(),
+            group_count == places@.len() / NUMBERS_AT_ONCE as nat,
+            forall|i: int|
+                0 <= i < group * NUMBERS_AT_ONCE ==> {
+                    &&& is_long_number(#[trigger] places[i], bytes@, i, stored@)
+                    &&& places[i].is_within(sizes[i % NUMBERS_AT_ONCE as int])
+                },
+    {
+        let start = group * NUMBERS_AT_ONCE;
+        let block: [T; NUMBERS_AT_ONCE] = [
+            read_long_number(bytes, start, stored),
+            read_long_number(bytes, start + 1, stored),
+            read_long_number(bytes, start + 2, stored),
+            read_long_number(bytes, start + 3, stored),
+            read_long_number(bytes, start + 4, stored),
+            read_long_number(bytes, start + 5, stored),
+            read_long_number(bytes, start + 6, stored),
+            read_long_number(bytes, start + 7, stored),
+        ];
+        let ghost earlier = places@;
+        let ghost earlier_sizes = sizes;
+        sizes =
+        [
+            block[0].add_to_size(sizes[0]),
+            block[1].add_to_size(sizes[1]),
+            block[2].add_to_size(sizes[2]),
+            block[3].add_to_size(sizes[3]),
+            block[4].add_to_size(sizes[4]),
+            block[5].add_to_size(sizes[5]),
+            block[6].add_to_size(sizes[6]),
+            block[7].add_to_size(sizes[7]),
+        ];
+        write_block(places, start, block);
+        proof {
+            assert forall|i: int| 0 <= i < (group + 1) * NUMBERS_AT_ONCE implies {
+                &&& is_long_number(#[trigger] places[i], bytes@, i, stored@)
+                &&& places[i].is_within(sizes[i % NUMBERS_AT_ONCE as int])
+            } by {
+                let in_group = i % NUMBERS_AT_ONCE as int;
+                if i < start {
+                    assert(places[i] == earlier[i]);
+                    assert(earlier[i].is_within(earlier_sizes[in_group]));
+                } else {
+                    assert(in_group == i - start);
+                    assert(places[i] == block[in_group]);
+                }
+            }
+        }
+    }
+    let mut size = 0;
+    for i in 0..NUMBERS_AT_ONCE
+        invariant
+            forall|earlier: int| 0 <= earlier < i ==> #[trigger] sizes[earlier] <= size,
+    {
+        let larger = size | sizes[i];
+        proof {
+            let own_size = sizes[i as int];
+            assert(size <= larger && own_size <= larger) by (bit_vector)
+                requires
+                    larger == size | own_size,
+            ;
+        }
+        size = larger;
+    }
+    proof {
+        assert forall|i: int| 0 <= i < group_count * NUMBERS_AT_ONCE implies (
+        #[trigger] places[i]).is_within(size) by {
+            places[i].is_within_a_larger_one(sizes[i % NUMBERS_AT_ONCE as int], size);
+        }
+    }
+    size
+}
+
 fn read_long_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
     values: &[u8],
     stored_as: StoredAs<'_>,
@@ -764,12 +894,29 @@ fn read_long_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
     let StoredAs { physical_type, column_type } = stored_as;
     let len = places.len();
     let bytes = find_bytes(values, 8, first, len)?;
-    let mut size = if HAS_LIMIT {
-        0
+    let stored = Ghost((physical_type, *column_type));
+    let (done, mut size) = if HAS_LIMIT {
+        let in_groups = len / NUMBERS_AT_ONCE * NUMBERS_AT_ONCE;
+        (in_groups, read_groups_of_long_numbers(bytes, places, stored))
     } else {
-        u64::MAX
+        (0, u64::MAX)
     };
-    for i in 0..len
+    proof {
+        assert forall|i: int| 0 <= i < done implies {
+            let place = #[trigger] places@.take(done as int)[i];
+            &&& place.is_within(size)
+            &&& is_stored_as(
+                plain_value(values@, physical_type, *column_type, (first + i) as nat),
+                place.held(),
+                *column_type,
+            )
+        } by {
+            let start = 8 * (first + i);
+            assert(is_long_number(places[i], bytes@, i, stored@));
+            assert(bytes@.subrange(8 * i, 8 * i + 8) =~= values@.subrange(start, start + 8));
+        }
+    }
+    for i in done..len
         invariant
             len == places.len() == old(places).len(),
             bytes.len() == 8 * len,
@@ -778,13 +925,14 @@ fn read_long_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
             physical_type == stored_as.physical_type,
             column_type == stored_as.column_type,
             T::is_long_in(physical_type, *column_type),
+            stored@ == (physical_type, *column_type),
             are_plain_numbers(places@.take(i as int), values@, stored_as, first as int),
             are_all_within(places@.take(i as int), size),
             HAS_LIMIT || size == u64::MAX,
     {
         let ghost before = places@;
         let bits = read_u64(bytes, 8 * i);
-        let number = T::of_long(bits, Ghost((physical_type, *column_type)));
+        let number = T::of_long(bits, stored);
         let ghost earlier_size = size;
         if HAS_LIMIT {
             size = number.add_to_size(size);

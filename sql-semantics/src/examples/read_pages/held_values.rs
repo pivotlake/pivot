@@ -178,6 +178,14 @@ pub trait HeldNumber: Copy + Sized {
             self.is_within(u64::MAX),
     ;
 
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64)
+        requires
+            self.is_within(size),
+            size <= larger,
+        ensures
+            self.is_within(larger),
+    ;
+
     /// Makes `size` large enough for this number too.
     fn add_to_size(self, size: u64) -> (larger: u64)
         ensures
@@ -346,6 +354,9 @@ macro_rules! hold_short_integers {
             proof fn all_are_within_the_largest(self) {
             }
 
+            proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+            }
+
             #[inline(always)]
             fn add_to_size(self, size: u64) -> u64 {
                 size
@@ -442,6 +453,9 @@ impl HeldNumber for u64 {
     proof fn all_are_within_the_largest(self) {
     }
 
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
     #[inline(always)]
     fn add_to_size(self, size: u64) -> u64 {
         size
@@ -534,6 +548,9 @@ impl HeldNumber for i64 {
     }
 
     proof fn all_are_within_the_largest(self) {
+    }
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
     }
 
     #[inline(always)]
@@ -727,6 +744,9 @@ impl HeldNumber for i128 {
     proof fn all_are_within_the_largest(self) {
     }
 
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
     #[inline(always)]
     fn add_to_size(self, size: u64) -> u64 {
         add_long_to_size((self >> 64) as i64, size)
@@ -835,6 +855,9 @@ impl HeldNumber for f32 {
     proof fn all_are_within_the_largest(self) {
     }
 
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
     #[inline(always)]
     fn add_to_size(self, size: u64) -> u64 {
         size
@@ -913,6 +936,9 @@ impl HeldNumber for f64 {
     }
 
     proof fn all_are_within_the_largest(self) {
+    }
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
     }
 
     #[inline(always)]
