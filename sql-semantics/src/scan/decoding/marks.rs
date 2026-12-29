@@ -25,32 +25,59 @@ verus! {
 /// How many levels are read at once if one has several bits.
 const LEVELS_AT_ONCE: usize = 1024;
 
-/// Whether the bits from `start` on say which of the first `count` levels are `max_level`, and the
+/// Which levels get a mark.
+#[derive(Clone, Copy)]
+pub enum MarkedLevels {
+    Only(u32),
+    AtLeast(u32),
+}
+
+impl MarkedLevels {
+    pub open spec fn contains(self, level: nat) -> bool {
+        match self {
+            MarkedLevels::Only(marked) => level == marked,
+            MarkedLevels::AtLeast(smallest) => level >= smallest,
+        }
+    }
+
+    #[inline(always)]
+    fn has(self, level: u32) -> (is_marked: bool)
+        ensures
+            is_marked == self.contains(level as nat),
+    {
+        match self {
+            MarkedLevels::Only(marked) => level == marked,
+            MarkedLevels::AtLeast(smallest) => level >= smallest,
+        }
+    }
+}
+
+/// Whether the bits from `start` on say which of the first `count` levels are `marked`, and the
 /// others are those of `before`.
 pub open spec fn are_marks_of(
     marks: Seq<u8>,
     before: Seq<u8>,
     start: int,
     levels: Seq<nat>,
-    max_level: nat,
+    marked: MarkedLevels,
     count: int,
 ) -> bool {
     &&& marks.len() == before.len()
     &&& forall|bit: int|
         0 <= bit < 8 * marks.len() ==> #[trigger] is_bit_set(marks, bit) == if start <= bit < start
             + count {
-            levels[bit - start] == max_level
+            marked.contains(levels[bit - start])
         } else {
             is_bit_set(before, bit)
         }
 }
 
-/// Reads the next `count` levels, and marks those that are `max_level`. The mark of the first one
-/// is the bit at `start`. Fails if there are less levels.
+/// Reads the next `count` levels, and marks those that are `marked`. The mark of the first one is
+/// the bit at `start`. Fails if there are less levels.
 pub fn read_marks(
     reader: &mut RunReader,
     bytes: &[u8],
-    max_level: u32,
+    marked: MarkedLevels,
     marks: &mut [u8],
     start: usize,
     count: usize,
@@ -71,7 +98,7 @@ pub fn read_marks(
                 old(marks)@,
                 start as int,
                 levels,
-                max_level as nat,
+                marked,
                 count as int,
             )
         },
@@ -97,13 +124,13 @@ pub fn read_marks(
                 old(marks)@,
                 start as int,
                 levels,
-                max_level as nat,
+                marked,
                 done as int,
             ),
         decreases count - done,
     {
         let ghost before = reader.numbers_left(bytes@);
-        let ghost marked = marks@;
+        let ghost marks_before = marks@;
         let left = count - done;
         let most = if width == 1 || left < LEVELS_AT_ONCE {
             left
@@ -117,12 +144,12 @@ pub fn read_marks(
         let at = start + done;
         match run {
             Run::Repeated { number, count } => {
-                if number == max_level {
+                if marked.has(number) {
                     set_run(marks, at, count);
                 }
             },
             Run::Packed { bytes, first, count } => {
-                if width == 1 && max_level == 1 {
+                if width == 1 && matches!(marked, MarkedLevels::Only(1)) {
                     append_bits(marks, at, bytes, first, count);
                     proof {
                         assert forall|i: int| 0 <= i < count implies (#[trigger] of_run[i] == 1)
@@ -131,7 +158,7 @@ pub fn read_marks(
                         }
                     }
                 } else {
-                    mark_packed_levels(bytes, width, first, max_level, marks, at, count);
+                    mark_packed_levels(bytes, width, first, marked, marks, at, count);
                 }
             },
         }
@@ -142,11 +169,11 @@ pub fn read_marks(
                 marks@,
                 bit,
             ) == if start <= bit < start + now {
-                levels[bit - start] == max_level
+                marked.contains(levels[bit - start])
             } else {
                 is_bit_set(old(marks)@, bit)
             } by {
-                assert(is_bit_set(marked, bit) == is_bit_set(marked, bit));
+                assert(is_bit_set(marks_before, bit) == is_bit_set(marks_before, bit));
                 if at <= bit < start + now {
                     let i = bit - at;
                     assert(of_run[i] == levels[done + i]);
@@ -159,12 +186,12 @@ pub fn read_marks(
     Ok(())
 }
 
-/// The same for some levels of a run that have several bits each, or that are compared with a zero.
+/// The same for some levels of a run that have several bits each, or whose zeros are marked.
 fn mark_packed_levels(
     bytes: &[u8],
     width: u32,
     first: usize,
-    max_level: u32,
+    marked: MarkedLevels,
     marks: &mut [u8],
     start: usize,
     count: usize,
@@ -182,7 +209,7 @@ fn mark_packed_levels(
             old(marks)@,
             start as int,
             (Run::Packed { bytes, first, count }).numbers(width),
-            max_level as nat,
+            marked,
             count as int,
         ),
 {
@@ -203,7 +230,7 @@ fn mark_packed_levels(
                 old(marks)@,
                 start as int,
                 levels,
-                max_level as nat,
+                marked,
                 done as int,
             ),
         decreases count - done,
@@ -237,14 +264,14 @@ fn mark_packed_levels(
                     old(marks)@,
                     start as int,
                     levels,
-                    max_level as nat,
+                    marked,
                     done + i,
                 ),
         {
             proof {
                 assert(!is_bit_set(old(marks)@, start + done + i));
             }
-            set_bit(marks, start + done + i, unpacked[i] == max_level);
+            set_bit(marks, start + done + i, marked.has(unpacked[i]));
             proof {
                 assert(unpacked[i as int] == levels[done + i]);
             }
