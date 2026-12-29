@@ -35,7 +35,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 8.03 s | 0.118 s | the same 2,513 rows in the same order; also for the first and the last year of sales (8.1 s → 0.22 s, 8.2 s → 0.14 s) |
-| `weekly_store_sales_growth` | q59 | 12.16 s | 0.41 s | the same 100 rows in the same order; also for another month (12.10 s → 0.41 s), and for the first and the last year of sales |
+| `weekly_store_sales_growth` | q59 | 12.16 s | 0.35 s | the same 100 rows in the same order; also for another month (12.10 s → 0.37 s), and for the first and the last year of sales |
 | `customers_growing_online` | q74 | 7.65 s | 0.15 s | the same 100 rows in the same order; also for another year (7.67 s → 0.15 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 3.61 s → 4.40 s |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 0.30 s | the same 100 rows in the same order; also for another year (23.4 s → 0.40 s) and for a NULL year (no rows, 0.25 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 10.7 s → 16.5 s |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
@@ -297,6 +297,8 @@ Notes:
   A sum of another week is dropped by the plan's join whatever its value
   (`group_lost_rows.rs`, `lost_rows_of_join.rs`). It took 1.02 s when it summed all five years. `weekly_remote_sales_growth` does the same for
   the weeks of its two years (0.24 s before).
+  All sales of a date count for the same week and day, so a worker sums up the date it is at by
+  store in one array (`day_sales.rs`), without a branch on a store or a price that is NULL.
 - `customers_returning_most_to_stores` is a plan on the kit. The plan keeps only the sums of the
   stores of the state and averages only such stores, so the returns are selected by those stores
   (41 of 1,002) and by the days of the year while they are read; `other_stores.rs` shows that no

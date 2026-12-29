@@ -2,6 +2,7 @@
 
 mod date_bounds;
 mod date_lookup;
+mod day_sales;
 mod group_lost_rows;
 mod group_sums;
 mod key_bounds;

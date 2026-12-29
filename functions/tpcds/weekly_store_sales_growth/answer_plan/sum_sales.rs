@@ -3,16 +3,14 @@
 
 use super::date_bounds::DateBounds;
 use super::date_lookup::{DateEntry, DateLookup, DayNames, are_dates_of};
-use super::group_sums::{
-    PartialSums, is_run_summed, no_run_is_summed, price_value, run_is_summed_with_sale,
-};
+use super::day_sales::DaySales;
+use super::group_sums::{PartialSums, price_value};
 use super::key_bounds::publish_bounds_of_dates;
 use super::sale_rows::{
-    are_date_rows, are_day_names, is_sale_on_day, is_sale_row, more_sales_add_their_days,
-    no_sales_are_on_no_days, sale_is_on_its_date, sale_on_day, sale_on_day_has_its_values,
-    sale_types, sale_without_date_is_left_out, sales_on_days,
+    are_date_rows, are_day_names, is_sale_row, more_sales_add_their_days, no_sales_are_on_no_days,
+    sale_types, sales_on_days,
 };
-use super::slots::{MAX_SLOT_COUNT, SALE_MARK, all_are_marked, find_slot, slot_value};
+use super::slots::all_are_marked;
 use sql_semantics::facts::arrivals::{rows_in, sending_goes_on, taking_in_goes_on};
 use sql_semantics::facts::row_bags::{rows_of_items, rows_of_one_item};
 use sql_semantics::pipeline::batch::Batch;
@@ -33,6 +31,7 @@ use dispatch::{OperatorIO, Sender, Unary, UnaryError, UnaryResult, WorkerIdOutpu
 use planner::types::Type;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 
@@ -94,361 +93,6 @@ proof fn digits_are_the_price(row: Row, digits: Option<i64>)
     if row[2] != Value::Null {
         let price = choose|price: Decimal| #[trigger] price.sql_value() == row[2];
         assert(row[2] == Value::Decimal { digits: price.digits as int, scale: 2 });
-    }
-}
-
-/// Sales of one store on one date that follow each other. They are added to the sums together.
-struct SaleRun {
-    /// False before the first sale.
-    is_open: bool,
-    date: Option<i32>,
-    store: Option<i32>,
-    /// What the lookup has for the date. Without it, the sales are left out.
-    entry: Option<DateEntry>,
-    store_slot: usize,
-    /// The marks and the total of the sales so far.
-    marks: u8,
-    total: i64,
-    /// The sales so far, each with the week and the day name of the date.
-    sales: Ghost<Rows>,
-}
-
-impl SaleRun {
-    spec fn is_right(&self, lookup: DateLookup, dates: Rows, days: Seq<Value>) -> bool {
-        &&& self.entry == if self.is_open && self.date is Some {
-            lookup.entry_of(self.date->Some_0 as int)
-        } else {
-            None
-        }
-        &&& match self.entry {
-            Some(entry) => {
-                &&& self.store_slot < MAX_SLOT_COUNT
-                &&& slot_value(self.store_slot as int) == value_or_null(self.store)
-                &&& is_run_summed(self.marks, entry.day_marks, self.total as int, self.sales@, days)
-                &&& forall|row: Row| #[trigger]
-                    self.sales@.count(row) > 0 ==> {
-                        &&& is_sale_on_day(row)
-                        &&& row[0] == slot_value(entry.week_slot as int)
-                        &&& row[2] == slot_value(self.store_slot as int)
-                    }
-            },
-            None => self.sales@ == Multiset::<Row>::empty(),
-        }
-    }
-
-    /// Adds the sales to the sums.
-    #[inline(always)]
-    fn add_to(
-        &self,
-        partial: &mut PartialSums,
-        lookup: &DateLookup,
-        dates: Ghost<Rows>,
-        days: Ghost<Seq<Value>>,
-    ) -> (result: Result<(), UnaryError>)
-        requires
-            self.is_right(*lookup, dates@, days@),
-            lookup.is_right(dates@, days@),
-            old(partial).is_right(days@),
-        ensures
-            result is Ok ==> {
-                &&& final(partial).is_right(days@)
-                &&& final(partial).rows@ == old(partial).rows@.add(self.sales@)
-            },
-    {
-        match self.entry {
-            Some(entry) => {
-                assert(lookup.knows(self.date->Some_0 as int, dates@, days@));
-                partial.add_run(
-                    entry.week_slot as usize,
-                    self.store_slot,
-                    self.marks,
-                    entry.day_marks,
-                    entry.only_day,
-                    self.total,
-                    self.sales,
-                    days,
-                )
-            },
-            None => {
-                assert(partial.rows@.add(self.sales@) =~= partial.rows@);
-                Ok(())
-            },
-        }
-    }
-}
-
-#[inline(always)]
-fn are_same(first: Option<i32>, second: Option<i32>) -> (are_same: bool)
-    ensures
-        are_same == (first == second),
-{
-    match (first, second) {
-        (Some(first), Some(second)) => first == second,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-impl SaleRun {
-    /// Counts a sale of the store on the date of this run.
-    #[inline(always)]
-    fn count_sale(
-        &mut self,
-        lookup: &DateLookup,
-        entry: DateEntry,
-        price: Option<i64>,
-        sale: Ghost<Row>,
-        dates: Ghost<Rows>,
-        days: Ghost<Seq<Value>>,
-    ) -> (result: Result<(), UnaryError>)
-        requires
-            old(self).is_right(*lookup, dates@, days@),
-            old(self).entry == Some(entry),
-            lookup.is_right(dates@, days@),
-            are_day_names(days@),
-            are_date_rows(dates@),
-            is_sale_row(sale@),
-            sale@[0] == value_or_null(old(self).date),
-            sale@[1] == value_or_null(old(self).store),
-            sale@[2] == price_value(price),
-        ensures
-            result is Ok ==> {
-                &&& final(self).is_right(*lookup, dates@, days@)
-                &&& final(self).is_open
-                &&& final(self).date == old(self).date
-                &&& final(self).store == old(self).store
-                &&& final(self).entry == old(self).entry
-                &&& final(self).sales@ == old(self).sales@.add(
-                    sales_on_days(dates@, Multiset::singleton(sale@)),
-                )
-            },
-    {
-        let ghost key = self.date->Some_0 as int;
-        let ghost date_row = lookup.row_of(key);
-        let ghost row = sale_on_day(date_row, sale@);
-        let ghost run_before = *self;
-        proof {
-            assert(lookup.knows(key, dates@, days@));
-            assert(dates@.count(date_row) > 0);
-            sale_is_on_its_date(dates@, date_row, sale@);
-            sale_on_day_has_its_values(date_row, sale@);
-        }
-        match price {
-            Some(price) => {
-                let Some(total) = self.total.checked_add(price) else {
-                    return Err(create_error("a sum of prices does not fit into 64 bits"));
-                };
-                self.total = total;
-                self.marks = self.marks | entry.day_marks | SALE_MARK;
-            },
-            None => {
-                self.marks = self.marks | SALE_MARK;
-            },
-        }
-        self.sales = Ghost(run_before.sales@.insert(row));
-        proof {
-            run_is_summed_with_sale(
-                run_before.marks,
-                entry.day_marks,
-                run_before.total as int,
-                run_before.sales@,
-                days@,
-                row,
-                price,
-            );
-            assert(self.sales@ =~= run_before.sales@.add(
-                sales_on_days(dates@, Multiset::singleton(sale@)),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Takes the next sale, which is on the date of this run: into this run, or into a new one
-    /// after this one is added to the sums.
-    #[inline(always)]
-    fn add_sale_on_same_date(
-        &mut self,
-        partial: &mut PartialSums,
-        lookup: &DateLookup,
-        entry: DateEntry,
-        store: Option<i32>,
-        price: Option<i64>,
-        sale: Ghost<Row>,
-        dates: Ghost<Rows>,
-        days: Ghost<Seq<Value>>,
-    ) -> (result: Result<(), UnaryError>)
-        requires
-            old(self).is_right(*lookup, dates@, days@),
-            old(self).entry == Some(entry),
-            old(partial).is_right(days@),
-            lookup.is_right(dates@, days@),
-            are_day_names(days@),
-            are_date_rows(dates@),
-            is_sale_row(sale@),
-            sale@[0] == value_or_null(old(self).date),
-            sale@[1] == value_or_null(store),
-            sale@[2] == price_value(price),
-        ensures
-            result is Ok ==> {
-                &&& final(self).is_right(*lookup, dates@, days@)
-                &&& final(self).date == old(self).date
-                &&& final(self).entry == old(self).entry
-                &&& final(partial).is_right(days@)
-                &&& final(partial).rows@.add(final(self).sales@) == old(partial).rows@.add(
-                    old(self).sales@,
-                ).add(sales_on_days(dates@, Multiset::singleton(sale@)))
-            },
-    {
-        let ghost summed = partial.rows@.add(self.sales@);
-        if !are_same(store, self.store) {
-            self.add_to(partial, lookup, dates, days)?;
-            let store_slot = find_slot(store)?;
-            proof {
-                no_run_is_summed(entry.day_marks, days@);
-                assert(partial.rows@.add(Multiset::empty()) =~= partial.rows@);
-            }
-            self.store = store;
-            self.store_slot = store_slot;
-            self.marks = 0;
-            self.total = 0;
-            self.sales = Ghost(Multiset::empty());
-        }
-        assert(partial.rows@.add(self.sales@) == summed);
-        self.count_sale(lookup, entry, price, sale, dates, days)?;
-        proof {
-            assert(partial.rows@.add(self.sales@) =~= summed.add(
-                sales_on_days(dates@, Multiset::singleton(sale@)),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Takes the next sale: into this run, or into a new one after this one is added to the
-    /// sums. `sale` is its row.
-    #[inline(always)]
-    fn add_sale(
-        &mut self,
-        partial: &mut PartialSums,
-        lookup: &DateLookup,
-        date: Option<i32>,
-        store: Option<i32>,
-        price: Option<i64>,
-        sale: Ghost<Row>,
-        dates: Ghost<Rows>,
-        days: Ghost<Seq<Value>>,
-    ) -> (result: Result<(), UnaryError>)
-        requires
-            old(self).is_right(*lookup, dates@, days@),
-            old(partial).is_right(days@),
-            lookup.is_right(dates@, days@),
-            are_day_names(days@),
-            are_date_rows(dates@),
-            is_sale_row(sale@),
-            sale@[0] == value_or_null(date),
-            sale@[1] == value_or_null(store),
-            sale@[2] == price_value(price),
-        ensures
-            result is Ok ==> {
-                &&& final(self).is_right(*lookup, dates@, days@)
-                &&& final(partial).is_right(days@)
-                &&& final(partial).rows@.add(final(self).sales@) == old(partial).rows@.add(
-                    old(self).sales@,
-                ).add(sales_on_days(dates@, Multiset::singleton(sale@)))
-            },
-    {
-        let ghost summed = partial.rows@.add(self.sales@);
-        if !(self.is_open && are_same(date, self.date) && are_same(store, self.store)) {
-            self.add_to(partial, lookup, dates, days)?;
-            let entry = match date {
-                Some(key) => lookup.find(key),
-                None => None,
-            };
-            let store_slot = if entry.is_some() {
-                find_slot(store)?
-            } else {
-                0
-            };
-            proof {
-                if let Some(entry) = entry {
-                    no_run_is_summed(entry.day_marks, days@);
-                }
-                assert(partial.rows@.add(Multiset::empty()) =~= partial.rows@);
-            }
-            *self = SaleRun {
-                is_open: true,
-                date,
-                store,
-                entry,
-                store_slot,
-                marks: 0,
-                total: 0,
-                sales: Ghost(Multiset::empty()),
-            };
-        }
-        assert(partial.rows@.add(self.sales@) == summed);
-        match self.entry {
-            Some(entry) => {
-                self.count_sale(lookup, entry, price, sale, dates, days)?;
-                proof {
-                    assert(partial.rows@.add(self.sales@) =~= summed.add(
-                        sales_on_days(dates@, Multiset::singleton(sale@)),
-                    ));
-                }
-            },
-            None => {
-                proof {
-                    assert forall|date_row: Row| #[trigger]
-                        dates@.count(date_row) > 0 implies date_row[0] == Value::Null || date_row[0]
-                        != sale@[0] by {
-                        if let Some(key) = date {
-                            assert(lookup.knows(key as int, dates@, days@));
-                        }
-                    }
-                    sale_without_date_is_left_out(dates@, sale@);
-                    assert(partial.rows@.add(self.sales@) =~= summed.add(
-                        sales_on_days(dates@, Multiset::singleton(sale@)),
-                    ));
-                }
-            },
-        }
-        Ok(())
-    }
-
-    /// The date and what the lookup has for it, if the run has both.
-    #[inline(always)]
-    fn find_date(&self) -> (found: Option<(i32, DateEntry)>)
-        ensures
-            found matches Some((date, entry)) ==> self.is_open && self.date == Some(date)
-                && self.entry == Some(entry),
-            found is None ==> !(self.is_open && self.date is Some && self.entry is Some),
-    {
-        if !self.is_open {
-            return None;
-        }
-        match (self.date, self.entry) {
-            (Some(date), Some(entry)) => Some((date, entry)),
-            _ => None,
-        }
-    }
-}
-
-/// The value of a row, which has one if it is marked.
-#[inline(always)]
-fn pick_value<T: Copy>(values: &[T], marks: u8, start: usize, place: usize) -> (value: Option<T>)
-    requires
-        place < 8,
-        start + place < values.len(),
-    ensures
-        value == if is_marked(marks, place as int) {
-            Some(values[start + place])
-        } else {
-            None
-        },
-{
-    if (marks >> (place as u8)) & 1 == 1 {
-        Some(values[start + place])
-    } else {
-        None
     }
 }
 
@@ -523,174 +167,9 @@ impl SaleColumns<'_> {
                 + place] is Some)
     }
 
-    /// Takes the eight sales from `start` on, which are all on the date of the run.
+    /// Whether the eight rows from `start` on are all on the date `date`.
     #[inline(always)]
-    fn add_eight_sales_on_same_date(
-        &self,
-        start: usize,
-        store_marks: u8,
-        price_marks: u8,
-        entry: DateEntry,
-        run: &mut SaleRun,
-        partial: &mut PartialSums,
-        lookup: &DateLookup,
-        rows: Ghost<Seq<Row>>,
-        before: Ghost<Rows>,
-        dates: Ghost<Rows>,
-        days: Ghost<Seq<Value>>,
-    ) -> (result: Result<(), UnaryError>)
-        requires
-            self.are_of(rows@),
-            start + 8 <= rows@.len(),
-            self.has_marks(start as int, u8::MAX, store_marks, price_marks),
-            forall|row: int|
-                start <= row < start + 8 ==> #[trigger] self.dates@[row] == old(run).date,
-            old(run).is_right(*lookup, dates@, days@),
-            old(run).entry == Some(entry),
-            old(partial).is_right(days@),
-            lookup.is_right(dates@, days@),
-            are_day_names(days@),
-            are_date_rows(dates@),
-            old(partial).rows@.add(old(run).sales@) == before@.add(
-                sales_on_days(dates@, rows@.take(start as int).to_multiset()),
-            ),
-        ensures
-            result is Ok ==> {
-                &&& final(run).is_right(*lookup, dates@, days@)
-                &&& final(partial).is_right(days@)
-                &&& final(partial).rows@.add(final(run).sales@) == before@.add(
-                    sales_on_days(dates@, rows@.take(start + 8).to_multiset()),
-                )
-            },
-    {
-        for place in 0..8usize
-            invariant
-                self.are_of(rows@),
-                start + 8 <= rows@.len(),
-                self.has_marks(start as int, u8::MAX, store_marks, price_marks),
-                forall|row: int| start <= row < start + 8 ==> #[trigger] self.dates@[row] == run.date,
-                run.is_right(*lookup, dates@, days@),
-                run.entry == Some(entry),
-                partial.is_right(days@),
-                lookup.is_right(dates@, days@),
-                are_day_names(days@),
-                are_date_rows(dates@),
-                partial.rows@.add(run.sales@) == before@.add(
-                    sales_on_days(dates@, rows@.take(start + place).to_multiset()),
-                ),
-        {
-            let ghost row = start + place;
-            let ghost summed = partial.rows@.add(run.sales@);
-            let store = pick_value(self.store_values, store_marks, start, place);
-            let price = pick_value(self.price_values, price_marks, start, place);
-            proof {
-                assert(is_marked(store_marks, place as int) == (self.stores@[start + place] is Some));
-                assert(is_marked(price_marks, place as int) == (self.prices@[start + place] is Some));
-                assert(self.dates@[row] == run.date);
-                assert(store == self.stores@[row]);
-                assert(price == self.prices@[row]);
-                assert(is_sale_row(rows@[row]));
-                one_more_sale_is_read(dates@, rows@, row);
-            }
-            run.add_sale_on_same_date(
-                partial,
-                lookup,
-                entry,
-                store,
-                price,
-                Ghost(rows@[row]),
-                dates,
-                days,
-            )?;
-            proof {
-                assert(partial.rows@.add(run.sales@) =~= before@.add(
-                    sales_on_days(dates@, rows@.take(start + place + 1).to_multiset()),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Takes the eight sales from `start` on, whatever their dates are.
-    #[inline(always)]
-    fn add_eight_sales_one_by_one(
-        &self,
-        start: usize,
-        date_marks: u8,
-        store_marks: u8,
-        price_marks: u8,
-        run: &mut SaleRun,
-        partial: &mut PartialSums,
-        lookup: &DateLookup,
-        rows: Ghost<Seq<Row>>,
-        before: Ghost<Rows>,
-        dates: Ghost<Rows>,
-        days: Ghost<Seq<Value>>,
-    ) -> (result: Result<(), UnaryError>)
-        requires
-            self.are_of(rows@),
-            start + 8 <= rows@.len(),
-            self.has_marks(start as int, date_marks, store_marks, price_marks),
-            old(run).is_right(*lookup, dates@, days@),
-            old(partial).is_right(days@),
-            lookup.is_right(dates@, days@),
-            are_day_names(days@),
-            are_date_rows(dates@),
-            old(partial).rows@.add(old(run).sales@) == before@.add(
-                sales_on_days(dates@, rows@.take(start as int).to_multiset()),
-            ),
-        ensures
-            result is Ok ==> {
-                &&& final(run).is_right(*lookup, dates@, days@)
-                &&& final(partial).is_right(days@)
-                &&& final(partial).rows@.add(final(run).sales@) == before@.add(
-                    sales_on_days(dates@, rows@.take(start + 8).to_multiset()),
-                )
-            },
-    {
-        for place in 0..8usize
-            invariant
-                self.are_of(rows@),
-                start + 8 <= rows@.len(),
-                self.has_marks(start as int, date_marks, store_marks, price_marks),
-                run.is_right(*lookup, dates@, days@),
-                partial.is_right(days@),
-                lookup.is_right(dates@, days@),
-                are_day_names(days@),
-                are_date_rows(dates@),
-                partial.rows@.add(run.sales@) == before@.add(
-                    sales_on_days(dates@, rows@.take(start + place).to_multiset()),
-                ),
-        {
-            let ghost row = start + place;
-            let date = pick_value(self.date_values, date_marks, start, place);
-            let store = pick_value(self.store_values, store_marks, start, place);
-            let price = pick_value(self.price_values, price_marks, start, place);
-            proof {
-                assert(is_marked(date_marks, place as int) == (self.dates@[start + place] is Some));
-                assert(is_marked(store_marks, place as int) == (self.stores@[start + place] is Some));
-                assert(is_marked(price_marks, place as int) == (self.prices@[start + place] is Some));
-                assert(date == self.dates@[row]);
-                assert(store == self.stores@[row]);
-                assert(price == self.prices@[row]);
-                assert(is_sale_row(rows@[row]));
-                one_more_sale_is_read(dates@, rows@, row);
-            }
-            run.add_sale(partial, lookup, date, store, price, Ghost(rows@[row]), dates, days)?;
-            proof {
-                assert(partial.rows@.add(run.sales@) =~= before@.add(
-                    sales_on_days(dates@, rows@.take(start + place + 1).to_multiset()),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// The entry of the date of the run, if the eight sales from `start` on are all on that date.
-    #[inline(always)]
-    fn find_same_date(&self, start: usize, date_marks: u8, run: &SaleRun) -> (found: Option<
-        DateEntry,
-    >)
+    fn are_on_date(&self, start: usize, date_marks: u8, date: i32) -> (are_on_date: bool)
         requires
             start + 8 <= self.dates@.len(),
             self.date_values.len() == self.dates@.len(),
@@ -701,32 +180,134 @@ impl SaleColumns<'_> {
                 0 <= place < 8 ==> #[trigger] is_marked(date_marks, place) == (self.dates@[start
                     + place] is Some),
         ensures
-            found matches Some(entry) ==> {
+            are_on_date ==> {
                 &&& date_marks == u8::MAX
-                &&& run.entry == Some(entry)
-                &&& forall|row: int| start <= row < start + 8 ==> #[trigger] self.dates@[row] == run.date
+                &&& forall|row: int|
+                    start <= row < start + 8 ==> #[trigger] self.dates@[row] == Some(date)
             },
     {
-        if date_marks != u8::MAX {
-            return None;
-        }
-        let Some((date, entry)) = run.find_date() else {
-            return None;
-        };
-        if !are_all_same(self.date_values, start, date) {
-            return None;
+        if date_marks != u8::MAX || !are_all_same(self.date_values, start, date) {
+            return false;
         }
         proof {
             all_are_marked();
             assert forall|row: int| start <= row < start + 8 implies #[trigger] self.dates@[row]
-                == run.date by {
+                == Some(date) by {
                 let place = row - start;
                 assert(is_marked(date_marks, place));
                 assert(self.dates@[start + place] is Some);
                 assert(self.date_values[row] == date);
             }
         }
-        Some(entry)
+        true
+    }
+
+    /// Takes the eight sales from `start` on, which are all on the date of `day` and whose stores
+    /// have places.
+    #[inline(always)]
+    fn add_eight_sales_on_date(
+        &self,
+        start: usize,
+        stores: &[i32],
+        store_marks: u8,
+        price_marks: u8,
+        date: i32,
+        entry: DateEntry,
+        day: &mut DaySales,
+        lookup: &DateLookup,
+        rows: Ghost<Seq<Row>>,
+        dates: Ghost<Rows>,
+        days: Ghost<Seq<Value>>,
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            self.are_of(rows@),
+            start + 8 <= rows@.len(),
+            stores@ == self.store_values@.subrange(start as int, start + 8),
+            self.has_marks(start as int, u8::MAX, store_marks, price_marks),
+            forall|row: int| start <= row < start + 8 ==> #[trigger] self.dates@[row] == Some(date),
+            forall|i: int|
+                0 <= i < 8 ==> 0 <= #[trigger] stores[i] && stores[i] + 1
+                    < old(day).sums.stores.len(),
+            old(day).is_right(*lookup, days@),
+            old(day).date == Some(date),
+            old(day).entry == Some(entry),
+            lookup.is_right(dates@, days@),
+            are_day_names(days@),
+            are_date_rows(dates@),
+        ensures
+            result is Ok ==> {
+                &&& final(day).is_right(*lookup, days@)
+                &&& final(day).sales().add(
+                    sales_on_days(dates@, rows@.take(start as int).to_multiset()),
+                ) == old(day).sales().add(
+                    sales_on_days(dates@, rows@.take(start + 8).to_multiset()),
+                )
+            },
+    {
+        let prices = slice_subrange(self.price_values, start, start + 8);
+        let ghost earlier = sales_on_days(dates@, rows@.take(start as int).to_multiset());
+        for i in 0..8usize
+            invariant
+                self.are_of(rows@),
+                start + 8 <= rows@.len(),
+                stores@ == self.store_values@.subrange(start as int, start + 8),
+                prices@ == self.price_values@.subrange(start as int, start + 8),
+                self.has_marks(start as int, u8::MAX, store_marks, price_marks),
+                forall|row: int|
+                    start <= row < start + 8 ==> #[trigger] self.dates@[row] == Some(date),
+                forall|j: int|
+                    0 <= j < 8 ==> 0 <= #[trigger] stores[j] && stores[j] + 1
+                        < day.sums.stores.len(),
+                day.is_right(*lookup, days@),
+                day.date == Some(date),
+                day.entry == Some(entry),
+                lookup.is_right(dates@, days@),
+                are_day_names(days@),
+                are_date_rows(dates@),
+                earlier == sales_on_days(dates@, rows@.take(start as int).to_multiset()),
+                day.sales().add(earlier) == old(day).sales().add(
+                    sales_on_days(dates@, rows@.take(start + i).to_multiset()),
+                ),
+        {
+            let store = stores[i];
+            let price = prices[i];
+            let store_mark = (store_marks >> (i as u8)) & 1;
+            let price_mark = (price_marks >> (i as u8)) & 1;
+            let ghost row = start + i;
+            let ghost before = day.sales();
+            proof {
+                let shift = i as u8;
+                assert((store_marks >> shift) & 1 <= 1) by (bit_vector);
+                assert((price_marks >> shift) & 1 <= 1) by (bit_vector);
+                assert(is_marked(store_marks, i as int) == (self.stores@[start + i] is Some));
+                assert(is_marked(price_marks, i as int) == (self.prices@[start + i] is Some));
+                assert(self.dates@[row] == Some(date));
+                assert(is_sale_row(rows@[row]));
+                assert(store == self.store_values[row]);
+                assert(price == self.price_values[row]);
+                one_more_sale_is_read(dates@, rows@, row);
+            }
+            day.add_sale_on_date(
+                i % 4,
+                store,
+                store_mark,
+                price,
+                price_mark,
+                lookup,
+                date,
+                entry,
+                Ghost(rows@[row]),
+                dates,
+                days,
+            )?;
+            assert(day.sales().add(earlier) =~= before.add(earlier).add(
+                sales_on_days(dates@, Multiset::singleton(rows@[row])),
+            ));
+            assert(day.sales().add(earlier) =~= old(day).sales().add(
+                sales_on_days(dates@, rows@.take(row + 1).to_multiset()),
+            ));
+        }
+        Ok(())
     }
 
     /// Takes the eight sales from `start` on.
@@ -734,7 +315,7 @@ impl SaleColumns<'_> {
     fn add_eight_sales(
         &self,
         start: usize,
-        run: &mut SaleRun,
+        day: &mut DaySales,
         partial: &mut PartialSums,
         lookup: &DateLookup,
         rows: Ghost<Seq<Row>>,
@@ -745,79 +326,186 @@ impl SaleColumns<'_> {
         requires
             self.are_of(rows@),
             start + 8 <= rows@.len(),
-            old(run).is_right(*lookup, dates@, days@),
+            old(day).is_right(*lookup, days@),
             old(partial).is_right(days@),
             lookup.is_right(dates@, days@),
             are_day_names(days@),
             are_date_rows(dates@),
-            old(partial).rows@.add(old(run).sales@) == before@.add(
+            old(partial).rows@.add(old(day).sales()) == before@.add(
                 sales_on_days(dates@, rows@.take(start as int).to_multiset()),
             ),
         ensures
             result is Ok ==> {
-                &&& final(run).is_right(*lookup, dates@, days@)
+                &&& final(day).is_right(*lookup, days@)
                 &&& final(partial).is_right(days@)
-                &&& final(partial).rows@.add(final(run).sales@) == before@.add(
+                &&& final(partial).rows@.add(final(day).sales()) == before@.add(
                     sales_on_days(dates@, rows@.take(start + 8).to_multiset()),
                 )
             },
     {
         let date_marks = self.dates.mark_values(start);
-        let store_marks = self.stores.mark_values(start);
-        let price_marks = self.prices.mark_values(start);
-        // Most sales have the date of the sale before them, so that is found out first.
-        match self.find_same_date(start, date_marks, run) {
-            Some(entry) => {
-                // Without a NULL, the marks are known where the values are read.
-                if store_marks == u8::MAX && price_marks == u8::MAX {
-                    self.add_eight_sales_on_same_date(
-                        start,
-                        u8::MAX,
-                        u8::MAX,
-                        entry,
-                        run,
-                        partial,
-                        lookup,
-                        rows,
-                        before,
-                        dates,
-                        days,
-                    )
-                } else {
-                    self.add_eight_sales_on_same_date(
-                        start,
-                        store_marks,
-                        price_marks,
-                        entry,
-                        run,
-                        partial,
-                        lookup,
-                        rows,
-                        before,
-                        dates,
-                        days,
-                    )
+        // Most sales are on the date of the sale before them.
+        if let (Some(date), Some(entry)) = (day.date, day.entry) {
+            let stores = slice_subrange(self.store_values, start, start + 8);
+            if self.are_on_date(start, date_marks, date) && day.have_places(stores) {
+                let ghost sales_before = day.sales();
+                let store_marks = self.stores.mark_values(start);
+                let price_marks = self.prices.mark_values(start);
+                self.add_eight_sales_on_date(
+                    start,
+                    stores,
+                    store_marks,
+                    price_marks,
+                    date,
+                    entry,
+                    day,
+                    lookup,
+                    rows,
+                    dates,
+                    days,
+                )?;
+                proof {
+                    both_have_more(
+                        partial.rows@,
+                        sales_before,
+                        day.sales(),
+                        before@,
+                        sales_on_days(dates@, rows@.take(start as int).to_multiset()),
+                        sales_on_days(dates@, rows@.take(start + 8).to_multiset()),
+                    );
                 }
-            },
-            None => self.add_eight_sales_one_by_one(
-                start,
-                date_marks,
-                store_marks,
-                price_marks,
-                run,
-                partial,
-                lookup,
-                rows,
-                before,
-                dates,
-                days,
-            ),
+                return Ok(());
+            }
         }
+        self.add_eight_sales_one_by_one(start, day, partial, lookup, rows, before, dates, days)
     }
+
+    /// Takes the eight sales from `start` on, which can be on several dates.
+    fn add_eight_sales_one_by_one(
+        &self,
+        start: usize,
+        day: &mut DaySales,
+        partial: &mut PartialSums,
+        lookup: &DateLookup,
+        rows: Ghost<Seq<Row>>,
+        before: Ghost<Rows>,
+        dates: Ghost<Rows>,
+        days: Ghost<Seq<Value>>,
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            self.are_of(rows@),
+            start + 8 <= rows@.len(),
+            old(day).is_right(*lookup, days@),
+            old(partial).is_right(days@),
+            lookup.is_right(dates@, days@),
+            are_day_names(days@),
+            are_date_rows(dates@),
+            old(partial).rows@.add(old(day).sales()) == before@.add(
+                sales_on_days(dates@, rows@.take(start as int).to_multiset()),
+            ),
+        ensures
+            result is Ok ==> {
+                &&& final(day).is_right(*lookup, days@)
+                &&& final(partial).is_right(days@)
+                &&& final(partial).rows@.add(final(day).sales()) == before@.add(
+                    sales_on_days(dates@, rows@.take(start + 8).to_multiset()),
+                )
+            },
+    {
+        for row in start..start + 8
+            invariant
+                self.are_of(rows@),
+                start + 8 <= rows@.len(),
+                day.is_right(*lookup, days@),
+                partial.is_right(days@),
+                lookup.is_right(dates@, days@),
+                are_day_names(days@),
+                are_date_rows(dates@),
+                partial.rows@.add(day.sales()) == before@.add(
+                    sales_on_days(dates@, rows@.take(row as int).to_multiset()),
+                ),
+        {
+            self.add_one_sale(row, day, partial, lookup, rows, before, dates, days)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the sale at `row`.
+    fn add_one_sale(
+        &self,
+        row: usize,
+        day: &mut DaySales,
+        partial: &mut PartialSums,
+        lookup: &DateLookup,
+        rows: Ghost<Seq<Row>>,
+        before: Ghost<Rows>,
+        dates: Ghost<Rows>,
+        days: Ghost<Seq<Value>>,
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            self.are_of(rows@),
+            row < rows@.len(),
+            old(day).is_right(*lookup, days@),
+            old(partial).is_right(days@),
+            lookup.is_right(dates@, days@),
+            are_day_names(days@),
+            are_date_rows(dates@),
+            old(partial).rows@.add(old(day).sales()) == before@.add(
+                sales_on_days(dates@, rows@.take(row as int).to_multiset()),
+            ),
+        ensures
+            result is Ok ==> {
+                &&& final(day).is_right(*lookup, days@)
+                &&& final(partial).is_right(days@)
+                &&& final(partial).rows@.add(final(day).sales()) == before@.add(
+                    sales_on_days(dates@, rows@.take(row + 1).to_multiset()),
+                )
+            },
+    {
+        let date = self.dates.read(row as u32);
+        let store = self.stores.read(row as u32);
+        let price = self.prices.read(row as u32);
+        let ghost sale = rows@[row as int];
+        proof {
+            assert(is_sale_row(sale));
+            one_more_sale_is_read(dates@, rows@, row as int);
+        }
+        day.add_sale(partial, lookup, date, store, price, Ghost(sale), dates, days)?;
+        assert(partial.rows@.add(day.sales()) =~= before@.add(
+            sales_on_days(dates@, rows@.take(row + 1).to_multiset()),
+        ));
+        Ok(())
+    }
+}
+
+/// What is added to the sales of the open date is added to all sales.
+proof fn both_have_more(
+    summed: Rows,
+    old_sales: Rows,
+    sales: Rows,
+    before: Rows,
+    old_read: Rows,
+    read: Rows,
+)
+    requires
+        summed.add(old_sales) == before.add(old_read),
+        sales.add(old_read) == old_sales.add(read),
+    ensures
+        summed.add(sales) == before.add(read),
+{
+    assert forall|row: Row| summed.count(row) + sales.count(row) == before.count(row) + #[trigger]
+        read.count(row) by {
+        assert(summed.add(old_sales).count(row) == summed.count(row) + old_sales.count(row));
+        assert(before.add(old_read).count(row) == before.count(row) + old_read.count(row));
+        assert(sales.add(old_read).count(row) == sales.count(row) + old_read.count(row));
+        assert(old_sales.add(read).count(row) == old_sales.count(row) + read.count(row));
+    }
+    assert(summed.add(sales) =~= before.add(read));
 }
 
 /// Adds the sales of a batch that have a date.
 fn add_sales(
+    day: &mut DaySales,
     partial: &mut PartialSums,
     lookup: &DateLookup,
     batch: &RecordBatch,
@@ -825,6 +513,7 @@ fn add_sales(
     days: Ghost<Seq<Value>>,
 ) -> (result: Result<(), UnaryError>)
     requires
+        old(day).is_right(*lookup, days@),
         old(partial).is_right(days@),
         are_day_names(days@),
         are_date_rows(dates@),
@@ -834,13 +523,16 @@ fn add_sales(
     ensures
         result is Ok ==> {
             &&& final(partial).is_right(days@)
-            &&& final(partial).rows@ == old(partial).rows@.add(
+            &&& final(day).is_right(*lookup, days@)
+            &&& final(partial).rows@.add(final(day).sales()) == old(partial).rows@.add(
+                old(day).sales(),
+            ).add(
                 sales_on_days(dates@, batch.rows().to_multiset()),
             )
         },
 {
     let ghost rows = batch.rows();
-    let ghost before = partial.rows@;
+    let ghost before = partial.rows@.add(day.sales());
     let with_digits = batch.reinterpret_column(2, Type::Int64)?;
     let date_keys = batch.read_column::<i32>(0);
     let stores = batch.read_column::<i32>(1);
@@ -854,16 +546,6 @@ fn add_sales(
         price_values: prices.as_slice(),
     };
     let row_count = batch.count_rows() as usize;
-    let mut run = SaleRun {
-        is_open: false,
-        date: None,
-        store: None,
-        entry: None,
-        store_slot: 0,
-        marks: 0,
-        total: 0,
-        sales: Ghost(Multiset::empty()),
-    };
     proof {
         assert(rows.take(0) =~= Seq::empty());
         assert(rows.take(0).to_multiset() =~= Multiset::empty());
@@ -892,15 +574,15 @@ fn add_sales(
             are_date_rows(dates@),
             lookup.is_right(dates@, days@),
             partial.is_right(days@),
-            run.is_right(*lookup, dates@, days@),
-            partial.rows@.add(run.sales@) == before.add(
+            day.is_right(*lookup, days@),
+            partial.rows@.add(day.sales()) == before.add(
                 sales_on_days(dates@, rows.take(i as int).to_multiset()),
             ),
         decreases row_count - i,
     {
         columns.add_eight_sales(
             i,
-            &mut run,
+            day,
             partial,
             lookup,
             Ghost(rows),
@@ -920,24 +602,24 @@ fn add_sales(
             are_date_rows(dates@),
             lookup.is_right(dates@, days@),
             partial.is_right(days@),
-            run.is_right(*lookup, dates@, days@),
-            partial.rows@.add(run.sales@) == before.add(
+            day.is_right(*lookup, days@),
+            partial.rows@.add(day.sales()) == before.add(
                 sales_on_days(dates@, rows.take(i as int).to_multiset()),
             ),
         decreases row_count - i,
     {
-        let ghost sale = rows[i as int];
-        let date = columns.dates.read(i as u32);
-        let store = columns.stores.read(i as u32);
-        let price = columns.prices.read(i as u32);
-        proof {
-            assert(is_sale_row(sale));
-            one_more_sale_is_read(dates@, rows, i as int);
-        }
-        run.add_sale(partial, lookup, date, store, price, Ghost(sale), dates, days)?;
+        columns.add_one_sale(
+            i,
+            day,
+            partial,
+            lookup,
+            Ghost(rows),
+            Ghost(before),
+            dates,
+            days,
+        )?;
         i += 1;
     }
-    run.add_to(partial, lookup, dates, days)?;
     proof {
         assert(rows.take(rows.len() as int) =~= rows);
     }
@@ -966,7 +648,7 @@ pub struct SumSales {
     date_batches: AllSent<RecordBatch>,
     day_names: DayNames,
     /// `None` until the first batch, and after the sums were sent.
-    sums: Option<(DateLookup, PartialSums)>,
+    sums: Option<(DateLookup, PartialSums, DaySales)>,
     is_sent: bool,
     /// Why the first and the last date could not be published, until a call fails with it.
     failure: Option<UnaryError>,
@@ -1031,12 +713,13 @@ impl operator::UnarySpecImpl<RecordBatch, PartialSums> for SumSales {
         &&& are_dates_of(self.date_batches@, self.dates@)
         &&& self.day_names.is_right()
         &&& match self.sums {
-            Some((lookup, partial)) => {
+            Some((lookup, partial, day)) => {
                 &&& self.history@.len() > 0
                 &&& !self.is_sent
                 &&& lookup.is_right(self.dates@, days)
                 &&& partial.is_right(days)
-                &&& partial.rows@ == rows_of_items(
+                &&& day.is_right(lookup, days)
+                &&& partial.rows@.add(day.sales()) == rows_of_items(
                     items_taken(self.history@),
                     sales_in(self.dates@),
                 )
@@ -1088,7 +771,7 @@ impl Unary<RecordBatch, PartialSums> for SumSales {
                 no_sales_are_on_no_days(self.dates@);
             }
         }
-        let (lookup, mut partial) = match self.sums.take() {
+        let (lookup, mut partial, mut day) = match self.sums.take() {
             Some(sums) => sums,
             None => {
                 let lookup = DateLookup::create(
@@ -1096,15 +779,18 @@ impl Unary<RecordBatch, PartialSums> for SumSales {
                     &self.day_names,
                     self.dates,
                 )?;
-                (lookup, PartialSums::create(Ghost(days)))
+                (lookup, PartialSums::create(Ghost(days)), DaySales::create())
             },
         };
-        assert(partial.rows@ == rows_of_items(taken, sales_in(self.dates@)));
-        add_sales(&mut partial, &lookup, &batch, self.dates, Ghost(days))?;
-        self.sums = Some((lookup, partial));
+        assert(partial.rows@.add(day.sales()) =~= rows_of_items(taken, sales_in(self.dates@)));
+        add_sales(&mut day, &mut partial, &lookup, &batch, self.dates, Ghost(days))?;
+        self.sums = Some((lookup, partial, day));
         self.history = Ghost(before.history@.push(Taken { item: batch, sent: Seq::empty() }));
         proof {
-            assert(partial.rows@ == rows_of_items(taken.push(batch), sales_in(self.dates@)));
+            assert(partial.rows@.add(day.sales()) == rows_of_items(
+                taken.push(batch),
+                sales_in(self.dates@),
+            ));
             assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());
         }
         Ok(())
@@ -1126,9 +812,11 @@ impl Unary<RecordBatch, PartialSums> for SumSales {
             nothing_was_sent(self.history@, sender.sent());
             self.sends_what_is_defined();
         }
-        let Some((_, partial)) = self.sums.take() else {
+        let Some((lookup, mut partial, mut day)) = self.sums.take() else {
             return Ok(true);
         };
+        let ghost days = self.day_names.values();
+        day.move_to(&mut partial, &lookup, self.dates, Ghost(days))?;
         sender.send(partial)?;
         self.is_sent = true;
         self.history = Ghost(continue_history(before.history@, seq![partial]));
