@@ -33,6 +33,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
+| `best_and_worst_items` | q44 | 2.24 s | 2.31 s | the same 10 rows in the same order; also for another store. Not faster, see the notes |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -68,3 +69,10 @@ Notes:
   over rows and about 41% in pivot's scan.
 - `web_shipping_delays` is `catalog_shipping_delays` for the web sales: the two plans differ in
   four column numbers only, and the proof holds unchanged.
+- `best_and_worst_items` is right but not faster than pivot's plan. The query names the sales
+  table four times, so the function gets it as four tables, and nothing in the definition says
+  that they are one: the function has to scan each. About 70% of its samples are in pivot's scan
+  and 11% in its own code. With a fact that two tables of a function are the same table, one scan
+  would do. The ending (rank, join on rank, join with the items, sort) runs on pivot's own
+  operators; `answer_plan/inner_join.rs`, `ranked_rows.rs` and `pair_maps.rs` are not specific to
+  this query.
