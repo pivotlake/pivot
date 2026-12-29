@@ -163,6 +163,7 @@ pub fn read_picked_numbers<T: HeldNumber>(
         return Err(create_error("a page has less values than rows"));
     }
     let mut piece = Piece::create_empty();
+    let mut size = 0;
     let mut done = 0;
     while done < picked.len()
         invariant
@@ -189,6 +190,7 @@ pub fn read_picked_numbers<T: HeldNumber>(
                     (#[trigger] places[i]).held(),
                     *column_type,
                 ),
+            forall|i: int| 0 <= i < done ==> (#[trigger] places[i]).is_within(size),
         decreases picked.len() - done,
     {
         proof {
@@ -228,20 +230,36 @@ pub fn read_picked_numbers<T: HeldNumber>(
                     row_count <= in_part,
             ;
         }
-        pick_numbers_of_piece(part, stored_as, number_bytes, picked_here, places_here)?;
+        let size_here = pick_numbers_of_piece(
+            part,
+            stored_as,
+            number_bytes,
+            picked_here,
+            places_here,
+        )?;
+        let ghost earlier_size = size;
+        size = if size_here > size {
+            size_here
+        } else {
+            size
+        };
         proof {
-            assert forall|i: int| 0 <= i < done + here implies is_stored_as(
-                value_of_page(
-                    all,
-                    ValueEncoding::Plain,
-                    stored_as,
-                    first + (picked[i] - picked[0]),
-                ),
-                (#[trigger] places[i]).held(),
-                *column_type,
-            ) by {
+            assert forall|i: int| 0 <= i < done + here implies {
+                &&& is_stored_as(
+                    value_of_page(
+                        all,
+                        ValueEncoding::Plain,
+                        stored_as,
+                        first + (picked[i] - picked[0]),
+                    ),
+                    (#[trigger] places[i]).held(),
+                    *column_type,
+                )
+                &&& places[i].is_within(size)
+            } by {
                 if i < done {
                     assert(places[i] == before[i]);
+                    places[i].is_within_a_larger_one(earlier_size, size);
                 } else {
                     let k = i - done;
                     let in_piece = (picked[i] - picked[done as int]) as nat;
@@ -249,6 +267,7 @@ pub fn read_picked_numbers<T: HeldNumber>(
                     positions_are_apart(picked@, i, done + here - 1);
                     assert(picked_here[k] == picked[i]);
                     assert(places[i] == places_here[k]);
+                    places[i].is_within_a_larger_one(size_here, size);
                     assert((in_piece + 1) * len <= in_part * len) by (nonlinear_arith)
                         requires
                             in_piece + 1 <= in_part,
@@ -259,7 +278,7 @@ pub fn read_picked_numbers<T: HeldNumber>(
         }
         done += here;
     }
-    if !T::do_fit(places, column_type) {
+    if !T::do_sizes_fit(size, column_type) && !T::do_fit(places, column_type) {
         return Err(create_error("a decimal has more digits than its column can have"));
     }
     Ok(())
@@ -289,7 +308,8 @@ proof fn a_part_has_the_same_numbers(
     a_part_has_the_same_values(all, part, physical_type, *column_type, first, i);
 }
 
-/// Does what `read_picked_numbers` does if `bytes` start with the number for the first row.
+/// Does what `read_picked_numbers` does if `bytes` start with the number for the first row, but does
+/// not check whether the numbers fit. Returns a size that all of them are within.
 #[inline(always)]
 fn pick_numbers_of_piece<T: HeldNumber>(
     bytes: &[u8],
@@ -297,7 +317,7 @@ fn pick_numbers_of_piece<T: HeldNumber>(
     number_bytes: NumberBytes,
     picked: &[u32],
     places: &mut [T],
-) -> (result: Result<(), UnaryError>)
+) -> (result: Result<u64, UnaryError>)
     requires
         0 < picked.len() == old(places).len(),
         is_ascending(picked@),
@@ -307,17 +327,20 @@ fn pick_numbers_of_piece<T: HeldNumber>(
             <= bytes.len(),
     ensures
         final(places).len() == old(places).len(),
-        result is Ok ==> forall|i: int|
-            0 <= i < final(places).len() ==> is_stored_as(
-                value_of_page(
-                    bytes@,
-                    ValueEncoding::Plain,
-                    stored_as,
-                    picked[i] - picked[0],
-                ),
-                (#[trigger] final(places)[i]).held(),
-                *stored_as.column_type,
-            ),
+        result matches Ok(size) ==> forall|i: int|
+            0 <= i < final(places).len() ==> {
+                &&& is_stored_as(
+                    value_of_page(
+                        bytes@,
+                        ValueEncoding::Plain,
+                        stored_as,
+                        picked[i] - picked[0],
+                    ),
+                    (#[trigger] final(places)[i]).held(),
+                    *stored_as.column_type,
+                )
+                &&& final(places)[i].is_within(size)
+            },
 {
     let StoredAs { physical_type, column_type } = stored_as;
     let stored = Ghost((physical_type, *column_type));
@@ -338,11 +361,15 @@ fn pick_numbers_of_piece<T: HeldNumber>(
         },
     }
     proof {
-        assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
-            value_of_page(bytes@, ValueEncoding::Plain, stored_as, picked[i] - picked[0]),
-            (#[trigger] places[i]).held(),
-            *column_type,
-        ) by {
+        assert forall|i: int| 0 <= i < places.len() implies {
+            &&& is_stored_as(
+                value_of_page(bytes@, ValueEncoding::Plain, stored_as, picked[i] - picked[0]),
+                (#[trigger] places[i]).held(),
+                *column_type,
+            )
+            &&& places[i].is_within(u64::MAX)
+        } by {
+            places[i].all_are_within_the_largest();
             reveal(value_of_page);
             positions_are_apart(picked@, 0, i);
             positions_are_apart(picked@, i, picked.len() - 1);
@@ -350,17 +377,18 @@ fn pick_numbers_of_piece<T: HeldNumber>(
             assert(row * 8 == 8 * row && row * 4 == 4 * row);
         }
     }
-    Ok(())
+    Ok(u64::MAX)
 }
 
-/// Reads decimals that have `len` bytes each. Fails if one has too many digits.
+/// Reads decimals that have `len` bytes each, and returns a size that all of them are within. Fails
+/// if one has more digits than `T` has room for.
 fn pick_digits<T: HeldNumber>(
     bytes: &[u8],
     len: usize,
     stored_as: StoredAs<'_>,
     picked: &[u32],
     places: &mut [T],
-) -> (result: Result<(), UnaryError>)
+) -> (result: Result<u64, UnaryError>)
     requires
         NumberBytes::Digits(len).is_of::<T>(stored_as),
         0 < picked.len() == old(places).len(),
@@ -368,21 +396,25 @@ fn pick_digits<T: HeldNumber>(
         (picked[picked.len() - 1] - picked[0] + 1) * len <= bytes.len(),
     ensures
         final(places).len() == old(places).len(),
-        result is Ok ==> forall|i: int|
-            0 <= i < final(places).len() ==> is_stored_as(
-                value_of_page(
-                    bytes@,
-                    ValueEncoding::Plain,
-                    stored_as,
-                    picked[i] - picked[0],
-                ),
-                (#[trigger] final(places)[i]).held(),
-                *stored_as.column_type,
-            ),
+        result matches Ok(size) ==> forall|i: int|
+            0 <= i < final(places).len() ==> {
+                &&& is_stored_as(
+                    value_of_page(
+                        bytes@,
+                        ValueEncoding::Plain,
+                        stored_as,
+                        picked[i] - picked[0],
+                    ),
+                    (#[trigger] final(places)[i]).held(),
+                    *stored_as.column_type,
+                )
+                &&& final(places)[i].is_within(size)
+            },
 {
     let ghost column_type = *stored_as.column_type;
     let first = picked[0];
     let last = picked.len() - 1;
+    let mut size = 0;
     for i in 0..picked.len()
         invariant
             NumberBytes::Digits(len).is_of::<T>(stored_as),
@@ -393,11 +425,14 @@ fn pick_digits<T: HeldNumber>(
             is_ascending(picked@),
             (picked[last as int] - first + 1) * len <= bytes.len(),
             forall|j: int|
-                0 <= j < i ==> is_stored_as(
-                    value_of_page(bytes@, ValueEncoding::Plain, stored_as, picked[j] - first),
-                    (#[trigger] places[j]).held(),
-                    column_type,
-                ),
+                0 <= j < i ==> {
+                    &&& is_stored_as(
+                        value_of_page(bytes@, ValueEncoding::Plain, stored_as, picked[j] - first),
+                        (#[trigger] places[j]).held(),
+                        column_type,
+                    )
+                    &&& places[j].is_within(size)
+                },
     {
         proof {
             positions_are_apart(picked@, 0, i as int);
@@ -417,9 +452,10 @@ fn pick_digits<T: HeldNumber>(
         proof {
             reveal(value_of_page);
         }
+        size = value.add_to_size(size);
         places[i] = value;
     }
-    Ok(())
+    Ok(size)
 }
 
 fn pick_long_numbers<T: HeldNumber>(
