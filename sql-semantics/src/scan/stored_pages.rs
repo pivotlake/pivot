@@ -7,6 +7,8 @@
 //! for the columns that a file stores a variant in.
 
 #[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+#[cfg(verus_only)]
 use crate::scan::page_encoding::{ValueEncoding, value_in_page};
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, read_types};
@@ -18,7 +20,10 @@ use crate::scan::table_reads::{RequestedRow, can_be_read, is_from_table};
 use crate::sql::expression::evaluate;
 #[cfg(verus_only)]
 use crate::sql::value::Value;
+#[cfg(not(verus_only))]
+use arrow_buffer::Buffer;
 use bytes::Bytes;
+use dispatch::arrays::SlabColumn;
 #[cfg(verus_only)]
 use parquet_engine::{DecodeRange, PhysicalType};
 use parquet_engine::{DictionaryPage, PageBytes, StoredColumn, StoredPage};
@@ -26,9 +31,10 @@ use parquet_engine::{DictionaryPage, PageBytes, StoredColumn, StoredPage};
 use planner::types::Type;
 #[cfg(verus_only)]
 use std::ops::Deref;
-#[cfg(verus_only)]
 use std::sync::Arc;
 use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::utf8::valid_utf8;
 
 verus! {
 
@@ -48,6 +54,50 @@ pub assume_specification[ Bytes::len ](buffer: &Bytes) -> (len: usize)
     ensures
         len == buffer_bytes(*buffer).len(),
 ;
+
+/// This does not copy them.
+pub assume_specification[ <Bytes as Clone>::clone ](buffer: &Bytes) -> (same: Bytes)
+    ensures
+        buffer_bytes(same) == buffer_bytes(*buffer),
+;
+
+/// Whether both are the same part of the memory. Nothing changes the bytes of a buffer, so these
+/// are the same then too.
+#[verifier::external_body]
+pub fn is_same_buffer(left: &Bytes, right: &Bytes) -> (is_same: bool)
+    ensures
+        is_same ==> buffer_bytes(*left) == buffer_bytes(*right),
+{
+    trusted_body!(left.as_ptr() == right.as_ptr() && left.len() == right.len())
+}
+
+/// The bytes of `buffer` from `start` on. This does not copy them.
+#[verifier::external_body]
+pub fn skip_in_buffer(buffer: &Bytes, start: usize) -> (rest: Bytes)
+    requires
+        start <= buffer_bytes(*buffer).len(),
+    ensures
+        buffer_bytes(rest) == buffer_bytes(*buffer).skip(start as int),
+{
+    trusted_body!(buffer.slice(start..))
+}
+
+/// A buffer that takes over the memory of `bytes`.
+#[verifier::external_body]
+pub fn create_buffer(bytes: SlabColumn<u8>) -> (buffer: Bytes)
+    ensures
+        buffer_bytes(buffer) == bytes.values(),
+{
+    trusted_body!({
+        struct Owner(Buffer);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        Bytes::from_owner(Owner(bytes.into_buffer()))
+    })
+}
 
 /// The bytes of all `buffers`, one after the other.
 pub open spec fn joined(buffers: Seq<Bytes>) -> Seq<u8> {
@@ -88,6 +138,16 @@ pub assume_specification<'a>[ StoredPage::bytes ](page: &'a StoredPage) -> (byte
     ensures
         bytes == bytes_of(page),
 ;
+
+/// Whether both are the same page of the file. Nothing changes a page, so it has the same rows and
+/// bytes then, wherever the operator got it from.
+#[verifier::external_body]
+pub fn is_same_page(left: &Arc<StoredPage>, right: &Arc<StoredPage>) -> (is_same: bool)
+    ensures
+        is_same ==> **left == **right,
+{
+    trusted_body!(Arc::ptr_eq(left, right))
+}
 
 /// The pages of a column.
 #[verifier::external_type_specification]
@@ -219,6 +279,14 @@ pub open spec fn stored_at(column: StoredColumn<'_>, column_type: Type, position
         None
     }
 }
+
+/// A file is broken if a column of texts has other bytes. Pivot does not check that either.
+pub axiom fn stored_texts_are_utf8(column: StoredColumn<'_>, position: int)
+    ensures
+        stored_at(column, Type::Utf8, position) matches Some(Value::Text(text)) ==> valid_utf8(
+            text,
+        ),
+;
 
 /// The type of what `range` has in `column`.
 pub open spec fn type_in_range(range: DecodeRange, column: int) -> Type {

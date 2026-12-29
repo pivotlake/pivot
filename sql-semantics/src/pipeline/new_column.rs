@@ -1,6 +1,7 @@
 //! New columns, whose values are in the memory of the ring. [`ColumnBuilder`] writes them one by
 //! one. A `SlabColumn` of numbers or times, which can be written many at a time, becomes a column
-//! with [`create_column`].
+//! with [`create_column`] or [`create_column_with_nulls`]. [`create_decimal_column`] is for the
+//! digits of decimals, and [`create_boolean_column`] for bits. `views` has the same for texts.
 //!
 //! For a column that repeats a few texts, write each text once, and use `dispatch::arrays::take`
 //! on that column. Of a text with more than 12 bytes, it only copies where the text is. If a row
@@ -13,6 +14,8 @@ use crate::pipeline::column::SliceValue;
 use crate::pipeline::column::is_marked;
 use crate::pipeline::column_type::HasColumnType;
 #[cfg(verus_only)]
+use crate::pipeline::column_type::{has_digits, is_narrow_decimal};
+#[cfg(verus_only)]
 use crate::pipeline::column_value::value_or_null;
 use crate::pipeline::column_value::{
     ColumnValue, Days, Decimal, Microseconds, Nanoseconds, TimeOfDay,
@@ -20,19 +23,24 @@ use crate::pipeline::column_value::{
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::SlabValues;
+#[cfg(verus_only)]
+use crate::pipeline::stored_integer::stored_value;
 #[cfg(not(verus_only))]
-use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals, create_array};
+use crate::pipeline::write_arrow::{
+    CreateWriter, WriteColumn, WriteDecimals, create_array, create_array_with_nulls,
+    create_booleans, create_decimals,
+};
 use crate::sql::value::Value;
 use arrow_array::ArrayRef;
 #[cfg(not(verus_only))]
 use arrow_array::types::{
-    ArrowPrimitiveType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, Time64MicrosecondType, TimestampMicrosecondType, TimestampNanosecondType, UInt8Type,
-    UInt16Type, UInt32Type, UInt64Type,
+    ArrowPrimitiveType, Date32Type, Decimal64Type, Decimal128Type, DecimalType, Float32Type,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time64MicrosecondType,
+    TimestampMicrosecondType, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type,
 };
 use dispatch::UnaryError;
-use dispatch::arrays::SlabColumn;
-#[cfg(verus_only)]
+use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use planner::types::Type;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
@@ -167,6 +175,140 @@ pub fn create_column<'a, T: Copy + ArrowNumber<'a>>(
         column.column_type() == T::column_type(),
 {
     trusted_body!(create_array::<T, T::ArrowType>(values, marks))
+}
+
+/// `values`, where each without a mark is NULL. Without `marks`, none is.
+pub open spec fn values_or_nulls(values: Seq<Value>, marks: Option<BitmapBuilder>) -> Seq<Value> {
+    match marks {
+        Some(marks) => Seq::new(
+            values.len(),
+            |row: int|
+                if marks.values()[row] {
+                    values[row]
+                } else {
+                    Value::Null
+                },
+        ),
+        None => values,
+    }
+}
+
+pub open spec fn has_mark(marks: Option<BitmapBuilder>, row: int) -> bool {
+    marks matches Some(marks) ==> marks.values()[row]
+}
+
+/// The same as `create_column` for marks that were written one after the other.
+#[verifier::external_body]
+pub fn create_column_with_nulls<'a, T: Copy + ArrowNumber<'a>>(
+    values: SlabColumn<T>,
+    marks: BitmapBuilder,
+) -> (column: ArrayRef)
+    requires
+        values.values().len() == marks.values().len(),
+    ensures
+        column.values() == values_or_nulls(
+            values.values().map_values(|value: T| value.sql_value()),
+            Some(marks),
+        ),
+        column.column_type() == T::column_type(),
+{
+    trusted_body!(create_array_with_nulls::<T, T::ArrowType>(values, Some(marks)))
+}
+
+/// A type that Arrow holds the digits of decimals as.
+pub trait DecimalDigits: Copy {
+    #[cfg(not(verus_only))]
+    type ArrowType: DecimalType;
+
+    spec fn digits(self) -> int;
+
+    /// Whether a column of `column_type` has its values as this type.
+    spec fn are_digits_in(column_type: Type) -> bool;
+}
+
+impl DecimalDigits for i64 {
+    #[cfg(not(verus_only))]
+    type ArrowType = Decimal64Type;
+
+    open spec fn digits(self) -> int {
+        self as int
+    }
+
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        is_narrow_decimal(column_type)
+    }
+}
+
+/// Integers of 128 bits are decimals in Arrow.
+impl DecimalDigits for i128 {
+    #[cfg(not(verus_only))]
+    type ArrowType = Decimal128Type;
+
+    open spec fn digits(self) -> int {
+        self as int
+    }
+
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        column_type is Int128 || column_type is Decimal && !is_narrow_decimal(column_type)
+    }
+}
+
+/// How many digits a value of the type can have.
+pub open spec fn most_digits(column_type: Type) -> nat {
+    match column_type {
+        Type::Decimal { precision, .. } => precision as nat,
+        _ => 38,
+    }
+}
+
+/// A column of decimals with these digits. Nothing checks while the query runs that there are not
+/// too many. Fails if Arrow does not have the type.
+#[verifier::external_body]
+pub fn create_decimal_column<T: DecimalDigits>(
+    values: SlabColumn<T>,
+    marks: Option<BitmapBuilder>,
+    column_type: &Type,
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        T::are_digits_in(*column_type),
+        marks matches Some(marks) ==> values.values().len() == marks.values().len(),
+        forall|row: int|
+            0 <= row < values.values().len() && has_mark(marks, row) ==> has_digits(
+                (#[trigger] values.values()[row]).digits(),
+                most_digits(*column_type),
+            ),
+    ensures
+        result matches Ok(column) ==> {
+            &&& column.values() == values_or_nulls(
+                values.values().map_values(|value: T| stored_value(value.digits(), *column_type)),
+                marks,
+            )
+            &&& column.column_type() == *column_type
+        },
+{
+    trusted_body!({
+        let (precision, scale) = match column_type {
+            Type::Decimal { precision, scale } => (*precision, *scale),
+            _ => (38, 0),
+        };
+        create_decimals::<T, T::ArrowType>(values, marks, precision, scale)
+    })
+}
+
+/// A column of booleans, where a set bit is true.
+#[verifier::external_body]
+pub fn create_boolean_column(values: BitmapBuilder, marks: Option<BitmapBuilder>) -> (column:
+    ArrayRef)
+    requires
+        marks matches Some(marks) ==> values.values().len() == marks.values().len(),
+    ensures
+        column.values() == values_or_nulls(
+            values.values().map_values(|value: bool| Value::Boolean(value)),
+            marks,
+        ),
+        column.column_type() == Type::Boolean,
+{
+    trusted_body!(create_booleans(values, marks))
 }
 
 } // verus!
