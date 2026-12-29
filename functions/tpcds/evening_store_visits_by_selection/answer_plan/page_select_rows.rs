@@ -359,6 +359,101 @@ impl KeyFlags {
         }
         None
     }
+
+    /// The first flag at `start` or after it that is set, among those of the first `most_words`
+    /// words.
+    pub fn find_next(&self, start: usize, most_words: usize) -> (next: Option<usize>)
+        requires
+            most_words <= MOST_WORDS_WITH_KEYS,
+        ensures
+            match next {
+                Some(place) => {
+                    &&& start <= place < self@.len()
+                    &&& place < most_words * 64
+                    &&& self@[place as int]
+                    &&& forall|other: int| start <= other < place ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int|
+                    start <= other < self@.len() && other < most_words * 64 ==> !#[trigger] self@[other],
+            },
+    {
+        let word_count = if self.words.len() < most_words {
+            self.words.len()
+        } else {
+            most_words
+        };
+        let mut place = start;
+        while place / 64 < word_count
+            invariant
+                start <= place,
+                word_count <= most_words <= MOST_WORDS_WITH_KEYS,
+                word_count <= self.words.len(),
+                word_count == self.words.len() || word_count == most_words,
+                forall|other: int|
+                    start <= other < place && other < word_count * 64 ==> !#[trigger] self@[other],
+            decreases word_count * 64 - place,
+        {
+            let index = place / 64;
+            if place % 64 == 0 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place <= other < place + 64 implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                place += 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                place += 1;
+            }
+        }
+        None
+    }
+
+    /// The last flag at `start` or before it that is set.
+    pub fn find_previous(&self, start: usize) -> (previous: Option<usize>)
+        requires
+            start < self@.len(),
+        ensures
+            match previous {
+                Some(place) => {
+                    &&& place <= start
+                    &&& self@[place as int]
+                    &&& forall|other: int| place < other <= start ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int| 0 <= other <= start ==> !#[trigger] self@[other],
+            },
+    {
+        let mut place = start;
+        loop
+            invariant
+                place <= start < self@.len(),
+                forall|other: int| place < other <= start ==> !#[trigger] self@[other],
+            decreases place,
+        {
+            let index = place / 64;
+            if place % 64 == 63 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place - 63 <= other <= place implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                if place < 64 {
+                    return None;
+                }
+                place -= 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                if place == 0 {
+                    return None;
+                }
+                place -= 1;
+            }
+        }
+    }
 }
 
 /// A set of keys: those from `first_key` on whose flag is set.
@@ -1515,7 +1610,8 @@ fn select_rows_of_range(
 /// next range of the same row group.
 pub struct RowSelector {
     filter_columns: Vec<usize>,
-    filters: Vec<AllowedKeys>,
+    /// The flags of the keys of each filter. All workers can hold the same ones.
+    filters: Arc<Vec<AllowedKeys>>,
     sent_columns: Vec<usize>,
     /// For each column that is sent, the filter of the same column, if there is one: its keys
     /// are sent as they were read for the filter.
@@ -1558,7 +1654,7 @@ impl RowSelector {
 
     /// Only a worker can create one, because it gets memory of the worker's ring.
     pub fn create(
-        filters: Vec<AllowedKeys>,
+        filters: Arc<Vec<AllowedKeys>>,
         filter_columns: Vec<usize>,
         sent_columns: Vec<usize>,
         column_types: Vec<Type>,
@@ -1713,7 +1809,7 @@ impl SelectRows {
             operator.history() == Seq::<Taken<DecodeRange, RecordBatch>>::empty(),
     {
         let selector = RowSelector::create(
-            filters,
+            Arc::new(filters),
             filter_columns,
             sent_columns,
             column_types,

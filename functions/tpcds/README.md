@@ -59,7 +59,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.245 s | the same row; also for other arguments |
 | `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
-| `brand_sales_by_year_for_maker` | q03 | 0.37 s | 0.26 s | the same 100 rows in the same order; also for another maker and month (0.44 s → 0.31 s) |
+| `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.11 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.12 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -256,11 +256,11 @@ Notes:
   1.45 s, 1.37 s, 1.34 s). What is left is reading: every row group of the four tables has rows
   of a wanted item, so all of them are fetched and their item columns decoded.
 - `brand_sales_by_year_for_maker` is `brand_sales_in_month_by_selection` for a month of every
-  year: the days are the first filter and the maker's items the second. The days' smallest and
-  largest key span the whole table, so no row group is left out by them, but a row group
-  without a day of the month has no row left for the items and the price, and that is eleven in
-  twelve. With the items first the function is no faster than pivot's plan (0.34 s to 0.37 s),
-  because the item column, stored as differences, is then decoded in every row group.
+  year, with the maker's items as the first filter and the days as the second. The days'
+  smallest and largest key span the whole table, but the selective scan also leaves out a row
+  group whose days all lie in one gap between two of the wanted days, and that is eleven row
+  groups in twelve: their item column is not decoded. Before the scan knew gaps, the days had
+  to go first to get that, and the function took 0.26 s.
 - The order of the selective scan's filters was measured for each of the five plans of shoppers
   by ticket. The stores go first where the query names a few cities or counties (`bulk_shoppers`
   0.28 s to 0.23 s, `shoppers_away_from_home` 0.49 s to 0.33 s), the days first in the others,
@@ -275,4 +275,10 @@ Notes:
   a compile (a CREATE FUNCTION goes on in the server when its client has gone away) takes 16%
   to 30% longer, where pivot's own plan takes 3% longer. The times of the seven plans of
   shoppers were first taken that way and are corrected here.
+- The selective scan makes the flags of all filters once, on one worker, for all workers
+  (`page_key_tables.rs`), and can promise that a chain of keys has each key once
+  (`select_rows_with_distinct_keys`; the query fails if it does not). It leaves out a row group
+  whose values of a filter's column all lie in one wide gap between two neighbouring keys, as
+  well as those below the smallest and above the largest key. The two test functions are
+  unchanged by it (0.05 s and 0.31 s).
 

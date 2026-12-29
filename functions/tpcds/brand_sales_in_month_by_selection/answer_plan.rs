@@ -4,12 +4,14 @@
 //! the items are read once: the scan takes its keys from them, and the joins their rows.
 
 mod kit_bound;
+mod kit_distinct_keys;
 mod kit_expression;
 mod kit_filter;
 mod kit_group;
 mod kit_join;
 mod kit_join_order;
 mod kit_join_sides;
+mod kit_joined_keys;
 mod kit_lost_rows;
 mod kit_order;
 mod kit_pick;
@@ -21,6 +23,7 @@ mod kit_value;
 mod page_column_rows;
 mod page_key_chains;
 mod page_key_rows;
+mod page_key_tables;
 mod page_level_counts;
 mod page_levels;
 mod page_prune_row_groups;
