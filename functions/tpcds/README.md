@@ -64,6 +64,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `items_in_stock_sold_by_catalog` | q37 | 0.17 s | 0.036 s | the same 4 rows in the same order; also for other arguments (0.14 s → 0.041 s), with a NULL maker and with makers that have no items |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.715 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
+| `states_buying_costly_items` | q06 | 0.235 s | 0.077 s | the same 52 rows in the same order; also for another month (0.225 s → 0.075 s) and another year (0.57 s → 0.16 s), and no rows for a NULL argument or a month that no year has |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -413,3 +414,16 @@ Notes:
   `stores_by_return_delay` a quarter of the call is now the setup of the ticket flags by each
   worker, which is not reading.
 
+- `states_buying_costly_items` is a plan on the kit that finds the costly items before it reads
+  a sale. The plan joins the 29 million sales of the month with their items, customers and
+  addresses and only then compares each price with 1.2 times the average of its category, which
+  keeps one sale in ten. Whether an item is costly is a fact of the table of items alone, so the
+  function computes the average of every category first, keeps the keys of the costly items,
+  and gives them to the selective scan with the days of the month. A sale that the scan leaves
+  out is of another day or of an item that is not costly, and such a row does not pass the
+  plan's comparison (`cheap_sales.rs`). The plan's averages are those of the categories that
+  have a sale; `averages_of_all_categories.rs` proves that the averages of all categories give
+  the same states: an average of a category without a sale joins with no sold item, and the
+  rows that the plan's outer join fills with NULL fail the comparison either way. The month is
+  the smallest of the numbers that the sub-query returns, which the plan allows
+  (`month_of_sales.rs`). 0.235 s to 0.077 s.
