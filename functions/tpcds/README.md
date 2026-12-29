@@ -50,7 +50,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.33 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.22 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 1.20 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
-| `brands_selling_less` | q75 | 5.40 s | 1.79 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.74 s) |
+| `brands_selling_less` | q75 | 5.40 s | 1.37 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.74 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.255 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
@@ -304,4 +304,11 @@ Notes:
   library writes a whole page as 64-bit numbers and costs about four times as much. A function
   with this file builds on aarch64 only. `brand_sales_by_year_for_maker` is the first plan
   with it (0.11 s to 0.08 s).
+- `brands_selling_less` finds the owner of a row's item in a table of 134 KB: a bit for each
+  item key, a count for each word of bits, and the owners by the rank of the key among the items
+  of the category (`compact_key_table.rs`). It had a 16-bit owner for each of the 300,000 items
+  (600 KB), and the test of every row, nine in ten of which are thrown away, missed the cache;
+  the day is now looked up only for a row that has an owner. The sender went from 15.7 to 8.9
+  core-seconds of 60 (1.66 s to 1.37 s). The owners keep the direct table: by rank their
+  take-in was slower. A bit in front of the direct table was no gain in the sender.
 

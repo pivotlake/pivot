@@ -565,10 +565,13 @@ fn split_sales(
             },
             None => None,
         };
-        let flag = match date_keys.read(i) {
-            Some(date) => {
-                assert(lookups.flags.knows(date as int, wanted.dates, wanted.years));
-                lookups.flags.find(date)
+        let flag = match owner {
+            Some(_) => match date_keys.read(i) {
+                Some(date) => {
+                    assert(lookups.flags.knows(date as int, wanted.dates, wanted.years));
+                    lookups.flags.find(date)
+                },
+                None => None,
             },
             None => None,
         };

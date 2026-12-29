@@ -2,9 +2,10 @@
 //! searching.
 
 use super::answers::are_ids;
-use super::key_table::{
-    KeyEntry, KeyTable, entries_have_their_own_keys, entry_is_found, find_entry_with, have_numbers,
+use super::compact_key_table::{
+    CompactKeyTable, entries_have_their_own_keys, entry_is_found, find_entry_with,
 };
+use super::key_table::{KeyEntry, have_numbers};
 use super::tables::{CategoryItem, are_items_of, is_entry_of_item, is_listed};
 use super::wanted::{
     Wanted, find_owner, has_item_of, has_wanted_item, have_one_item_per_key, ids_of_item,
@@ -33,7 +34,7 @@ pub open spec fn are_owner_entries(
 /// The items of the category with one key that are in a list with different keys have the
 /// same ids.
 pub proof fn listed_items_have_one_key_each(
-    table: KeyTable,
+    table: CompactKeyTable,
     entries: Seq<KeyEntry>,
     list: Seq<CategoryItem>,
     wanted: Wanted,
@@ -64,7 +65,7 @@ pub proof fn listed_items_have_one_key_each(
 
 /// For every item of the category with four ids, the worker that has its ids, by its key.
 pub struct ItemOwners {
-    table: KeyTable,
+    table: CompactKeyTable,
 }
 
 impl ItemOwners {
@@ -161,7 +162,7 @@ impl ItemOwners {
             entries.push(KeyEntry { key: item.key as i64, number: (owner + 1) as u16 });
         }
         assert(have_numbers(entries@));
-        let table = KeyTable::create(&entries)?;
+        let table = CompactKeyTable::create(&entries)?;
         let owners = ItemOwners { table };
         proof {
             assert forall|key: int| #[trigger] owners.knows(key, wanted) by {

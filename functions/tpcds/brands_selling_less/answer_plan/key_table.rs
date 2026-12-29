@@ -22,7 +22,7 @@ pub struct KeyTable {
 }
 
 /// How many places a table can have.
-const MAX_PLACE_COUNT: i64 = 67_108_864;
+pub const MAX_PLACE_COUNT: i64 = 67_108_864;
 
 /// Whether the entries before `end` all have numbers above zero.
 pub open spec fn have_numbers(entries: Seq<KeyEntry>) -> bool {
@@ -45,7 +45,7 @@ pub open spec fn have_different_keys(entries: Seq<KeyEntry>, end: int) -> bool {
 }
 
 /// The smallest and the largest key of the entries, or `None` if there are none.
-fn find_key_range(entries: &Vec<KeyEntry>) -> (range: Option<(i64, i64)>)
+pub fn find_key_range(entries: &Vec<KeyEntry>) -> (range: Option<(i64, i64)>)
     ensures
         match range {
             Some((first, last)) => first <= last && forall|j: int|
