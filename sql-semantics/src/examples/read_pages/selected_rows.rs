@@ -23,7 +23,7 @@ verus! {
 /// So many rows that follow each other are read without a block.
 const LONG_STRETCH: usize = 64;
 
-/// No block is read from a page if so many rows follow each other on average.
+/// Stretches of rows are long if so many of these follow each other on average.
 const MANY_NEIGHBORS: usize = 32;
 
 /// The rows of a block with at most so many are all looked at to find those that are selected.
@@ -141,7 +141,7 @@ pub fn find_next_rows(
 
 /// How many of the next `most` rows from the one at `start` on follow each other.
 #[inline(always)]
-fn count_neighbors(positions: &[u32], start: usize, most: usize) -> (count: usize)
+pub fn count_neighbors(positions: &[u32], start: usize, most: usize) -> (count: usize)
     requires
         is_ascending(positions@),
         0 < most,
@@ -285,7 +285,7 @@ pub fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (cou
 
 /// Whether the rows at `positions` are in stretches of at least `MANY_NEIGHBORS` rows that follow
 /// each other, on average. There is at most one more stretch than there are rows left out.
-fn have_long_stretches(positions: &[u32]) -> bool
+pub fn have_long_stretches(positions: &[u32]) -> bool
     requires
         0 < positions.len(),
         is_ascending(positions@),
@@ -451,11 +451,7 @@ pub fn write_selected_rows<W: ColumnWriter>(
     let row = (rows.positions[start] - rows.page_start) as usize;
     let count = count_in_block(rows.positions, start, row_count - row);
     let picked = slice_subrange(rows.positions, start, start + count);
-    let fewest_in_block = if open.is_fast_in_stretches() && have_long_stretches(picked) {
-        usize::MAX
-    } else {
-        open.find_fewest_in_block()
-    };
+    let fewest_in_block = open.find_fewest_in_block();
     if writer.can_pick_rows(open, picked) {
         go_to_row(open, row)?;
         let ghost first = *open;

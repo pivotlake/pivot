@@ -331,12 +331,6 @@ impl OpenPage {
         }
     }
 
-    /// Whether each long stretch of selected rows should be read on its own. It takes longer to go
-    /// on after a stretch if rows without a value have to be counted for this.
-    pub fn is_fast_in_stretches(&self) -> bool {
-        self.marks.is_none() && self.values.is_fast_in_stretches()
-    }
-
     /// Whether `read_picked` can find each row without reading those before it, and takes less time
     /// for the rows at `picked` than reading all between them.
     pub fn can_pick<T: HeldValue>(&self, column_type: &Type, picked: &[u32]) -> bool
