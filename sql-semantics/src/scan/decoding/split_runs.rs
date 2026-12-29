@@ -198,14 +198,21 @@ impl SplitRunReader {
         }
     }
 
-    /// Takes numbers of the run that it went to, `most` at the most. They are in `piece`.
+    /// Takes numbers of the run that it went to, `most` at the most, and not more than
+    /// `most_packed` if they are packed. These are in `piece`.
     #[inline(always)]
-    pub fn take_run(&mut self, most: usize, all: Ghost<Seq<u8>>) -> (run: RunPlace)
+    pub fn take_run(
+        &mut self,
+        most: usize,
+        most_packed: usize,
+        all: Ghost<Seq<u8>>,
+    ) -> (run: RunPlace)
         requires
             old(self).is_in(all@),
             old(self).has_run(),
-            most > 0,
+            0 < most_packed <= most,
         ensures
+            run matches RunPlace::Packed { count, .. } ==> count <= most_packed,
             final(self).is_in(all@),
             final(self).width() == old(self).width(),
             final(self).piece == old(self).piece,
@@ -216,7 +223,7 @@ impl SplitRunReader {
                 &&& old(self).numbers_left(all@) == numbers + final(self).numbers_left(all@)
             }),
     {
-        let run = self.reader.take_run(most, Ghost(buffer_bytes(self.piece)));
+        let run = self.reader.take_run(most, most_packed, Ghost(buffer_bytes(self.piece)));
         proof {
             let piece = buffer_bytes(self.piece);
             assert(old(self).numbers_left(all@) =~= run.numbers(piece, self.width())
@@ -260,7 +267,8 @@ impl SplitRunReader {
             let ghost before = self.numbers_left(all.bytes());
             self.go_to_next_run(all)?;
             let ghost piece = buffer_bytes(self.piece);
-            let run = self.take_run(count - done, Ghost(all.bytes()));
+            let most = count - done;
+            let run = self.take_run(most, most, Ghost(all.bytes()));
             proof {
                 let of_run = run.numbers(piece, self.width());
                 next_numbers_of_run(
