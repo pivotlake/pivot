@@ -36,9 +36,9 @@ query as it is, with its literals as arguments, and returns its answer.
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 8.03 s | 0.118 s | the same 2,513 rows in the same order; also for the first and the last year of sales (8.1 s → 0.22 s, 8.2 s → 0.14 s) |
 | `weekly_store_sales_growth` | q59 | 12.16 s | 0.45 s | the same 100 rows in the same order; also for another month (12.10 s → 0.45 s) |
-| `customers_growing_online` | q74 | 7.65 s | 0.65 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
-| `customers_growing_in_catalog` | q04 | 23.4 s | 1.53 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
-| `customers_growing_on_web` | q11 | 14.65 s | 0.89 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
+| `customers_growing_online` | q74 | 7.65 s | 0.54 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
+| `customers_growing_in_catalog` | q04 | 23.4 s | 1.38 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
+| `customers_growing_on_web` | q11 | 14.65 s | 0.76 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.23 s | 0.515 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 1.04 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
@@ -239,4 +239,8 @@ Notes:
   any prices. pivot's plan joins every sale of the quarter with all customers and addresses
   because of that second condition. Half of the function's time is the kit's row-by-row
   evaluation of the conditions on six million addresses and of the price on 41 million sales.
+- The three `customers_growing_…` functions send the names of the picked customers as one batch
+  for each worker. They sent one for each batch of customers, and pivot's ORDER BY with a limit
+  copies the buffers of everything it has merged for every batch it is given: that was 8% to 16%
+  of a call (0.65 s, 0.89 s and 1.53 s before).
 

@@ -1107,12 +1107,15 @@ impl Unary<SalesChunk, RecordBatch> for PickCustomers {
             }
             return Ok(true);
         }
-        let ghost mut sent = Seq::<RecordBatch>::empty();
+        // The names of the picked customers of each batch. They are sent as one batch, because
+        // the operator that sorts them does more for each batch it gets than for each row.
+        let mut name_batches: Vec<RecordBatch> = Vec::new();
+        let mut name_count: u64 = 0;
         let batch_count = self.customer_batches.as_slice().len();
         proof {
             assert(self.customer_batches@.take(0) =~= Seq::empty());
-            assert(all_rows(sent) =~= Seq::empty());
-            assert(all_rows(sent).to_multiset() =~= Multiset::empty());
+            assert(all_rows(name_batches@) =~= Seq::empty());
+            assert(all_rows(name_batches@).to_multiset() =~= Multiset::empty());
             assert(Multiset::<Row>::empty().filter(picks) =~= Multiset::empty());
             assert(project(Multiset::empty(), customer_name_columns()) =~= Multiset::<Row>::empty());
         }
@@ -1136,10 +1139,13 @@ impl Unary<SalesChunk, RecordBatch> for PickCustomers {
                 totals_of == sums.totals_of(worker_count),
                 picks == is_picked(totals_of, self.constants@, worker, worker_count),
                 rows_of == customers_of_width(8),
-                sender.sent() == sent_before + sent,
+                sender.sent() == sent_before,
+                name_count == all_rows(name_batches@).len(),
+                name_count <= u32::MAX,
                 forall|i: int|
-                    0 <= i < sent.len() ==> (#[trigger] sent[i]).column_types() == name_types(),
-                all_rows(sent).to_multiset() == picked_names(
+                    0 <= i < name_batches@.len() ==> (#[trigger] name_batches@[i]).column_types()
+                        == name_types(),
+                all_rows(name_batches@).to_multiset() == picked_names(
                     rows_of_items(self.customer_batches@.take(b as int), rows_of),
                     picks,
                 ),
@@ -1193,20 +1199,46 @@ impl Unary<SalesChunk, RecordBatch> for PickCustomers {
             let Ok(names) = picked.project(&columns) else {
                 return Err(create_error("a batch of customers does not have their names"));
             };
-            sender.send(names.clone())?;
+            let more = names.count_rows() as u64;
+            if name_count + more > u32::MAX as u64 {
+                return Err(create_error("a worker picks more customers than one batch can have"));
+            }
+            let ghost collected_earlier = name_batches@;
             proof {
-                let sent_earlier = sent;
-                sent = sent.push(names);
-                assert(sent.drop_last() =~= sent_earlier);
-                assert(sender.sent() =~= sent_before + sent);
                 assert(picked.rows() =~= rows_at(rows, positions@));
                 assert(names.column_types() =~= name_types());
-                rows_of_two_lists(sent_earlier, seq![names]);
+                rows_of_two_lists(collected_earlier, seq![names]);
                 rows_of_one(names);
-                assert(sent_earlier + seq![names] =~= sent);
-                vstd::seq_lib::lemma_multiset_commutative(all_rows(sent_earlier), names.rows());
+                vstd::seq_lib::lemma_multiset_commutative(all_rows(collected_earlier), names.rows());
+            }
+            name_count = name_count + more;
+            name_batches.push(names);
+            proof {
+                assert(collected_earlier + seq![names] =~= name_batches@);
             }
         }
+        let ghost mut sent = Seq::<RecordBatch>::empty();
+        if name_batches.len() > 0 {
+            let ghost collected = name_batches@;
+            let all_names = RecordBatch::concat(name_batches);
+            proof {
+                rows_of_one(all_names);
+                assert(all_names.rows() == all_rows(collected));
+                sent = seq![all_names];
+                assert(sent_before + sent =~= sent_before.push(all_names));
+            }
+            sender.send(all_names)?;
+        } else {
+            proof {
+                assert(name_batches@ =~= sent);
+                assert(sent_before + sent =~= sent_before);
+            }
+        }
+        assert(sender.sent() == sent_before + sent);
+        assert(all_rows(sent).to_multiset() == picked_names(
+            rows_of_items(self.customer_batches@.take(batch_count as int), rows_of),
+            picks,
+        ));
         self.sums = Some(sums);
         self.is_sent = true;
         self.history = Ghost(continue_history(before.history@, sent));
