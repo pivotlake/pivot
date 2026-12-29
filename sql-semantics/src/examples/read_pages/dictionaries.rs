@@ -93,7 +93,7 @@ impl<T: HeldValue> OpenDictionary<T> {
     {
         let count = page.entry_count;
         let encoded = PageBytes::Plain(&page.buffers);
-        let bytes = open_bytes(allocator, encoded, &page.buffers, physical_type)?;
+        let bytes = open_bytes(allocator, &page.buffers, physical_type)?;
         let mut place = ValuePlace::new(allocator, encoded, &bytes, physical_type, count)?;
         let stored_as = StoredAs { physical_type, column_type };
         let fits_in_buffer = match count.checked_mul(size_of::<T>()) {

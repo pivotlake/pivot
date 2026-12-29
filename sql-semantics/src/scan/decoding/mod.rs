@@ -6,7 +6,8 @@
 //! - `split_bytes` reads a page that is split over several buffers, `pieces` finds those of its
 //!   bytes that are in one, and `joined_buffers` puts it together.
 //! - `page_parts` splits a page into the levels and the values.
-//! - `runs` goes through the runs that levels and positions in a dictionary are stored in.
+//! - `runs` goes through the runs that levels and positions in a dictionary are stored in, and
+//!   `split_runs` does so for a page that is split.
 //! - `marks` reads the levels as a bit for each row, and `one_bit_levels` those that are 0 or 1.
 //! - `packed_numbers` reads the numbers of a run, and `varints` those with a length of their own.
 //! - `value_tables` finds the values of a dictionary for many positions at once.
@@ -24,6 +25,7 @@ pub mod pieces;
 pub mod runs;
 pub mod signed_numbers;
 pub mod split_bytes;
+pub mod split_runs;
 pub mod texts;
 pub mod value_tables;
 pub mod variants;

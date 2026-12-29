@@ -18,15 +18,16 @@ use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
-use crate::scan::decoding::runs::RunReader;
 use crate::scan::decoding::split_bytes::SplitBytes;
+use crate::scan::decoding::split_runs::SplitRunReader;
 #[cfg(verus_only)]
 use crate::scan::decoding::texts::{has_buffers_of, keeps_buffers};
 use crate::scan::decoding::value_tables::ValueTable;
-use crate::scan::decoding::varints::skip_bytes;
 use crate::scan::page_encoding::ValueEncoding;
 #[cfg(verus_only)]
-use crate::scan::page_encoding::{encoded_value, page_positions};
+use crate::scan::page_encoding::{after, encoded_value, page_positions};
+#[cfg(verus_only)]
+use crate::scan::stored_pages::buffer_bytes;
 #[cfg(verus_only)]
 use crate::sql::value::Value;
 use bytes::Bytes;
@@ -67,7 +68,7 @@ pub struct ValueReader {
 enum ReaderKind {
     Own(ValuePlace),
     /// The page has positions in a dictionary.
-    Positions(RunReader),
+    Positions(SplitRunReader),
     /// The same, but it has no values.
     NoPositions,
 }
@@ -83,11 +84,9 @@ impl ValueReader {
             ReaderKind::Positions(reader) => {
                 &&& self.encoding@ is Dictionary
                 &&& values.len() > 0
-                &&& reader.is_in(values.skip(1))
+                &&& reader.is_in(values)
                 &&& self.done <= page_positions(values).len()
-                &&& reader.numbers_left(values.skip(1)) == page_positions(values).skip(
-                    self.done as int,
-                )
+                &&& reader.numbers_left(values) == page_positions(values).skip(self.done as int)
             },
             ReaderKind::NoPositions => self.encoding@ is Dictionary && self.done == 0,
         }
@@ -133,18 +132,21 @@ impl ValueReader {
         let kind = if !matches!(page, PageBytes::Dictionary(_)) {
             ReaderKind::Own(ValuePlace::new(allocator, page, values, physical_type, row_count)?)
         } else {
-            let values: &[u8] = values.get_only_buffer()?;
-            if values.is_empty() {
-                ReaderKind::NoPositions
-            } else {
-                let width = values[0] as u32;
-                if width > MAX_WIDTH {
-                    return Err(create_error("the positions of a page have too many bits"));
-                }
-                proof {
-                    assert(page_positions(values@).skip(0) =~= page_positions(values@));
-                }
-                ReaderKind::Positions(RunReader::new(skip_bytes(values, 1), width))
+            match values.find_buffer(0) {
+                None => ReaderKind::NoPositions,
+                Some((buffer, _)) => {
+                    let width = buffer[0] as u32;
+                    if width > MAX_WIDTH {
+                        return Err(create_error("the positions of a page have too many bits"));
+                    }
+                    proof {
+                        let all = values.bytes();
+                        assert(all.subrange(0, buffer_bytes(*buffer).len() as int)[0] == all[0]);
+                        assert(page_positions(all).skip(0) =~= page_positions(all));
+                        assert(after(all, 1) =~= all.skip(1));
+                    }
+                    ReaderKind::Positions(SplitRunReader::new(values, 1, width)?)
+                },
             }
         };
         Ok(
@@ -177,10 +179,9 @@ impl ValueReader {
                 place.skip(values, self.physical_type, self.done, count)?;
             },
             ReaderKind::Positions(reader) => {
-                let values: &[u8] = values.get_only_buffer()?;
-                reader.skip_numbers(skip_bytes(values, 1), count)?;
+                reader.skip_numbers(values, count)?;
                 proof {
-                    let all = page_positions(values@);
+                    let all = page_positions(values.bytes());
                     assert(all.skip(self.done as int).skip(count as int) =~= all.skip(done as int));
                 }
             },
@@ -249,20 +250,24 @@ impl ValueReader {
                 T::read_values(place, values, stored_as, self.done, places, buffers)?;
             },
             ReaderKind::Positions(reader) => {
-                let values: &[u8] = values.get_only_buffer()?;
                 let Some(dictionary) = dictionary else {
                     return Err(create_error("a dictionary is missing"));
                 };
-                dictionary.read_values(reader, skip_bytes(values, 1), places)?;
+                dictionary.read_values(reader, values, places)?;
                 proof {
-                    let all = page_positions(values@);
+                    let all = page_positions(values.bytes());
                     let first = self.done as int;
                     let left = all.skip(first);
                     assert(left.skip(len as int) =~= all.skip(done as int));
                     assert forall|i: int|
                         #![trigger places[i]]
                         0 <= i < len implies {
-                        let value = value_of_page(values@, self.encoding@, stored_as, first + i);
+                        let value = value_of_page(
+                            values.bytes(),
+                            self.encoding@,
+                            stored_as,
+                            first + i,
+                        );
                         value is Some && places[i].value_in(
                             *column_type,
                             bytes_of_buffers(buffers@),
@@ -370,13 +375,12 @@ impl ValueReader {
                 return Err(create_error("the values of a page can only be read in their order"));
             },
             ReaderKind::Positions(reader) => {
-                let values: &[u8] = values.get_only_buffer()?;
                 let Some(dictionary) = dictionary else {
                     return Err(create_error("a dictionary is missing"));
                 };
-                read_picked_positions(dictionary, reader, skip_bytes(values, 1), picked, places)?;
+                read_picked_positions(dictionary, reader, values, picked, places)?;
                 proof {
-                    let all = page_positions(values@);
+                    let all = page_positions(values.bytes());
                     let first = self.done as int;
                     let left = all.skip(first);
                     assert(left.skip(count as int) =~= all.skip(done as int));
@@ -384,7 +388,7 @@ impl ValueReader {
                         #![trigger places[i]]
                         0 <= i < places.len() implies {
                         let value = value_of_page(
-                            values@,
+                            values.bytes(),
                             self.encoding@,
                             stored_as,
                             first + (picked[i] - picked[0]),

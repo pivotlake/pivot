@@ -238,7 +238,7 @@ impl OpenPage {
                 return Err(create_error("the values of a page cannot be read"));
             },
         };
-        let bytes = open_bytes(allocator, encoded, buffers, physical_type)?;
+        let bytes = open_bytes(allocator, buffers, physical_type)?;
         let (levels, value_bytes) = split_levels(&bytes, max_level)?;
         let marks = if max_level == 0 {
             None
@@ -734,22 +734,17 @@ impl OpenPage {
     }
 }
 
-/// The bytes of a page, which has these `buffers`. Positions in a dictionary and booleans are read
-/// from a single one, so the page is copied if it has several. All others are read where they are.
+/// The bytes of a page, which has these `buffers`. Booleans are read from a single one, so the page
+/// is copied if it has several. All others are read where they are.
 pub fn open_bytes(
     allocator: &mut SlabAllocator,
-    page: PageBytes<'_>,
     buffers: &[Bytes],
     physical_type: PhysicalType,
 ) -> (result: Result<SplitBytes, UnaryError>)
     ensures
         result matches Ok(bytes) ==> bytes.bytes() == joined(buffers@),
 {
-    let needs_one_buffer = matches!(page, PageBytes::Dictionary(_)) || matches!(
-        physical_type,
-        PhysicalType::Boolean
-    );
-    if !needs_one_buffer {
+    if !matches!(physical_type, PhysicalType::Boolean) {
         proof {
             assert(after(joined(buffers@), 0) =~= joined(buffers@));
         }

@@ -25,7 +25,6 @@ use planner::types::{Type, physical_arrow_type};
 use sql_semantics::examples::read_pages::table::read_table;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ROW_COUNT: usize = 50_000;
 
@@ -534,35 +533,66 @@ fn reads_columns_that_a_file_does_not_have() {
     assert_same_columns(&read, &sort_rows(&scanned));
 }
 
-/// A page is split where a buffer of the ring ends that the file was read into.
+fn is_split(page: &StoredPage) -> bool {
+    match page.bytes() {
+        PageBytes::Plain(buffers)
+        | PageBytes::Dictionary(buffers)
+        | PageBytes::DeltaBinaryPacked(buffers)
+        | PageBytes::DeltaLengthByteArray(buffers) => buffers.len() > 1,
+        _ => false,
+    }
+}
+
+/// A page is split where a buffer of the ring ends that the file was read into. These have more than
+/// half as many bytes as a buffer.
 #[test]
 fn reads_pages_that_are_split_over_buffers() {
-    static SPLIT_PAGES: AtomicUsize = AtomicUsize::new(0);
     let dispatch = Dispatch::spin_up(4, 512, None);
-    let texts = (0..ROW_COUNT).map(|row| format!("{row} ").repeat(row % 50));
-    let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
-    let (rows, types) = create_batch(vec![(Type::Utf8, texts)], false);
+    let row_count = 500_000;
+    let numbers = |to_number: fn(i64) -> i64| -> (Type, ArrayRef) {
+        let numbers = Int64Array::from_iter_values((0..row_count).map(to_number));
+        (Type::Int64, Arc::new(numbers))
+    };
+    let texts = StringViewArray::from_iter_values((0..row_count).map(|row| format!("text {row}")));
+    let columns = vec![
+        numbers(|row| row * 7_919),
+        numbers(|row| row * 7_919 % 250_007),
+        numbers(|row| row.wrapping_mul(7_919 << 48 | 104_729)),
+        (Type::Utf8, Arc::new(texts) as ArrayRef),
+    ];
+    let (rows, types) = create_batch(columns, false);
     let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
-        properties
+        let properties = properties
+            .set_max_row_group_row_count(Some(row_count as usize))
             .set_dictionary_enabled(false)
-            .set_compression(Compression::UNCOMPRESSED)
+            .set_column_dictionary_enabled("column 2".into(), true)
+            .set_dictionary_page_size_limit(64 << 20)
+            .set_data_page_size_limit(64 << 20)
+            .set_data_page_row_count_limit(200_000)
+            .set_compression(Compression::UNCOMPRESSED);
+        let properties = set_encoding(properties, [3], Encoding::DELTA_BINARY_PACKED);
+        set_encoding(properties, [4], Encoding::DELTA_LENGTH_BYTE_ARRAY)
     });
+    let selected = Vec::from_iter((0..row_count as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let columns = Projection::columns(0..types.len());
 
     assert_reads_table(&dispatch, &table, &types);
-    let columns = Projection::columns([0, 1]);
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
     let ranges = cut_ranges(&dispatch, &table, &columns, &RowSelection::All);
-    let counted = ranges.map_each(|range| {
-        let pages = range.stored_column(1).unwrap().pages();
-        let is_split = |page: &&Arc<StoredPage>| {
-            matches!(page.bytes(), PageBytes::Plain(buffers) if buffers.len() > 1)
+    let split = ranges.map_each(|range| {
+        let has_split_page = |column: &usize| {
+            let pages = range.stored_column(*column).unwrap().pages();
+            pages.iter().any(|page| is_split(page))
         };
-        SPLIT_PAGES.fetch_add(pages.iter().filter(is_split).count(), Ordering::Relaxed);
-        Ok(())
+        Ok(Vec::from_iter((1..=4).filter(has_split_page)))
     });
-    counted.collect().unwrap();
+    let split = BTreeSet::from_iter(split.collect().unwrap().concat());
     dispatch.exit();
 
-    assert!(SPLIT_PAGES.load(Ordering::Relaxed) > 0);
+    assert_eq!(split, BTreeSet::from([1, 2, 3, 4]));
+    let expected = take_record_batch(&rows, &UInt32Array::from(selected)).unwrap();
+    assert_same_columns(&read.unwrap(), &expected);
 }
 
 /// The texts of the column have more bytes than one buffer of the ring, and are all in one page.
