@@ -2,13 +2,13 @@
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Decimal128Array, Int32Array,
-    Int64Array, RecordBatch, StringViewArray,
+    Int64Array, RecordBatch, StringViewArray, new_null_array,
 };
 use arrow_schema::DataType;
 use dispatch::UnaryError;
 use dispatch::arrays::{BitmapBuilder, SlabColumn, take};
 use dispatch::memory::init_test_free_pool;
-use planner::types::{Type, physical_arrow_type};
+use planner::types::{StructField, Type, physical_arrow_type};
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::column_type::HasColumnType;
 use sql_semantics::pipeline::column_value::{
@@ -16,7 +16,7 @@ use sql_semantics::pipeline::column_value::{
 };
 use sql_semantics::pipeline::new_column::{
     ArrowNumber, ColumnBuilder, MAX_NEW_ROWS, create_boolean_column, create_column,
-    create_column_with_nulls, create_decimal_column, reinterpret_values,
+    create_column_with_nulls, create_decimal_column, create_null_column, reinterpret_values,
 };
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use std::sync::Arc;
@@ -194,6 +194,51 @@ fn a_new_column_has_the_arrow_type_of_its_values() {
     for (batch, column_type) in batches {
         let expected = physical_arrow_type(&column_type);
         assert_eq!(batch.unwrap().column(0).data_type(), &expected);
+    }
+}
+
+#[test]
+fn a_column_without_values_can_have_any_type() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let decimal = |precision| Type::Decimal {
+        precision,
+        scale: 2,
+    };
+    let field = StructField {
+        name: "field".to_string(),
+        field_type: Type::Utf8,
+    };
+    let map = Type::Map {
+        key: Box::new(Type::Utf8),
+        value: Box::new(Type::Int8),
+    };
+    for column_type in [
+        Type::Boolean,
+        Type::Int8,
+        Type::Int64,
+        Type::Int128,
+        Type::Float64,
+        decimal(7),
+        decimal(30),
+        Type::Utf8,
+        Type::Date,
+        Type::TimestampTz,
+        Type::Interval,
+        Type::Variant,
+        Type::Binary,
+        Type::Time,
+        Type::Uuid,
+        Type::Struct(vec![field]),
+        Type::List(Box::new(Type::Int64)),
+        map,
+    ] {
+        for row_count in [0, 100, MAX_NEW_ROWS] {
+            let column = create_null_column(&mut allocator, &column_type, row_count);
+
+            let data_type = physical_arrow_type(&column_type);
+            assert_eq!(&column, &new_null_array(&data_type, row_count));
+        }
     }
 }
 

@@ -10,12 +10,18 @@ use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::take::take_record_batch;
 use common::decoded_tables::{cut_ranges, read_selected_rows, scan_table};
-use common::{sort_rows, write_table_with, write_table_with_pivot};
-use dispatch::{Dispatch, Projection, copy_out};
+use common::documents::create_documents;
+use common::{join_batches, sort_rows, write_table_with, write_table_with_pivot};
+use dispatch::arrays::variant::unify_variant_layouts;
+use dispatch::{Dispatch, Projection, VariantExtract, copy_out};
+use object_storage::DataFile;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterPropertiesBuilder;
-use parquet_engine::{PageBytes, ParquetTable, RowSelection, StoredPage};
-use planner::types::Type;
+use parquet_engine::{
+    PageBytes, ParquetTable, RowSelection, StoredPage, TableColumns, load_file_row_groups,
+};
+use planner::catalog::Column;
+use planner::types::{Type, physical_arrow_type};
 use sql_semantics::examples::read_pages::table::read_table;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -435,6 +441,66 @@ fn reads_all_rows_of_a_table() {
     dispatch.exit();
 
     assert_same_columns(&read.unwrap(), &sort_rows(&scanned));
+}
+
+/// The second file was written before the table got its other columns.
+#[test]
+fn reads_columns_that_a_file_does_not_have() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let (rows, mut types) = create_columns(300, true);
+    let documents = (0..ROW_COUNT).map(|row| Some(format!(r#"{{"id": {row}}}"#)));
+    let documents = create_documents(documents, None);
+    let columns = [rows.columns(), &documents.columns()[1..]].concat();
+    let fields = [rows.schema().fields(), &documents.schema().fields()[1..]].concat();
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    types.push(Type::Variant);
+    let later_numbers = (0..ROW_COUNT).map(|row| (ROW_COUNT + row) as i64);
+    let later_numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(later_numbers));
+    let schema = Arc::new(rows.schema().project(&[0]).unwrap());
+    let only_numbers = RecordBatch::try_new(schema, vec![later_numbers]).unwrap();
+    let files = [rows.clone(), only_numbers]
+        .map(|rows| write_table_with(&dispatch, &rows, |properties| properties));
+    let schema = rows.schema();
+    let declared = schema
+        .fields()
+        .iter()
+        .zip(&types)
+        .map(|(field, col_type)| Column {
+            name: field.name().clone(),
+            col_type: col_type.clone(),
+        });
+    let ids = Vec::from_iter(0..types.len() as i32);
+    let declared = TableColumns::by_field_id(Vec::from_iter(declared), ids);
+    let files = files.each_ref().map(|(directory, _)| {
+        let path = directory.path().join("data.parquet");
+        let size = path.metadata().unwrap().len();
+        DataFile::local(path, size)
+    });
+    let files = load_file_row_groups(dispatch.dispatcher(), &files, declared).unwrap();
+    let row_groups = files.into_iter().flat_map(|file| file.row_groups);
+    let table = Arc::new(ParquetTable::new(row_groups.collect()));
+    // The table's own columns, and then a field of the documents.
+    let mut columns = Projection::columns(0..types.len());
+    columns.extracts = vec![None; types.len()];
+    for as_type in [Some(Type::Int64), Some(Type::Utf8), None] {
+        columns.column_indices.push(types.len() - 1);
+        columns.extracts.push(Some(VariantExtract {
+            path: vec!["id".to_string()],
+            as_type: as_type.as_ref().map(physical_arrow_type),
+        }));
+    }
+    let extracted = [Type::Int64, Type::Utf8, Type::Variant];
+    let types = [types, extracted.to_vec()].concat();
+
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &RowSelection::All);
+    let scanned = scan_table(&dispatch, &table, &columns).unwrap();
+    dispatch.exit();
+
+    // The files hold variants in different ways.
+    let read = unify_variant_layouts(read.unwrap()).unwrap();
+    let scanned = unify_variant_layouts(scanned).unwrap();
+    assert_eq!(join_batches(&read).num_rows(), 2 * ROW_COUNT);
+    assert_same_columns(&read, &sort_rows(&scanned));
 }
 
 /// A page is split where a buffer of the ring ends that the file was read into.

@@ -11,6 +11,7 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
+use crate::pipeline::new_column::create_null_column;
 use crate::pipeline::operator::create_error;
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, read_types};
@@ -192,8 +193,10 @@ fn read_column(
             }
         }
         Ok(values)
+    } else if range.is_column_absent(column) {
+        Ok(create_null_column(&mut memory.batches, column_type, rows.count()))
     } else {
-        Err(create_error("the file does not have a column"))
+        Err(create_error("a column is stored in a way that is not read here"))
     }
 }
 

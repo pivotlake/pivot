@@ -2,6 +2,7 @@
 //! one. A `SlabColumn` of numbers or times, which can be written many at a time, becomes a column
 //! with [`create_column`] or [`create_column_with_nulls`]. [`create_decimal_column`] is for the
 //! digits of decimals, and [`create_boolean_column`] for bits. `views` has the same for texts.
+//! [`create_null_column`] has no values at all.
 //!
 //! For a column that repeats a few texts, write each text once, and use `dispatch::arrays::take`
 //! on that column. Of a text with more than 12 bytes, it only copies where the text is. If a row
@@ -30,7 +31,7 @@ use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret, stored_
 #[cfg(not(verus_only))]
 use crate::pipeline::write_arrow::{
     CreateWriter, WriteColumn, WriteDecimals, create_array, create_array_with_nulls,
-    create_booleans, create_decimals,
+    create_booleans, create_decimals, create_nulls_of_type,
 };
 use crate::sql::value::Value;
 use arrow_array::ArrayRef;
@@ -336,6 +337,22 @@ pub fn create_boolean_column(values: BitmapBuilder, marks: Option<BitmapBuilder>
         column.column_type() == Type::Boolean,
 {
     trusted_body!(create_booleans(values, marks))
+}
+
+/// A column of `row_count` rows that are all NULL.
+#[verifier::external_body]
+pub fn create_null_column(
+    allocator: &mut SlabAllocator,
+    column_type: &Type,
+    row_count: usize,
+) -> (column: ArrayRef)
+    requires
+        row_count <= MAX_NEW_ROWS,
+    ensures
+        column.values() == Seq::new(row_count as nat, |row: int| Value::Null),
+        column.column_type() == *column_type,
+{
+    trusted_body!(create_nulls_of_type(allocator, &physical_arrow_type(column_type), row_count))
 }
 
 } // verus!
