@@ -6,9 +6,11 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
 use crate::scan::decoding::packed_numbers::unpack_numbers;
-use crate::scan::decoding::runs::{Run, RunReader, fill_places};
+use crate::scan::decoding::runs::{Run, RunReader, fill_places, find_short_run};
 #[cfg(verus_only)]
-use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run};
+use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run, numbers_after_more};
+#[cfg(verus_only)]
+use crate::scan::page_encoding::{after, numbers_in_runs};
 use dispatch::UnaryError;
 use dispatch::arrays::SlabColumn;
 use dispatch::memory::MultiSlabBuffer;
@@ -108,6 +110,172 @@ impl<T: Copy> ValueTable<T> {
         }
     }
 
+    /// Writes the values at the positions of a `run`, one to each place. Fails if the table does
+    /// not have one of them.
+    #[inline(always)]
+    fn read_values_of_run(
+        &self,
+        run: Run<'_>,
+        width: u32,
+        unpacked: &mut [u32; POSITIONS_AT_ONCE],
+        places: &mut [T],
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            self.is_valid(),
+            width <= MAX_WIDTH,
+            run.is_complete(width),
+            0 < run.numbers(width).len() == old(places).len() <= POSITIONS_AT_ONCE,
+        ensures
+            final(places).len() == old(places).len(),
+            result is Ok ==> forall|i: int|
+                0 <= i < final(places).len() ==> self.has_value(
+                    run.numbers(width)[i],
+                    #[trigger] final(places)[i],
+                ),
+    {
+        let ghost of_run = run.numbers(width);
+        match run {
+            Run::Repeated { number, .. } => {
+                if number as usize >= self.count_values() {
+                    return Err(create_error("a dictionary does not have a value"));
+                }
+                proof {
+                    assert(of_run[0] == number);
+                }
+                fill_places(places, self.read_value(number as usize));
+                proof {
+                    assert forall|i: int| 0 <= i < places.len() implies self.has_value(
+                        of_run[i],
+                        #[trigger] places[i],
+                    ) by {
+                        assert(of_run[i] == number);
+                    }
+                }
+            },
+            Run::Packed { bytes, first, .. } => {
+                let unpacked: &mut [u32] = unpacked;
+                let (positions, _) = unpacked.split_at_mut(places.len());
+                unpack_numbers(bytes, width, first, positions);
+                if !are_less(positions, self.count_values()) {
+                    return Err(create_error("a dictionary does not have a value"));
+                }
+                self.find_values(positions, places);
+                proof {
+                    assert forall|i: int| 0 <= i < places.len() implies self.has_value(
+                        of_run[i],
+                        #[trigger] places[i],
+                    ) by {
+                        assert(of_run[i] == positions[i]);
+                    }
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Does what `read_values` does for the next runs that are short, from the place at `first` on.
+    /// Returns up to which place it did. Nothing is left of such a run, so the reader only has to
+    /// know where the last one ends.
+    #[inline(never)]
+    fn read_short_runs(
+        &self,
+        reader: &mut RunReader,
+        bytes: &[u8],
+        unpacked: &mut [u32; POSITIONS_AT_ONCE],
+        places: &mut [T],
+        first: usize,
+    ) -> (result: Result<usize, UnaryError>)
+        requires
+            self.is_valid(),
+            old(reader).is_in(bytes@),
+            first <= old(places).len(),
+        ensures
+            final(places).len() == old(places).len(),
+            final(reader).width() == old(reader).width(),
+            result matches Ok(end) ==> {
+                let before = old(reader).numbers_left(bytes@);
+                &&& first <= end <= final(places).len()
+                &&& final(reader).is_in(bytes@)
+                &&& are_next_numbers(
+                    before,
+                    final(reader).numbers_left(bytes@),
+                    (end - first) as usize,
+                )
+                &&& forall|i: int|
+                    0 <= i < first ==> #[trigger] final(places)[i] == old(places)[i]
+                &&& forall|i: int|
+                    first <= i < end ==> self.has_value(
+                        before[i - first],
+                        #[trigger] final(places)[i],
+                    )
+            },
+    {
+        let ghost all = reader.numbers_left(bytes@);
+        let width = reader.get_width();
+        let len = places.len();
+        proof {
+            assert(all.skip(0) =~= all);
+        }
+        let Some(start) = reader.find_next_run() else {
+            return Ok(first);
+        };
+        let mut next = start;
+        let mut done = first;
+        while done < len
+            invariant
+                self.is_valid(),
+                first <= done <= len == places.len() == old(places).len(),
+                width <= MAX_WIDTH,
+                next <= bytes.len(),
+                are_next_numbers(
+                    all,
+                    numbers_in_runs(after(bytes@, next as nat), width as nat),
+                    (done - first) as usize,
+                ),
+                forall|i: int| 0 <= i < first ==> #[trigger] places[i] == old(places)[i],
+                forall|i: int|
+                    first <= i < done ==> self.has_value(all[i - first], #[trigger] places[i]),
+            decreases bytes.len() - next,
+        {
+            let Some((run, end)) = find_short_run(bytes, width, next) else {
+                break ;
+            };
+            let count = run.count();
+            if count > len - done {
+                break ;
+            }
+            let ghost earlier = places@;
+            let ghost of_run = run.numbers(width);
+            let (_, rest) = places.split_at_mut(done);
+            let (places_of_run, _) = rest.split_at_mut(count);
+            self.read_values_of_run(run, width, unpacked, places_of_run)?;
+            proof {
+                next_numbers_of_run(
+                    all,
+                    numbers_in_runs(after(bytes@, next as nat), width as nat),
+                    of_run,
+                    numbers_in_runs(after(bytes@, end as nat), width as nat),
+                    (done - first) as usize,
+                );
+                assert forall|i: int| first <= i < done + count implies self.has_value(
+                    all[i - first],
+                    #[trigger] places[i],
+                ) by {
+                    if i < done {
+                        assert(places[i] == earlier[i]);
+                    } else {
+                        assert(of_run[i - done] == all[done - first + (i - done)]);
+                        assert(places[i] == places_of_run[i - done]);
+                    }
+                }
+            }
+            next = end;
+            done += count;
+        }
+        reader.go_to_run(bytes, next);
+        Ok(done)
+    }
+
     /// Writes the values at the next positions of `reader`, one to each place. Fails if there are
     /// less, or if the table does not have one of them.
     pub fn read_values(
@@ -154,8 +322,36 @@ impl<T: Copy> ValueTable<T> {
                 are_next_numbers(all, reader.numbers_left(bytes@), done),
                 forall|i: int|
                     0 <= i < done ==> self.has_value(all[i], #[trigger] places[i]),
+            ensures
+                done == len,
             decreases len - done,
         {
+            let ghost before = reader.numbers_left(bytes@);
+            let ghost earlier = places@;
+            let end = self.read_short_runs(reader, bytes, &mut unpacked, places, done)?;
+            proof {
+                numbers_after_more(
+                    all,
+                    before,
+                    reader.numbers_left(bytes@),
+                    done,
+                    (end - done) as usize,
+                );
+                assert forall|i: int| 0 <= i < end implies self.has_value(
+                    all[i],
+                    #[trigger] places[i],
+                ) by {
+                    if i < done {
+                        assert(places[i] == earlier[i]);
+                    } else {
+                        assert(before[i - done] == all[i]);
+                    }
+                }
+            }
+            done = end;
+            if done == len {
+                break ;
+            }
             let ghost before = reader.numbers_left(bytes@);
             let most = if len - done < POSITIONS_AT_ONCE {
                 len - done
@@ -170,42 +366,7 @@ impl<T: Copy> ValueTable<T> {
             let ghost of_run = run.numbers(width);
             let (_, rest) = places.split_at_mut(done);
             let (places_of_run, _) = rest.split_at_mut(count);
-            match run {
-                Run::Repeated { number, .. } => {
-                    if number as usize >= self.count_values() {
-                        return Err(create_error("a dictionary does not have a value"));
-                    }
-                    proof {
-                        assert(of_run[0] == number);
-                    }
-                    fill_places(places_of_run, self.read_value(number as usize));
-                    proof {
-                        assert forall|i: int| 0 <= i < count implies self.has_value(
-                            of_run[i],
-                            #[trigger] places_of_run[i],
-                        ) by {
-                            assert(of_run[i] == number);
-                        }
-                    }
-                },
-                Run::Packed { bytes, first, .. } => {
-                    let unpacked: &mut [u32] = &mut unpacked;
-                    let (positions, _) = unpacked.split_at_mut(count);
-                    unpack_numbers(bytes, width, first, positions);
-                    if !are_less(positions, self.count_values()) {
-                        return Err(create_error("a dictionary does not have a value"));
-                    }
-                    self.find_values(positions, places_of_run);
-                    proof {
-                        assert forall|i: int| 0 <= i < count implies self.has_value(
-                            of_run[i],
-                            #[trigger] places_of_run[i],
-                        ) by {
-                            assert(of_run[i] == positions[i]);
-                        }
-                    }
-                },
-            }
+            self.read_values_of_run(run, width, &mut unpacked, places_of_run)?;
             proof {
                 next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes@), done);
                 assert forall|i: int| 0 <= i < done + count implies self.has_value(
