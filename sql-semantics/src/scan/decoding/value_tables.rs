@@ -89,7 +89,7 @@ impl<T: Copy> ValueTable<T> {
     /// Writes the value at each of `positions`. The compiler can use all registers for this loop as
     /// long as it is not a part of a larger function.
     #[inline(never)]
-    fn find_values(&self, positions: &[u32], places: &mut [T])
+    pub fn find_values(&self, positions: &[u32], places: &mut [T])
         requires
             positions.len() == old(places).len(),
             forall|i: int|
