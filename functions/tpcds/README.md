@@ -62,7 +62,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
 | `items_in_stock_sold_in_stores` | q82 | 0.25 s | 0.042 s | the same 24 rows in the same order; also for other arguments (0.29 s → 0.036 s), with a NULL maker and with makers that have no items |
 | `items_in_stock_sold_by_catalog` | q37 | 0.17 s | 0.036 s | the same 4 rows in the same order; also for other arguments (0.14 s → 0.041 s), with a NULL maker and with makers that have no items |
-| `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.78 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
+| `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.715 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
@@ -322,7 +322,10 @@ Notes:
 - `items_sold_again_next_year` is a plan on the kit over 19 scans. The items of the six colors in
   the price band are found first (some 200 of 300,000), and the catalog sales, the catalog returns
   and the store returns are read with the selective scan by them. The store sales are read by
-  the items and then by the days of the two years, which leaves out three row groups in five: the
+  the items, then by the days of the two years, which leaves out three row groups in five, and
+  then by the tickets of the store returns of the followed items: the join with those returns
+  keeps a sale only with a return of its ticket, one sale in ten has one, and so the nine other
+  columns of a sale are read for a tenth of the rows. The
   plan filters the two years only after its big GROUP BY, and the proof carries the year from the
   day's join through fourteen joins and the GROUP BY to that filter (`lost_by_column.rs`,
   `group_lost_rows.rs`). The time is of calls in a row: the function needs three calls to have

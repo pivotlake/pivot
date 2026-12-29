@@ -82,7 +82,10 @@ use self::kit_group::{GroupFunction, group_functions, group_rows, group_types};
 use self::kit_group_columns::{
     aggregate_reads_computed_columns, functions_of_expressions, keys_of_expressions,
 };
-use self::kit_join::{equal_columns, join_on_equal_columns, joined_columns};
+use self::kit_join::{
+    equal_columns, join_on_equal_columns, joined_columns, keys_are_compared, two_keys_match,
+    values_match,
+};
 use self::kit_join_order::{projected_rows_have_all_columns, select_row};
 use self::kit_join_sides::join_keeping_first;
 use self::kit_order::{sort_keys, sort_rows};
@@ -92,7 +95,11 @@ use self::kit_scalar::{ExecNumberType, int32_numbers};
 use self::kit_scan::scan_rows;
 use self::kit_share::{run_with_source, share_rows};
 use self::kit_value::read_int32_constant;
-use self::page_select_for_plan::select_rows_with_keys;
+use self::kit_lost_rows::{has_all_but, join_misses_no_row, sends_all_but};
+use self::page_key_chains::is_equal_to_a_key;
+use self::page_select_for_plan::{
+    equal_values_have_a_key, has_key_of_no_row, rows_with_keys, select_rows_with_keys,
+};
 use self::plan_parts::{
     add_constants, all_answer_columns, all_group_columns, amounts_and_sale, answer_columns,
     answer_order, answers_in_order, both_years, catalog_items, catalog_return_columns,
@@ -140,7 +147,7 @@ use sql_semantics::sql::expression::{CompareType, Expression, evaluate};
 use sql_semantics::sql::function::PivotFunction;
 use sql_semantics::sql::join::product;
 use sql_semantics::sql::number::ArithmeticOperator;
-use sql_semantics::sql::operator::{evaluate_each, filter, project, read_columns};
+use sql_semantics::sql::operator::{evaluate_each, filter, passes_all, project, read_columns};
 use sql_semantics::sql::order::{project_in_order, sort};
 use sql_semantics::sql::value::{Row, Rows};
 use std::sync::Arc;
@@ -821,9 +828,84 @@ fn find_days_of_either_year(
     keep_rows(all_days, conditions, &types)
 }
 
+/// Whether a store sale has the ticket of none of the `returned` items.
+spec fn has_other_ticket(returned: Rows) -> spec_fn(Row) -> bool {
+    |sale: Row| !is_equal_to_a_key(sale[7], returned, 2)
+}
+
+/// The store sales of wanted items on the days that also have the ticket of a returned item
+/// are all store sales of wanted items on the days, but for those with another ticket.
+proof fn sales_with_returned_tickets_are_enough(
+    store_sales: Rows,
+    wanted: Rows,
+    days: Rows,
+    returned: Rows,
+)
+    ensures
+        has_all_but(
+            rows_with_keys(
+                store_sales,
+                seq![wanted, days, returned],
+                seq![0usize, 0, 2],
+                seq![6usize, 1, 7],
+            ),
+            sales_of_days(store_sales, wanted, days),
+            has_other_ticket(returned),
+        ),
+{
+    let key_rows = seq![wanted, days, returned];
+    let key_columns = seq![0usize, 0, 2];
+    let filter_columns = seq![6usize, 1, 7];
+    let fewer_rows = seq![wanted, days];
+    let fewer_columns = seq![0usize, 0];
+    let fewer_filters = seq![6usize, 1];
+    let kept = rows_with_keys(store_sales, key_rows, key_columns, filter_columns);
+    let all = sales_of_days(store_sales, wanted, days);
+    assert forall|row: Row| kept.count(row) <= all.count(row) by {
+        if !has_key_of_no_row(key_rows, key_columns, filter_columns)(row) && has_key_of_no_row(
+            fewer_rows,
+            fewer_columns,
+            fewer_filters,
+        )(row) {
+            let f = choose|f: int|
+                0 <= f < fewer_rows.len() && !is_equal_to_a_key(
+                    row[fewer_filters[f] as int],
+                    #[trigger] fewer_rows[f],
+                    fewer_columns[f] as int,
+                );
+            assert(!is_equal_to_a_key(
+                row[filter_columns[f] as int],
+                key_rows[f],
+                key_columns[f] as int,
+            ));
+            assert(false);
+        }
+    }
+    assert(kept.subset_of(all));
+    assert forall|row: Row|
+        #![trigger all.count(row)]
+        #![trigger has_other_ticket(returned)(row)]
+        all.count(row) > kept.count(row) implies has_other_ticket(returned)(row) by {
+        let f = choose|f: int|
+            0 <= f < key_rows.len() && !is_equal_to_a_key(
+                row[filter_columns[f] as int],
+                #[trigger] key_rows[f],
+                key_columns[f] as int,
+            );
+        if f < 2 {
+            assert(!is_equal_to_a_key(
+                row[fewer_filters[f] as int],
+                fewer_rows[f],
+                fewer_columns[f] as int,
+            ));
+            assert(false);
+        }
+    }
+}
+
 /// The store sales of the followed items that were returned, once for each return. Only the
-/// store sales of the wanted items on the days of the two years are decoded, and a row group
-/// of other days is not read at all.
+/// store sales of the wanted items on the days of the two years with the ticket of a returned
+/// item are decoded, and a row group of other days is not read at all.
 fn find_returned_sales(
     dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
@@ -840,6 +922,7 @@ fn find_returned_sales(
         accepts_table_types(5, tables[5].column_types()),
         returned.worker_count() == worker_count(*dispatcher),
         sends_exactly(returned, returned_rows, returned_item_types()),
+        forall|row: Row| #[trigger] returned_rows.count(row) > 0 ==> row.len() == 3,
     ensures
         result matches Ok(sales) ==> {
             &&& sales.worker_count() == worker_count(*dispatcher)
@@ -868,19 +951,34 @@ fn find_returned_sales(
         assert(read_columns(columns@) =~= store_sale_columns());
         assert(pick_columns(tables[0].column_types(), columns@) =~= sale_types@);
     }
+    // The returned items have two readers: the scan of the sales, which has to know their
+    // tickets, and the join of the sales with them.
+    let (mut readers, shared_returned) = share_rows(returned, 2);
+    let ghost both_readers = readers@;
+    let returned_with_tickets = readers.pop().unwrap();
+    let returned = readers.pop().unwrap();
+    assert(returned_with_tickets == both_readers[1] && returned == both_readers[0]);
+    assert(sends_exactly(returned, returned_rows, returned_item_types()));
+    assert(sends_exactly(returned_with_tickets, returned_rows, returned_item_types()));
     // The items first: few sales are of a wanted item. The table is stored by the day, so the
-    // days leave out the row groups of the other years.
+    // days leave out the row groups of the other years. One sale in ten was returned, so the
+    // ticket is looked at before the other columns are read.
     let items = find_wanted_items(dispatcher, constants, tables)?;
     let days = find_days_of_either_year(dispatcher, constants, tables);
-    let key_chains = vec![items, days];
-    let key_columns = vec![0, 0];
-    let filter_columns = vec![6, 1];
-    let ghost key_rows = seq![wanted, days_rows];
-    let ghost key_types = seq![item_types(), seq![Type::Int32, Type::Int32]];
+    let key_chains = vec![items, days, returned_with_tickets];
+    let key_columns = vec![0, 0, 2];
+    let filter_columns = vec![6, 1, 7];
+    let ghost key_rows = seq![wanted, days_rows, returned_rows];
+    let ghost key_types = seq![
+        item_types(),
+        seq![Type::Int32, Type::Int32],
+        returned_item_types(),
+    ];
     proof {
-        assert(key_columns@ =~= seq![0usize, 0]);
-        assert(filter_columns@ =~= seq![6usize, 1]);
-        assert(key_chains@[0] == items && key_chains@[1] == days);
+        assert(key_columns@ =~= seq![0usize, 0, 2]);
+        assert(filter_columns@ =~= seq![6usize, 1, 7]);
+        assert(key_chains@[0] == items && key_chains@[1] == days && key_chains@[2]
+            == returned_with_tickets);
     }
     let sales = select_rows_with_keys(
         dispatcher,
@@ -903,15 +1001,45 @@ fn find_returned_sales(
             =~= returned_sale_types());
         assert(!pick_columns(returned_types@, kept_of_returned@).contains(Type::Variant));
     }
-    Ok(
-        join_on_equal_columns(
-            sales,
-            returned,
-            (&sale_types, &returned_types),
-            (keys, keys_of_returned),
-            (kept, kept_of_returned),
-        ),
-    )
+    let ghost all_sales = project(all_tables[0], store_sale_columns());
+    let ghost sales_on_days = sales_of_days(all_sales, wanted, days_rows);
+    let ghost is_lost = has_other_ticket(returned_rows);
+    proof {
+        sales_with_returned_tickets_are_enough(all_sales, wanted, days_rows, returned_rows);
+        assert(sends_all_but(sales, sales_on_days, is_lost, sale_types@));
+    }
+    let joined = join_on_equal_columns(
+        sales,
+        returned,
+        (&sale_types, &returned_types),
+        (keys, keys_of_returned),
+        (kept, kept_of_returned),
+    );
+    proof {
+        projected_rows_have_all_columns(all_tables[0], store_sale_columns());
+        // A sale with the ticket of no returned item is the sale of none of them.
+        assert forall|row: Row, other: Row|
+            #![trigger sales_on_days.count(row), returned_rows.count(other)]
+            sales_on_days.count(row) > 0 && is_lost(row) && returned_rows.count(other)
+                > 0 implies !passes_all(is_returned_sale(), row + other) by {
+            assert(all_sales.count(row) > 0);
+            keys_are_compared(row, other, seq![6usize, 7], seq![1usize, 2]);
+            two_keys_match(row, (6, 7), other, (1, 2));
+            assert(equal_columns(seq![6usize, 7], 12, seq![1usize, 2]) =~= is_returned_sale());
+            if values_match(row[7], other[2]) {
+                equal_values_have_a_key(returned_rows, 2, other, row[7]);
+            }
+        }
+        join_misses_no_row(
+            joined,
+            (sales, sales_on_days, is_lost, sale_types@),
+            (returned, returned_rows, returned_types@),
+            is_returned_sale(),
+            sale_and_item(),
+            returned_sale_types(),
+        );
+    }
+    Ok(run_with_source(shared_returned, joined))
 }
 
 /// Columns that are picked of types without a `Variant` have none.
@@ -2293,6 +2421,15 @@ fn find_detailed_sales(
         Ghost(followed_rows),
     )?;
     let ghost returned_rows = returned_items_of_tables(all_tables, given, *function);
+    proof {
+        projected_rows_have_all_columns(
+            filter(
+                product(followed_rows, project(all_tables[4], store_return_columns())),
+                is_return_of_item(),
+            ),
+            item_and_ticket(),
+        );
+    }
     let sales = find_returned_sales(dispatcher, constants, tables, returned, Ghost(returned_rows))?;
     let ghost sale_rows = returned_sales(
         sales_of_days(
