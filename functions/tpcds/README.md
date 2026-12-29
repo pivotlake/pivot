@@ -65,6 +65,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.715 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 | `states_buying_costly_items` | q06 | 0.235 s | 0.077 s | the same 52 rows in the same order; also for another month (0.225 s → 0.075 s) and another year (0.57 s → 0.16 s), and no rows for a NULL argument or a month that no year has |
+| `category_item_sales_across_channels` | q60 | 0.143 s | 0.075 s | the same 100 rows in the same order; also for another category, month and time zone (0.156 s → 0.076 s), and no rows for a NULL category |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -427,3 +428,12 @@ Notes:
   rows that the plan's outer join fills with NULL fail the comparison either way. The month is
   the smallest of the numbers that the sub-query returns, which the plan allows
   (`month_of_sales.rs`). 0.235 s to 0.077 s.
+- `category_item_sales_across_channels` answers from the items with the first ids, like
+  `store_item_averages_by_shopper`. The query returns the first 100 ids of a category with the
+  sum of their sales in three tables, and nearly every id has a sale, so the plan runs for the
+  items of the category whose id is at most a bound, and the scan of each table of sales is
+  given their keys and the days of the month. The plan groups by the id in each table and then
+  over the three, so leaving items out loses only the totals of their ids
+  (`totals_of_first_ids.rs`). If too few ids are found, a second pass behind a gate runs the
+  plan for the whole category. 0.143 s to 0.075 s, of which 0.05 s is the read of the items,
+  the days and the addresses: a call that finds no item takes that long.
