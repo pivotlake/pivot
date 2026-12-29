@@ -10,16 +10,21 @@ use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::take::take_record_batch;
 use common::decoded_tables::{cut_ranges, read_selected_rows, scan_table};
-use common::{sort_rows, write_table_with, write_table_with_pivot};
-use dispatch::{Dispatch, Projection, copy_out};
+use common::documents::create_documents;
+use common::{join_batches, sort_rows, write_table_with, write_table_with_pivot};
+use dispatch::arrays::variant::unify_variant_layouts;
+use dispatch::{Dispatch, Projection, VariantExtract, copy_out};
+use object_storage::DataFile;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterPropertiesBuilder;
-use parquet_engine::{PageBytes, ParquetTable, RowSelection, StoredPage};
-use planner::types::Type;
+use parquet_engine::{
+    PageBytes, ParquetTable, RowSelection, StoredPage, TableColumns, load_file_row_groups,
+};
+use planner::catalog::Column;
+use planner::types::{Type, physical_arrow_type};
 use sql_semantics::examples::read_pages::table::read_table;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ROW_COUNT: usize = 50_000;
 
@@ -255,19 +260,43 @@ fn set_encoding(
         })
 }
 
+/// Integers have differences, booleans have runs, and texts follow the lengths of all of them.
+fn store_differences_and_runs(properties: WriterPropertiesBuilder) -> WriterPropertiesBuilder {
+    let properties = properties.set_dictionary_enabled(false);
+    let properties = set_encoding(properties, [1], Encoding::RLE);
+    let integers = (2..=9).chain(12..=16);
+    let properties = set_encoding(properties, integers, Encoding::DELTA_BINARY_PACKED);
+    set_encoding(properties, [19], Encoding::DELTA_LENGTH_BYTE_ARRAY)
+}
+
 #[test]
 fn reads_pages_with_differences_and_runs() {
     for value_count in [1, 300, 20_000] {
         for has_nulls in [false, true] {
-            assert_reads_columns(value_count, has_nulls, |properties| {
-                let properties = properties.set_dictionary_enabled(false);
-                let properties = set_encoding(properties, [1], Encoding::RLE);
-                let integers = (2..=9).chain(12..=16);
-                let properties = set_encoding(properties, integers, Encoding::DELTA_BINARY_PACKED);
-                set_encoding(properties, [19], Encoding::DELTA_LENGTH_BYTE_ARRAY)
-            });
+            assert_reads_columns(value_count, has_nulls, store_differences_and_runs);
         }
     }
+}
+
+/// The first pages of each batch have all of their values, and the later ones do not.
+#[test]
+fn reads_batches_that_start_without_nulls() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let has_value = |row: usize| row % 8_192 < 5_000 || !row.is_multiple_of(3);
+    let numbers = (0..ROW_COUNT).map(|row| has_value(row).then_some(row as i64));
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter(numbers));
+    let booleans = cast(&numbers, &DataType::Boolean).unwrap();
+    let columns = vec![(Type::Int64, numbers), (Type::Boolean, booleans)];
+    let (rows, types) = create_batch(columns, true);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        properties
+            .set_data_page_row_count_limit(1_000)
+            .set_write_batch_size(1_000)
+    });
+
+    assert_reads_table(&dispatch, &table, &types);
+
+    dispatch.exit();
 }
 
 /// Numbers whose differences take each number of bits up to 64.
@@ -352,6 +381,77 @@ fn reads_the_selected_rows() {
     assert_same_columns(&at_indices.unwrap(), &expected);
 }
 
+/// Some rows are close to each other, some are in long stretches, and some are far from others.
+fn is_selected(row: u32) -> bool {
+    match row / 4_000 % 5 {
+        0 => row * 7 % 10 < 4,
+        1 => row % 600 < 250,
+        2 => row % 977 == 5,
+        3 => row % 90 == 7,
+        _ => row % 90 != 7,
+    }
+}
+
+#[test]
+fn reads_selected_rows_of_every_encoding() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let selected = Vec::from_iter((0..ROW_COUNT as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let selected = UInt32Array::from(selected);
+    let ways_to_store: [fn(WriterPropertiesBuilder) -> WriterPropertiesBuilder; 3] = [
+        |properties| properties,
+        |properties| properties.set_dictionary_enabled(false),
+        store_differences_and_runs,
+    ];
+
+    for has_nulls in [false, true] {
+        for store in ways_to_store {
+            let (rows, types) = create_columns(300, has_nulls);
+            let (_directory, table) = write_table_with(&dispatch, &rows, store);
+            let columns = Projection::columns(0..types.len());
+            let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+
+            let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+
+            let expected = take_record_batch(&scanned, &selected).unwrap();
+            assert_same_columns(&read.unwrap(), &expected);
+        }
+    }
+
+    dispatch.exit();
+}
+
+/// Each value is there for many rows in a row, and some pages also have others between them.
+#[test]
+fn reads_selected_rows_of_repeated_values() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let selected = Vec::from_iter((0..ROW_COUNT as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let numbers = (0..ROW_COUNT).map(|row| match row / 3_000 % 3 {
+        0 => row % 5,
+        _ => row / 700,
+    });
+    let numbers = Int64Array::from_iter_values(numbers.map(|number| number as i64));
+    let texts = (0..ROW_COUNT).map(|row| format!("the text of row {}", row / 90));
+    let columns: Vec<(Type, ArrayRef)> = vec![
+        (Type::Int64, Arc::new(numbers)),
+        (
+            Type::Utf8,
+            Arc::new(StringViewArray::from_iter_values(texts)),
+        ),
+    ];
+    let (rows, types) = create_batch(columns, false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| properties);
+
+    let columns = Projection::columns(0..types.len());
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+    let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+    dispatch.exit();
+
+    let expected = take_record_batch(&scanned, &UInt32Array::from(selected)).unwrap();
+    assert_same_columns(&read.unwrap(), &expected);
+}
+
 /// The columns are not in the order that they have in the table, and one is there twice.
 #[test]
 fn reads_all_rows_of_a_table() {
@@ -374,33 +474,155 @@ fn reads_all_rows_of_a_table() {
     assert_same_columns(&read.unwrap(), &sort_rows(&scanned));
 }
 
-/// A page is split where a buffer of the ring ends that the file was read into.
+/// The second file was written before the table got its other columns.
+#[test]
+fn reads_columns_that_a_file_does_not_have() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let (rows, mut types) = create_columns(300, true);
+    let documents = (0..ROW_COUNT).map(|row| Some(format!(r#"{{"id": {row}}}"#)));
+    let documents = create_documents(documents, None);
+    let columns = [rows.columns(), &documents.columns()[1..]].concat();
+    let fields = [rows.schema().fields(), &documents.schema().fields()[1..]].concat();
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    types.push(Type::Variant);
+    let later_numbers = (0..ROW_COUNT).map(|row| (ROW_COUNT + row) as i64);
+    let later_numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(later_numbers));
+    let schema = Arc::new(rows.schema().project(&[0]).unwrap());
+    let only_numbers = RecordBatch::try_new(schema, vec![later_numbers]).unwrap();
+    let files = [rows.clone(), only_numbers]
+        .map(|rows| write_table_with(&dispatch, &rows, |properties| properties));
+    let schema = rows.schema();
+    let declared = schema
+        .fields()
+        .iter()
+        .zip(&types)
+        .map(|(field, col_type)| Column {
+            name: field.name().clone(),
+            col_type: col_type.clone(),
+        });
+    let ids = Vec::from_iter(0..types.len() as i32);
+    let declared = TableColumns::by_field_id(Vec::from_iter(declared), ids);
+    let files = files.each_ref().map(|(directory, _)| {
+        let path = directory.path().join("data.parquet");
+        let size = path.metadata().unwrap().len();
+        DataFile::local(path, size)
+    });
+    let files = load_file_row_groups(dispatch.dispatcher(), &files, declared).unwrap();
+    let row_groups = files.into_iter().flat_map(|file| file.row_groups);
+    let table = Arc::new(ParquetTable::new(row_groups.collect()));
+    // The table's own columns, and then a field of the documents.
+    let mut columns = Projection::columns(0..types.len());
+    columns.extracts = vec![None; types.len()];
+    for as_type in [Some(Type::Int64), Some(Type::Utf8), None] {
+        columns.column_indices.push(types.len() - 1);
+        columns.extracts.push(Some(VariantExtract {
+            path: vec!["id".to_string()],
+            as_type: as_type.as_ref().map(physical_arrow_type),
+        }));
+    }
+    let extracted = [Type::Int64, Type::Utf8, Type::Variant];
+    let types = [types, extracted.to_vec()].concat();
+
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &RowSelection::All);
+    let scanned = scan_table(&dispatch, &table, &columns).unwrap();
+    dispatch.exit();
+
+    // The files hold variants in different ways.
+    let read = unify_variant_layouts(read.unwrap()).unwrap();
+    let scanned = unify_variant_layouts(scanned).unwrap();
+    assert_eq!(join_batches(&read).num_rows(), 2 * ROW_COUNT);
+    assert_same_columns(&read, &sort_rows(&scanned));
+}
+
+fn is_split(page: &StoredPage) -> bool {
+    match page.bytes() {
+        PageBytes::Plain(buffers)
+        | PageBytes::Dictionary(buffers)
+        | PageBytes::DeltaBinaryPacked(buffers)
+        | PageBytes::DeltaLengthByteArray(buffers) => buffers.len() > 1,
+        _ => false,
+    }
+}
+
+/// A page is split where a buffer of the ring ends that the file was read into. These have more than
+/// half as many bytes as a buffer.
 #[test]
 fn reads_pages_that_are_split_over_buffers() {
-    static SPLIT_PAGES: AtomicUsize = AtomicUsize::new(0);
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let row_count = 500_000;
+    let numbers = |to_number: fn(i64) -> i64| -> (Type, ArrayRef) {
+        let numbers = Int64Array::from_iter_values((0..row_count).map(to_number));
+        (Type::Int64, Arc::new(numbers))
+    };
+    let texts = StringViewArray::from_iter_values((0..row_count).map(|row| format!("text {row}")));
+    let columns = vec![
+        numbers(|row| row * 7_919),
+        numbers(|row| row * 7_919 % 250_007),
+        numbers(|row| row.wrapping_mul(7_919 << 48 | 104_729)),
+        (Type::Utf8, Arc::new(texts) as ArrayRef),
+    ];
+    let (rows, types) = create_batch(columns, false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        let properties = properties
+            .set_max_row_group_row_count(Some(row_count as usize))
+            .set_dictionary_enabled(false)
+            .set_column_dictionary_enabled("column 2".into(), true)
+            .set_dictionary_page_size_limit(64 << 20)
+            .set_data_page_size_limit(64 << 20)
+            .set_data_page_row_count_limit(200_000)
+            .set_compression(Compression::UNCOMPRESSED);
+        let properties = set_encoding(properties, [3], Encoding::DELTA_BINARY_PACKED);
+        set_encoding(properties, [4], Encoding::DELTA_LENGTH_BYTE_ARRAY)
+    });
+    let selected = Vec::from_iter((0..row_count as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let columns = Projection::columns(0..types.len());
+
+    assert_reads_table(&dispatch, &table, &types);
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+    let ranges = cut_ranges(&dispatch, &table, &columns, &RowSelection::All);
+    let split = ranges.map_each(|range| {
+        let has_split_page = |column: &usize| {
+            let pages = range.stored_column(*column).unwrap().pages();
+            pages.iter().any(|page| is_split(page))
+        };
+        Ok(Vec::from_iter((1..=4).filter(has_split_page)))
+    });
+    let split = BTreeSet::from_iter(split.collect().unwrap().concat());
+    dispatch.exit();
+
+    assert_eq!(split, BTreeSet::from([1, 2, 3, 4]));
+    let expected = take_record_batch(&rows, &UInt32Array::from(selected)).unwrap();
+    assert_same_columns(&read.unwrap(), &expected);
+}
+
+/// The texts of the column have more bytes than one buffer of the ring, and are all in one page.
+#[test]
+fn reads_pages_that_are_larger_than_a_buffer() {
     let dispatch = Dispatch::spin_up(4, 512, None);
     let texts = (0..ROW_COUNT).map(|row| format!("{row} ").repeat(row % 50));
     let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
-    let (rows, types) = create_batch(vec![(Type::Utf8, texts)], false);
-    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
-        properties
-            .set_dictionary_enabled(false)
-            .set_compression(Compression::UNCOMPRESSED)
-    });
+    let (rows, types) = create_batch(vec![(Type::Utf8, texts)], true);
+    let selected = Vec::from_iter((0..ROW_COUNT as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let expected = take_record_batch(&rows, &UInt32Array::from(selected)).unwrap();
+    let columns = Projection::columns(0..types.len());
 
-    assert_reads_table(&dispatch, &table, &types);
-    let columns = Projection::columns([0, 1]);
-    let ranges = cut_ranges(&dispatch, &table, &columns, &RowSelection::All);
-    let counted = ranges.map_each(|range| {
-        let pages = range.stored_column(1).unwrap().pages();
-        let is_split = |page: &&Arc<StoredPage>| {
-            matches!(page.bytes(), PageBytes::Plain(buffers) if buffers.len() > 1)
-        };
-        SPLIT_PAGES.fetch_add(pages.iter().filter(is_split).count(), Ordering::Relaxed);
-        Ok(())
-    });
-    counted.collect().unwrap();
+    for has_dictionary in [false, true] {
+        for encoding in [Encoding::PLAIN, Encoding::DELTA_LENGTH_BYTE_ARRAY] {
+            let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+                set_encoding(properties, [1], encoding)
+                    .set_dictionary_enabled(has_dictionary)
+                    .set_dictionary_page_size_limit(64 << 20)
+                    .set_data_page_size_limit(64 << 20)
+                    .set_data_page_row_count_limit(ROW_COUNT)
+                    .set_compression(Compression::UNCOMPRESSED)
+            });
+            assert_reads_table(&dispatch, &table, &types);
+            let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+            assert_same_columns(&read.unwrap(), &expected);
+        }
+    }
+
     dispatch.exit();
-
-    assert!(SPLIT_PAGES.load(Ordering::Relaxed) > 0);
 }

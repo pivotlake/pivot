@@ -3,12 +3,12 @@
 #[cfg(verus_only)]
 use crate::facts::packed_bits::{
     bits_are_shifted_out, number_at_bit, number_has_two_parts, number_is_bounded,
-    number_is_in_window,
+    number_is_in_window, number_of_whole_bytes,
 };
 use crate::pipeline::blocks::write_block;
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
-use crate::pipeline::bytes::read_u64;
+use crate::pipeline::bytes::{read_u16, read_u64};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::packed_number;
 #[cfg(verus_only)]
@@ -23,11 +23,11 @@ verus! {
 pub const MAX_WIDTH: u32 = 32;
 
 /// The most bits that can be read at once, wherever they start.
-const MAX_WIDTH_AT_ONCE: u32 = 57;
+pub const MAX_WIDTH_AT_ONCE: u32 = 57;
 
 /// The mask with the `width` lowest bits set.
 #[inline(always)]
-fn create_mask(width: u32) -> (mask: u64)
+pub fn create_mask(width: u32) -> (mask: u64)
     requires
         width <= MAX_WIDTH_AT_ONCE,
     ensures
@@ -44,7 +44,7 @@ fn create_mask(width: u32) -> (mask: u64)
 
 /// The number that the `width` bits from `first_bit` on are.
 #[inline(always)]
-fn read_number_at_bit(bytes: &[u8], width: u32, first_bit: usize) -> (number: u64)
+pub fn read_number_at_bit(bytes: &[u8], width: u32, first_bit: usize) -> (number: u64)
     requires
         width <= MAX_WIDTH_AT_ONCE,
         first_bit + width <= 8 * bytes.len(),
@@ -137,17 +137,18 @@ pub fn read_long_packed_number(bytes: &[u8], width: u32, i: usize) -> (number: u
 }
 
 /// How many numbers are unpacked together. So many always end with a whole byte.
-const GROUP_LEN: usize = 8;
+pub const GROUP_LEN: usize = 8;
 
 /// The number whose bits start `skipped` bits after the byte at `start`.
 #[inline(always)]
-fn read_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number: u32)
+fn read_part_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number: u64)
     requires
-        width <= MAX_WIDTH,
-        skipped <= 7 * MAX_WIDTH,
+        width <= MAX_WIDTH_AT_ONCE,
+        skipped <= 8 * 64,
         start + skipped / 8 + 8 <= bytes.len(),
     ensures
         number == number_at_bit(bytes@, (8 * start + skipped) as nat, width as nat),
+        number < pow2(width as nat),
 {
     let first = start + skipped / 8;
     let shift = (skipped % 8) as u64;
@@ -164,12 +165,209 @@ fn read_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) 
         );
         bits_are_shifted_out(window, shift, width as nat);
         lemma_pow2_pos(width as nat);
-        if width < 32 {
-            lemma_pow2_strictly_increases(width as nat, 32);
+    }
+    (window >> shift) & create_mask(width)
+}
+
+/// How many numbers of a group are taken from the same 8 bytes. ARM processors are faster with as
+/// many as possible, and x86 processors if each number is loaded by itself.
+#[inline(always)]
+fn count_numbers_of_load(width: u32) -> (count: usize)
+    requires
+        width <= MAX_WIDTH,
+    ensures
+        can_be_loaded_together(count, width),
+{
+    if are_loads_fast() || width > 28 {
+        1
+    } else if width > 15 {
+        2
+    } else if width > 8 {
+        4
+    } else {
+        8
+    }
+}
+
+fn are_loads_fast() -> bool {
+    !cfg!(target_arch = "aarch64")
+}
+
+/// Whether 8 bytes always have `count` numbers of a group, from the byte that the first starts in.
+spec fn can_be_loaded_together(count: usize, width: u32) -> bool {
+    ||| count == 1
+    ||| count == 2 && width <= 28
+    ||| count == 4 && width <= 15
+    ||| count == 8 && width <= 8
+}
+
+/// The number at `i` of the group that starts with the byte at `start`.
+#[inline(always)]
+fn read_number_of_group(bytes: &[u8], width: u32, start: usize, i: usize) -> (number: u32)
+    requires
+        width <= MAX_WIDTH,
+        i < GROUP_LEN,
+        start + width + 8 <= bytes.len(),
+    ensures
+        number == number_at_bit(bytes@, (8 * start + i * width) as nat, width as nat),
+{
+    let width_in_bits = width as usize;
+    proof {
+        assert(i * width_in_bits <= 7 * width_in_bits) by (nonlinear_arith)
+            requires
+                i <= 7,
+        ;
+    }
+    // The compiler can load several numbers at once if they are whole bytes.
+    if width == 8 {
+        proof {
+            number_of_whole_bytes(bytes@, (start + i) as nat, 1);
+            reveal_with_fuel(number_of, 2);
         }
+        return unsafe { *bytes.get_unchecked(start + i) } as u32;
+    }
+    if width == 16 {
+        proof {
+            number_of_whole_bytes(bytes@, (start + 2 * i) as nat, 2);
+        }
+        return read_u16(bytes, start + 2 * i) as u32;
+    }
+    let together = count_numbers_of_load(width);
+    let first = i / together * together;
+    proof {
+        numbers_fit_in_load(together, width, i);
+    }
+    let first_bit = first * width_in_bits;
+    let shift = (first_bit % 8 + (i - first) * width_in_bits) as u64;
+    let loaded = start + first_bit / 8;
+    let window = read_u64(bytes, loaded);
+    proof {
+        number_is_in_window(
+            bytes@,
+            width as nat,
+            (8 * start + i * width) as nat,
+            loaded as nat,
+            bytes@.subrange(loaded as int, loaded + 8),
+        );
+        bits_are_shifted_out(window, shift, width as nat);
+        lemma_pow2_pos(width as nat);
+        lemma_pow2_strictly_increases(width as nat, 33);
         lemma2_to64();
     }
     ((window >> shift) & create_mask(width)) as u32
+}
+
+/// The number at `i` of a group is in the 8 bytes that are loaded for it.
+proof fn numbers_fit_in_load(together: usize, width: u32, i: usize)
+    requires
+        can_be_loaded_together(together, width),
+        width <= MAX_WIDTH,
+        i < GROUP_LEN,
+    ensures
+        ({
+            let first = i / together * together;
+            &&& first <= i
+            &&& first * width <= i * width <= 7 * width
+            &&& (i - first) * width == i * width - first * width
+            &&& first * width % 8 + (i - first) * width + width <= 64
+        }),
+{
+    let first = i / together * together;
+    if together == 1 {
+        assert(first == i / 1 * 1);
+    } else if together == 2 {
+        assert(first == i / 2 * 2);
+    } else if together == 4 {
+        assert(first == i / 4 * 4);
+    } else {
+        assert(first == i / 8 * 8);
+    }
+    let later = i - first;
+    assert(first * width + later * width == i * width) by (nonlinear_arith)
+        requires
+            first + later == i,
+    ;
+    assert(first * width <= i * width <= 7 * width) by (nonlinear_arith)
+        requires
+            first <= i <= 7,
+    ;
+    assert(later * width <= (together - 1) * width) by (nonlinear_arith)
+        requires
+            later <= together - 1,
+    ;
+    // Before the numbers that are loaded, there are 0, 2, 4 or 6 others if two are loaded, and 0
+    // or 4 if four are.
+    assert(first == 0 || together == 1 || first == 2 || first == 4 || first == 6);
+    if together > 1 {
+        assert(first * width == 0 * width || first * width == 2 * width || first * width == 4
+            * width || first * width == 6 * width);
+    }
+    assert((together - 1) * width + width == together * width) by (nonlinear_arith);
+}
+
+/// The same for numbers that can have up to 64 bits.
+#[inline(always)]
+fn read_long_number_of_group(bytes: &[u8], width: u32, start: usize, skipped: usize) -> (number:
+    u64)
+    requires
+        width <= 64,
+        skipped <= 7 * width,
+        width == 0 || start + width + 8 <= bytes.len(),
+    ensures
+        number == number_at_bit(bytes@, (8 * start + skipped) as nat, width as nat),
+{
+    if width == 0 {
+        proof {
+            lemma2_to64();
+        }
+        return 0;
+    }
+    if width <= MAX_WIDTH_AT_ONCE {
+        return read_part_of_group(bytes, width, start, skipped);
+    }
+    let low = read_part_of_group(bytes, 32, start, skipped);
+    let high = read_part_of_group(bytes, width - 32, start, skipped + 32);
+    proof {
+        let first_bit = (8 * start + skipped) as nat;
+        number_has_two_parts(bytes@, first_bit, 32, (width - 32) as nat);
+        lemma2_to64();
+        assert(pow2(32) * high == high * 0x1_0000_0000) by (nonlinear_arith)
+            requires
+                pow2(32) == 0x1_0000_0000,
+        ;
+        if width < 64 {
+            lemma_pow2_strictly_increases((width - 32) as nat, 32);
+        }
+    }
+    low + high * 0x1_0000_0000
+}
+
+/// The numbers of the group that starts with the byte at `start`. The compiler knows where in the
+/// bytes of a group each number is.
+#[inline(always)]
+pub fn read_long_group<const WIDTH: u32>(bytes: &[u8], start: usize) -> (numbers: [u64; GROUP_LEN])
+    requires
+        WIDTH <= 64,
+        WIDTH == 0 || start + WIDTH + 8 <= bytes.len(),
+    ensures
+        forall|i: int|
+            0 <= i < GROUP_LEN ==> #[trigger] numbers[i] == number_at_bit(
+                bytes@,
+                (8 * start + i * WIDTH) as nat,
+                WIDTH as nat,
+            ),
+{
+    let width = WIDTH as usize;
+    [
+        read_long_number_of_group(bytes, WIDTH, start, 0),
+        read_long_number_of_group(bytes, WIDTH, start, width),
+        read_long_number_of_group(bytes, WIDTH, start, 2 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 3 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 4 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 5 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 6 * width),
+        read_long_number_of_group(bytes, WIDTH, start, 7 * width),
+    ]
 }
 
 /// The numbers of the group that starts with the byte at `start`.
@@ -186,16 +384,15 @@ fn read_group<const WIDTH: u32>(bytes: &[u8], start: usize) -> (numbers: [u32; G
                 WIDTH as nat,
             ),
 {
-    let width = WIDTH as usize;
     [
         read_number_of_group(bytes, WIDTH, start, 0),
-        read_number_of_group(bytes, WIDTH, start, width),
-        read_number_of_group(bytes, WIDTH, start, 2 * width),
-        read_number_of_group(bytes, WIDTH, start, 3 * width),
-        read_number_of_group(bytes, WIDTH, start, 4 * width),
-        read_number_of_group(bytes, WIDTH, start, 5 * width),
-        read_number_of_group(bytes, WIDTH, start, 6 * width),
-        read_number_of_group(bytes, WIDTH, start, 7 * width),
+        read_number_of_group(bytes, WIDTH, start, 1),
+        read_number_of_group(bytes, WIDTH, start, 2),
+        read_number_of_group(bytes, WIDTH, start, 3),
+        read_number_of_group(bytes, WIDTH, start, 4),
+        read_number_of_group(bytes, WIDTH, start, 5),
+        read_number_of_group(bytes, WIDTH, start, 6),
+        read_number_of_group(bytes, WIDTH, start, 7),
     ]
 }
 
@@ -295,6 +492,19 @@ pub fn unpack_numbers(bytes: &[u8], width: u32, first: usize, numbers: &mut [u32
             ),
 {
     let len = numbers.len();
+    if width == 0 {
+        for i in 0..len
+            invariant
+                len == numbers.len() == old(numbers).len(),
+                forall|earlier: int| 0 <= earlier < i ==> #[trigger] numbers[earlier] == 0,
+        {
+            numbers[i] = 0;
+        }
+        proof {
+            numbers_without_bits_are_zeros(bytes@);
+        }
+        return ;
+    }
     // Those up to the start of a group.
     let mut done = 0;
     while done < len && !(first + done).is_multiple_of(GROUP_LEN)
@@ -356,6 +566,13 @@ pub fn unpack_numbers(bytes: &[u8], width: u32, first: usize, numbers: &mut [u32
         numbers[done] = read_packed_number(bytes, width, first + done);
         done += 1;
     }
+}
+
+pub proof fn numbers_without_bits_are_zeros(bytes: Seq<u8>)
+    ensures
+        forall|i: int| #[trigger] packed_number(bytes, 0, i) == 0,
+{
+    lemma2_to64();
 }
 
 proof fn numbers_end_before(count: int, most: int, width: int, bits: int)

@@ -1,9 +1,9 @@
-//! The types that the values of a column are written as, and how each is made of the bits in a file.
+//! The types that the values of a column are written as, and how each is made of the bits in a
+//! file.
 //!
 //! A date, a point in time and a decimal are read as the integers that Arrow holds for them.
 
 use crate::calculations::find_power_of_ten;
-use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
@@ -11,7 +11,7 @@ use crate::pipeline::column_type::{HasColumnType, has_digits, is_narrow_decimal}
 #[cfg(verus_only)]
 use crate::pipeline::column_value::ColumnValue;
 use crate::pipeline::new_column::{
-    ArrowNumber, create_column, create_column_with_nulls, create_decimal_column,
+    ArrowNumber, create_column, create_column_with_nulls, create_decimal_column, reinterpret_values,
 };
 #[cfg(verus_only)]
 use crate::pipeline::new_column::{has_mark, most_digits, values_or_nulls};
@@ -19,13 +19,16 @@ use crate::pipeline::new_column::{has_mark, most_digits, values_or_nulls};
 use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
 use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret};
+use crate::scan::decoding::signed_numbers::add_long_to_size;
+#[cfg(verus_only)]
+use crate::scan::decoding::signed_numbers::is_long_within;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{value_of_32_bits, value_of_64_bits, value_of_digits};
 #[cfg(verus_only)]
 use crate::sql::float::{float_of_bits, single_of_bits};
 #[cfg(verus_only)]
 use crate::sql::value::Value;
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::ArrayRef;
 use dispatch::UnaryError;
 use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use parquet_engine::PhysicalType;
@@ -127,11 +130,13 @@ pub trait HeldNumber: Copy + Sized {
     fn is_short(physical_type: PhysicalType, column_type: &Type) -> (is_short: bool)
         ensures
             is_short == Self::is_short_in(physical_type, *column_type),
+            is_short ==> physical_type is Int32 || physical_type is Float,
     ;
 
     fn is_long(physical_type: PhysicalType, column_type: &Type) -> (is_long: bool)
         ensures
             is_long == Self::is_long_in(physical_type, *column_type),
+            is_long ==> physical_type is Int64 || physical_type is Double,
     ;
 
     fn of_short(bits: u32, stored: Ghost<(PhysicalType, Type)>) -> (value: Self)
@@ -146,20 +151,67 @@ pub trait HeldNumber: Copy + Sized {
             Self::is_long_in(stored@.0, stored@.1),
         ensures
             is_stored_as(value_of_long(bits, stored@.0, stored@.1), value.held(), stored@.1),
+            forall|size: u64|
+                is_long_within(bits as i64, size) ==> #[trigger] value.is_within(size),
+    ;
+
+    /// Whether a column of `column_type` is read as this type, and its values can be stored as the
+    /// bytes of their digits.
+    spec fn are_digits_in(column_type: Type) -> bool;
+
+    fn are_digits(column_type: &Type) -> (are_digits: bool)
+        ensures
+            are_digits == Self::are_digits_in(*column_type),
     ;
 
     /// The value of a decimal column with these digits, if there is one.
-    fn of_digits(digits: i128, column_type: &Type) -> (value: Option<Self>)
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> (value: Option<Self>)
+        requires
+            Self::are_digits_in(column_type@),
         ensures
             value matches Some(value) ==> is_stored_as(
-                value_of_digits(digits as int, *column_type),
+                value_of_digits(digits as int, column_type@),
                 value.held(),
-                *column_type,
+                column_type@,
             ),
     ;
 
-    /// Whether each of `numbers` fits in the column. Only a decimal has less digits than its integer
-    /// has room for.
+    /// Whether the number is not much further away from zero than `size`. This is what the numbers
+    /// of a decimal column are checked for while they are read.
+    spec fn is_within(self, size: u64) -> bool;
+
+    proof fn all_are_within_the_largest(self)
+        ensures
+            self.is_within(u64::MAX),
+    ;
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64)
+        requires
+            self.is_within(size),
+            size <= larger,
+        ensures
+            self.is_within(larger),
+    ;
+
+    /// Makes `size` large enough for this number too.
+    fn add_to_size(self, size: u64) -> (larger: u64)
+        ensures
+            self.is_within(larger),
+            forall|other: Self| #[trigger]
+                other.is_within(size) ==> other.is_within(larger),
+    ;
+
+    /// Whether each number within `size` surely fits in the column. If not, `do_fit` can say more.
+    fn do_sizes_fit(size: u64, column_type: &Type) -> (do_fit: bool)
+        requires
+            Self::is_number_for(*column_type),
+        ensures
+            do_fit ==> forall|number: Self| #[trigger]
+                number.is_within(size) ==> fits(number.held(), *column_type),
+    ;
+
+    /// Whether each of `numbers` fits in the column. Only a decimal has less digits than its
+    /// integer has room for.
     fn do_fit(numbers: &[Self], column_type: &Type) -> (do_fit: bool)
         requires
             Self::is_number_for(*column_type),
@@ -233,16 +285,9 @@ fn create_column_of<T: Copy + ArrowNumber<'static>>(
     proof {
         assert(held.values() =~= held_values);
     }
-    let batch = RecordBatch::create(vec![held]);
-    let batch = batch.reinterpret_column(0, column_type.clone())?;
-    let column = batch.column(0).clone();
+    let column = reinterpret_values(&held, column_type)?;
     proof {
-        assert(column.values() =~= expected) by {
-            assert forall|row: int| 0 <= row < expected.len() implies #[trigger] column.values()[row]
-                == expected[row] by {
-                assert(batch.rows()[row][0] == read_held(held.values()[row], *column_type));
-            }
-        }
+        assert(column.values() =~= expected);
     }
     Ok(column)
 }
@@ -297,8 +342,35 @@ macro_rules! hold_short_integers {
                 0
             }
 
-            fn of_digits(digits: i128, column_type: &Type) -> Option<$integer> {
+            open spec fn are_digits_in(column_type: Type) -> bool {
+                false
+            }
+
+            fn are_digits(column_type: &Type) -> bool {
+                false
+            }
+
+            fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<$integer> {
                 None
+            }
+
+            open spec fn is_within(self, size: u64) -> bool {
+                true
+            }
+
+            proof fn all_are_within_the_largest(self) {
+            }
+
+            proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+            }
+
+            #[inline(always)]
+            fn add_to_size(self, size: u64) -> u64 {
+                size
+            }
+
+            fn do_sizes_fit(size: u64, column_type: &Type) -> bool {
+                true
             }
 
             fn do_fit(numbers: &[$integer], column_type: &Type) -> bool {
@@ -366,11 +438,41 @@ impl HeldNumber for u64 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> u64 {
+        proof {
+            assert forall|size: u64| #[trigger] bits.is_within(size) by {}
+        }
         bits
     }
 
-    fn of_digits(digits: i128, column_type: &Type) -> Option<u64> {
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        false
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        false
+    }
+
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<u64> {
         None
+    }
+
+    open spec fn is_within(self, size: u64) -> bool {
+        true
+    }
+
+    proof fn all_are_within_the_largest(self) {
+    }
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
+    #[inline(always)]
+    fn add_to_size(self, size: u64) -> u64 {
+        size
+    }
+
+    fn do_sizes_fit(size: u64, column_type: &Type) -> bool {
+        true
     }
 
     fn do_fit(numbers: &[u64], column_type: &Type) -> bool {
@@ -431,15 +533,51 @@ impl HeldNumber for i64 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> i64 {
-        bits as i64
+        let number = bits as i64;
+        proof {
+            assert forall|size: u64| is_long_within(number, size) implies #[trigger]
+                number.is_within(size) by {}
+        }
+        number
+    }
+
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        is_narrow_decimal(column_type)
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        matches!(column_type, Type::Decimal { precision, .. } if *precision <= 18)
     }
 
     #[inline(always)]
-    fn of_digits(digits: i128, column_type: &Type) -> Option<i64> {
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<i64> {
+        if i64::MIN as i128 <= digits && digits <= i64::MAX as i128 {
+            Some(digits as i64)
+        } else {
+            None
+        }
+    }
+
+    open spec fn is_within(self, size: u64) -> bool {
+        is_long_within(self, size)
+    }
+
+    proof fn all_are_within_the_largest(self) {
+    }
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
+    #[inline(always)]
+    fn add_to_size(self, size: u64) -> u64 {
+        add_long_to_size(self, size)
+    }
+
+    fn do_sizes_fit(size: u64, column_type: &Type) -> bool {
         match column_type {
-            Type::Decimal { precision, .. } if *precision <= 18 && i64::MIN as i128 <= digits
-                && digits <= i64::MAX as i128 => Some(digits as i64),
-            _ => None,
+            Type::Decimal { precision, .. } => size < find_power_of_ten(*precision as u32) as u64
+                - 1,
+            _ => true,
         }
     }
 
@@ -447,6 +585,24 @@ impl HeldNumber for i64 {
         let Type::Decimal { precision, .. } = column_type else {
             return true;
         };
+        let mut size = 0;
+        for i in 0..numbers.len()
+            invariant
+                forall|j: int| 0 <= j < i ==> is_long_within(#[trigger] numbers[j], size),
+        {
+            size = add_long_to_size(numbers[i], size);
+        }
+        if Self::do_sizes_fit(size, column_type) {
+            proof {
+                assert forall|i: int| 0 <= i < numbers.len() implies fits(
+                    (#[trigger] numbers[i]).held(),
+                    *column_type,
+                ) by {
+                    assert(numbers[i].is_within(size));
+                }
+            }
+            return true;
+        }
         let limit = find_power_of_ten(*precision as u32) as i64;
         let (mut smallest, mut largest) = (0i64, 0i64);
         for i in 0..numbers.len()
@@ -483,6 +639,44 @@ impl HeldNumber for i64 {
             create_column_of(numbers, marks, column_type)
         }
     }
+}
+
+/// All values of a wide decimal are closer to zero than this. `None` if it has more digits than any
+/// can have.
+fn find_wide_limit(column_type: &Type) -> (limit: Option<i128>)
+    requires
+        i128::is_number_for(*column_type),
+    ensures
+        limit matches Some(limit) ==> {
+            &&& limit > 0
+            &&& forall|number: i128|
+                -limit < number < limit ==> fits(#[trigger] number.held(), *column_type)
+        },
+{
+    let precision = match column_type {
+        Type::Decimal { precision, .. } => *precision,
+        _ => 38,
+    };
+    if precision > 38 {
+        return None;
+    }
+    Some(find_power_of_ten(precision as u32))
+}
+
+proof fn high_half_is_a_part(number: i128)
+    ensures
+        ({
+            let high = (number >> 64) as i64;
+            high * 0x1_0000_0000_0000_0000 <= number < (high + 1) * 0x1_0000_0000_0000_0000
+        }),
+{
+    let high = (number >> 64) as i64;
+    let low = number as u64;
+    assert(number == high * 0x1_0000_0000_0000_0000 + low) by (bit_vector)
+        requires
+            high == (number >> 64) as i64,
+            low == number as u64,
+    ;
 }
 
 impl HeldNumber for i128 {
@@ -525,27 +719,74 @@ impl HeldNumber for i128 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> i128 {
-        bits as i64 as i128
+        let bits = bits as i64;
+        let number = bits as i128;
+        proof {
+            assert((bits as i128 >> 64) as i64 == if bits < 0 {
+                -1i64
+            } else {
+                0
+            }) by (bit_vector);
+            assert forall|size: u64| #[trigger] number.is_within(size) by {}
+        }
+        number
+    }
+
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        column_type is Int128 || column_type is Decimal && !is_narrow_decimal(column_type)
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        match column_type {
+            Type::Decimal { precision, .. } => *precision > 18,
+            Type::Int128 => true,
+            _ => false,
+        }
     }
 
     #[inline(always)]
-    fn of_digits(digits: i128, column_type: &Type) -> Option<i128> {
-        match column_type {
-            Type::Decimal { precision, .. } if *precision > 18 => Some(digits),
-            Type::Int128 => Some(digits),
-            _ => None,
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<i128> {
+        Some(digits)
+    }
+
+    /// Looks at the more significant half, which is enough to see that it is far from the limit.
+    open spec fn is_within(self, size: u64) -> bool {
+        is_long_within((self >> 64) as i64, size)
+    }
+
+    proof fn all_are_within_the_largest(self) {
+    }
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
+    #[inline(always)]
+    fn add_to_size(self, size: u64) -> u64 {
+        add_long_to_size((self >> 64) as i64, size)
+    }
+
+    fn do_sizes_fit(size: u64, column_type: &Type) -> bool {
+        let Some(limit) = find_wide_limit(column_type) else {
+            return false;
+        };
+        let high_limit = (limit >> 64) as i64;
+        if high_limit < 1 || size >= high_limit as u64 - 1 {
+            return false;
         }
+        proof {
+            high_half_is_a_part(limit);
+            assert forall|number: i128| #[trigger] number.is_within(size) implies -limit < number
+                < limit by {
+                high_half_is_a_part(number);
+            }
+        }
+        true
     }
 
     fn do_fit(numbers: &[i128], column_type: &Type) -> bool {
-        let precision = match column_type {
-            Type::Decimal { precision, .. } => *precision,
-            _ => 38,
-        };
-        if precision > 38 {
+        let Some(limit) = find_wide_limit(column_type) else {
             return false;
-        }
-        let limit = find_power_of_ten(precision as u32);
+        };
         let mut do_fit = true;
         for i in 0..numbers.len()
             invariant
@@ -608,8 +849,35 @@ impl HeldNumber for f32 {
         0.0
     }
 
-    fn of_digits(digits: i128, column_type: &Type) -> Option<f32> {
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        false
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        false
+    }
+
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<f32> {
         None
+    }
+
+    open spec fn is_within(self, size: u64) -> bool {
+        true
+    }
+
+    proof fn all_are_within_the_largest(self) {
+    }
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
+    #[inline(always)]
+    fn add_to_size(self, size: u64) -> u64 {
+        size
+    }
+
+    fn do_sizes_fit(size: u64, column_type: &Type) -> bool {
+        true
     }
 
     fn do_fit(numbers: &[f32], column_type: &Type) -> bool {
@@ -661,11 +929,42 @@ impl HeldNumber for f64 {
 
     #[inline(always)]
     fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> f64 {
-        f64::from_bits(bits)
+        let number = f64::from_bits(bits);
+        proof {
+            assert forall|size: u64| #[trigger] number.is_within(size) by {}
+        }
+        number
     }
 
-    fn of_digits(digits: i128, column_type: &Type) -> Option<f64> {
+    open spec fn are_digits_in(column_type: Type) -> bool {
+        false
+    }
+
+    fn are_digits(column_type: &Type) -> bool {
+        false
+    }
+
+    fn of_digits(digits: i128, column_type: Ghost<Type>) -> Option<f64> {
         None
+    }
+
+    open spec fn is_within(self, size: u64) -> bool {
+        true
+    }
+
+    proof fn all_are_within_the_largest(self) {
+    }
+
+    proof fn is_within_a_larger_one(self, size: u64, larger: u64) {
+    }
+
+    #[inline(always)]
+    fn add_to_size(self, size: u64) -> u64 {
+        size
+    }
+
+    fn do_sizes_fit(size: u64, column_type: &Type) -> bool {
+        true
     }
 
     fn do_fit(numbers: &[f64], column_type: &Type) -> bool {

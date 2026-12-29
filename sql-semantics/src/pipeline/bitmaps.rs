@@ -7,6 +7,7 @@ use crate::pipeline::column::is_marked;
 use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabAllocator, buffer_size};
+use arrow_buffer::Buffer;
 use dispatch::arrays::BitmapBuilder;
 #[cfg(verus_only)]
 use dispatch::arrays::{append_bits, count_set, expand_present, set_bit, set_run};
@@ -149,6 +150,11 @@ pub assume_specification[ BitmapBuilder::len ](builder: &BitmapBuilder) -> (len:
         len == builder.values().len(),
 ;
 
+pub assume_specification[ BitmapBuilder::is_empty ](builder: &BitmapBuilder) -> (is_empty: bool)
+    ensures
+        is_empty == (builder.values().len() == 0),
+;
+
 /// Adds `count` bits of `src`, from the one at `src_bit` on.
 pub assume_specification[ BitmapBuilder::append_bits ](
     builder: &mut BitmapBuilder,
@@ -178,6 +184,29 @@ pub assume_specification[ BitmapBuilder::append_run ](
     ensures
         final(builder).values() == old(builder).values() + Seq::new(count as nat, |i: int| value),
         final(builder).capacity() == old(builder).capacity(),
+;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExBuffer(Buffer);
+
+/// The bytes of a buffer of Arrow.
+pub uninterp spec fn bytes_of_arrow_buffer(buffer: Buffer) -> Seq<u8>;
+
+/// The bytes that have the bits, where the first byte has the first eight of them.
+pub assume_specification[ BitmapBuilder::into_buffer ](builder: BitmapBuilder) -> (buffer: Buffer)
+    ensures
+        builder.values().len() <= 8 * bytes_of_arrow_buffer(buffer).len(),
+        forall|bit: int|
+            0 <= bit < builder.values().len() ==> #[trigger] is_bit_set(
+                bytes_of_arrow_buffer(buffer),
+                bit,
+            ) == builder.values()[bit],
+;
+
+pub assume_specification[ Buffer::as_slice ](buffer: &Buffer) -> (bytes: &[u8])
+    ensures
+        bytes@ == bytes_of_arrow_buffer(*buffer),
 ;
 
 /// The last `present` bits are those of the rows whose bit in `presence` is set, where that of the

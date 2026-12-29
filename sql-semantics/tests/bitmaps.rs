@@ -148,6 +148,7 @@ fn a_builder_has_the_bits_that_were_added() {
     let source = create_bits(4);
     let mut builder = BitmapBuilder::with_capacity(&mut allocator, MAX_NEW_ROWS);
     let mut expected = Vec::new();
+    assert!(builder.is_empty());
 
     for (first, count) in PARTS {
         builder.append_bits(&source, first, count);
@@ -157,9 +158,27 @@ fn a_builder_has_the_bits_that_were_added() {
             expected.extend(vec![value; count]);
         }
         assert_eq!(builder.len(), expected.len());
+        assert_eq!(builder.is_empty(), expected.is_empty());
     }
 
     assert_eq!(list_values(builder), expected);
+}
+
+#[test]
+fn a_buffer_has_the_bits_of_its_builder() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let source = create_bits(4);
+
+    for (first, count) in PARTS {
+        let mut builder = BitmapBuilder::with_capacity(&mut allocator, BIT_COUNT);
+        builder.append_bits(&source, first, count);
+
+        let buffer = builder.into_buffer();
+
+        let bits = list_bits(buffer.as_slice());
+        assert_eq!(bits[..count], list_bits(&source)[first..first + count]);
+    }
 }
 
 #[test]

@@ -2,10 +2,14 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BinaryViewArray, Int64Array, RecordBatch, StringArray, StructArray,
+};
 use arrow_cast::cast;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+use dispatch::arrays::BitmapBuilder;
 use dispatch::arrays::variant::unshred_batch_variants;
+use dispatch::memory::init_test_free_pool;
 use dispatch::{
     Dispatch, JoinKind, JoinSpec, OrderBy, Projection, RangeCompare, RangeJoinSpec,
     RecordBatchOperatorSpec, VariantExtract, copy_out, values_input,
@@ -13,12 +17,17 @@ use dispatch::{
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet_engine::{ParquetTable, table_input_with_filter_and_eq_predicates};
+use parquet_variant::{VariantPath, VariantPathElement};
 use parquet_variant_compute::{VariantArray, json_to_variant, shred_variant};
 use parquet_variant_json::VariantToJson;
-use planner::expression::cast_variant_array;
+use planner::expression::{cast_variant_array, extract_variant_path};
 use planner::types::{Type, physical_arrow_type};
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::column_type::create_field;
+use sql_semantics::pipeline::extract::{
+    convert_to_variants, create_object_variants, create_typed_variants, create_variants,
+};
+use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::scan::predicate::create_predicate_on_extract;
 use sql_semantics::sql::compare_type::CompareType;
 use std::fs::File;
@@ -376,4 +385,250 @@ fn a_path_can_be_read_in_two_parts() {
             }
         }
     }
+}
+
+/// The variants as JSON, or `None` for a NULL.
+fn write_variants(variants: &ArrayRef) -> Vec<Option<String>> {
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(0..variants.len() as i64));
+    let batch = RecordBatch::create(vec![numbers, variants.clone()]);
+    let rows = read_rows(&[batch], 0, 1).into_iter();
+    rows.map(|(_, variant)| variant).collect()
+}
+
+/// 60 rows, of which every fifth has no names. A third has a value in the binary encoding, and
+/// another third has a typed one.
+#[test]
+fn creates_variants_out_of_their_parts() {
+    let document = |row: i64| (row % 3 == 0).then(|| format!(r#"{{"name":{row}}}"#));
+    let texts: ArrayRef = Arc::new(StringArray::from_iter((0..60).map(document)));
+    let documents = json_to_variant(&texts).unwrap();
+    let names = documents.metadata_field().as_binary_view().value(0);
+    let names = (0..60).map(|row| (row % 5 != 0).then_some(names));
+    let names: ArrayRef = Arc::new(BinaryViewArray::from_iter(names));
+    let encoded = documents.value_field().unwrap().as_binary_view();
+    let encoded = (0..60).map(|row| (row % 3 == 0).then(|| encoded.value(row)));
+    let encoded: ArrayRef = Arc::new(BinaryViewArray::from_iter(encoded));
+    let numbers = (0..60).map(|row| (row % 3 == 1).then_some(row - 30));
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter(numbers));
+    let days = cast(&numbers, &DataType::Int32).unwrap();
+    let texts = cast(&numbers, &DataType::Utf8View).unwrap();
+
+    let variants = create_variants(names.clone(), encoded.clone());
+
+    let has_names = |row: &i64| row % 5 != 0;
+    let expected = (0..60).map(|row| document(row).filter(|_| has_names(&row)));
+    assert_eq!(write_variants(&variants), Vec::from_iter(expected));
+    for (values, data_type) in [
+        (&numbers, DataType::Boolean),
+        (&numbers, DataType::Int8),
+        (&numbers, DataType::Int16),
+        (&numbers, DataType::Int32),
+        (&numbers, DataType::Int64),
+        (&numbers, DataType::Float32),
+        (&numbers, DataType::Float64),
+        (&numbers, DataType::Decimal64(9, 2)),
+        (&numbers, DataType::Decimal64(18, 2)),
+        (&numbers, DataType::Decimal128(30, 2)),
+        (&days, DataType::Date32),
+        (&numbers, DataType::Timestamp(TimeUnit::Microsecond, None)),
+        (
+            &numbers,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+        ),
+        (&numbers, DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        (&texts, DataType::Utf8View),
+        (&texts, DataType::BinaryView),
+    ] {
+        let typed = cast(values, &data_type).unwrap();
+        let converted = write_variants(&convert_to_variants(&typed).unwrap());
+
+        let only_typed = create_typed_variants(names.clone(), None, typed.clone()).unwrap();
+        let both = create_typed_variants(names.clone(), Some(encoded.clone()), typed).unwrap();
+
+        let of_typed = |row: i64| converted[row as usize].clone().filter(|_| has_names(&row));
+        let of_both = |row: i64| of_typed(row).or(document(row).filter(|_| has_names(&row)));
+        assert!(converted.iter().flatten().count() == 20, "{data_type}");
+        assert_eq!(
+            write_variants(&only_typed),
+            Vec::from_iter((0..60).map(of_typed))
+        );
+        assert_eq!(write_variants(&both), Vec::from_iter((0..60).map(of_both)));
+    }
+}
+
+/// The variants that `documents` have a column for because they are in `field`. Their metadata are
+/// the `names`.
+fn read_field_variants(documents: &VariantArray, field: &str, names: &ArrayRef) -> ArrayRef {
+    let fields = documents.typed_value_field().unwrap().as_struct();
+    let parts = fields.column_by_name(field).unwrap().as_struct();
+    let encoded = parts.column_by_name("value").cloned();
+    let typed = parts.column_by_name("typed_value").unwrap().clone();
+    create_typed_variants(names.clone(), encoded, typed).unwrap()
+}
+
+/// Which rows of the column are not NULL.
+fn list_values(allocator: &mut SlabAllocator, column: &ArrayRef) -> BitmapBuilder {
+    let mut bits = BitmapBuilder::with_capacity(allocator, column.len());
+    for row in 0..column.len() {
+        bits.append_run(column.is_valid(row), 1);
+    }
+    bits
+}
+
+#[test]
+fn creates_objects_out_of_the_columns_of_their_fields() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let documents = [
+        Some(r#"{"id":7,"other":[1,{"id":2}],"user":{"name":"a"}}"#),
+        Some(r#"{"id":"text","user":null}"#),
+        Some(r#"{"other":{},"user":"text"}"#),
+        Some(r#"{"id":null}"#),
+        Some("{}"),
+        Some("null"),
+        Some("[1]"),
+        None,
+    ];
+    let texts: ArrayRef = Arc::new(StringArray::from_iter(documents));
+    let layout = DataType::Struct(Fields::from(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("never", DataType::Utf8View, true),
+        Field::new("user", DataType::Utf8View, true),
+    ]));
+    let apart = shred_variant(&json_to_variant(&texts).unwrap(), &layout).unwrap();
+    let names = apart.metadata_field().as_binary_view().iter();
+    let names = names
+        .zip(documents)
+        .map(|(names, document)| names.filter(|_| document.is_some()));
+    let names: ArrayRef = Arc::new(BinaryViewArray::from_iter(names));
+    let others = apart.value_field();
+    let field_names = ["id", "never", "user"];
+    let fields = field_names.map(|field| read_field_variants(&apart, field, &names));
+    let mut find_objects = || list_values(&mut allocator, apart.typed_value_field().unwrap());
+
+    let variants = create_object_variants(
+        names.clone(),
+        others.cloned(),
+        &field_names,
+        &fields,
+        find_objects(),
+    );
+    let only_fields = create_object_variants(names, None, &["id"], &fields[..1], find_objects());
+
+    let expected = documents.map(|document| document.map(str::to_string));
+    assert_eq!(write_variants(&variants.unwrap()), expected);
+    let ids = [
+        r#"{"id":7}"#,
+        r#"{"id":"text"}"#,
+        "{}",
+        r#"{"id":null}"#,
+        "{}",
+    ];
+    let ids = ids.map(|document| Some(document.to_string()));
+    let expected = [&ids[..], &[None, None, None]].concat();
+    assert_eq!(write_variants(&only_fields.unwrap()), expected);
+}
+
+/// Reads `path` out of each of the variants.
+fn write_path(variants: &ArrayRef, path: &str) -> Vec<Option<String>> {
+    let path = VariantPath::from_iter([VariantPathElement::field(path)]);
+    write_variants(&extract_variant_path(variants, path, None).unwrap())
+}
+
+/// The bits of `are_objects`, the columns of the fields and the binary encoding can contradict each
+/// other. The names are "id" and "other".
+#[test]
+fn joins_the_parts_of_an_object_if_one_of_them_is_missing() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let texts = [r#"{"id":1,"other":2}"#; 6];
+    let texts: ArrayRef = Arc::new(StringArray::from_iter_values(texts));
+    let names: ArrayRef = json_to_variant(&texts).unwrap().metadata_field().clone();
+    let other: &[u8] = &[2, 1, 1, 0, 2, 12, 2];
+    let number: &[u8] = &[12, 5];
+    let others = [
+        Some(other),
+        Some(other),
+        None,
+        Some(number),
+        None,
+        Some(other),
+    ];
+    let others: ArrayRef = Arc::new(BinaryViewArray::from_iter(others));
+    let ids = [Some(7), None, Some(7), Some(7), None, Some(7)];
+    let ids: ArrayRef = Arc::new(Int64Array::from_iter(ids));
+    let ids = create_typed_variants(names.clone(), None, ids).unwrap();
+    let objects: ArrayRef = Arc::new(Int64Array::from_iter([
+        None,
+        None,
+        None,
+        None,
+        Some(1),
+        Some(1),
+    ]));
+    let objects = list_values(&mut allocator, &objects);
+
+    let variants = create_object_variants(names, Some(others), &["id"], &[ids], objects).unwrap();
+
+    let expect = |values: [Option<&str>; 6]| values.map(|value| value.map(str::to_string));
+    let both = Some(r#"{"id":7,"other":2}"#);
+    let documents = [
+        both,
+        Some(r#"{"other":2}"#),
+        None,
+        Some("5"),
+        Some("{}"),
+        both,
+    ];
+    assert_eq!(write_variants(&variants), expect(documents));
+    let ids = [Some("7"), None, None, None, None, Some("7")];
+    assert_eq!(write_path(&variants, "id"), expect(ids));
+    let others = [Some("2"), Some("2"), None, None, None, Some("2")];
+    assert_eq!(write_path(&variants, "other"), expect(others));
+}
+
+/// The names of the field are the same, but in a column of their own.
+#[test]
+fn fails_for_a_field_with_other_metadata() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let numbers: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    let create_names = || Arc::new(BinaryViewArray::from_iter_values([[1, 0, 0]])) as ArrayRef;
+    let field = create_typed_variants(create_names(), None, numbers.clone()).unwrap();
+    let objects = list_values(&mut allocator, &numbers);
+
+    let variants = create_object_variants(create_names(), None, &["id"], &[field], objects);
+
+    assert!(variants.is_err());
+}
+
+#[test]
+fn fails_for_two_fields_with_the_same_name() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let numbers: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    let names: ArrayRef = Arc::new(BinaryViewArray::from_iter_values([[1, 0, 0]]));
+    let field = create_typed_variants(names.clone(), None, numbers.clone()).unwrap();
+    let objects = list_values(&mut allocator, &numbers);
+
+    let fields = [field.clone(), field];
+    let variants = create_object_variants(names, None, &["id", "id"], &fields, objects);
+
+    assert!(variants.is_err());
+}
+
+#[test]
+fn fails_for_values_that_a_variant_cannot_have() {
+    let names: ArrayRef = Arc::new(BinaryViewArray::from_iter_values([[1, 0, 0]]));
+    let encoded: ArrayRef = Arc::new(BinaryViewArray::from_iter_values([[0]]));
+    let number: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    let unsigned = cast(&number, &DataType::UInt64).unwrap();
+    let field = Arc::new(Field::new("name", DataType::Int64, true));
+    let object: ArrayRef = Arc::new(StructArray::from(vec![(field, number.clone())]));
+
+    let two_values = create_typed_variants(names.clone(), Some(encoded), number);
+    let unsigned = create_typed_variants(names.clone(), None, unsigned);
+    let object = create_typed_variants(names, None, object);
+
+    assert!(two_values.is_err() && unsigned.is_err() && object.is_err());
 }

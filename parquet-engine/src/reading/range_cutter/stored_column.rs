@@ -137,9 +137,17 @@ impl DecodeRange {
     /// The pages of output column `column`. `None` for one that is put
     /// together from its pages in another way, like a variant (see
     /// [`stored_variant`](Self::stored_variant)) or a struct, and for one the
-    /// file does not have.
+    /// file does not have (see [`is_column_absent`](Self::is_column_absent)).
     pub fn stored_column(&self, column: usize) -> Option<StoredColumn<'_>> {
         self.stored_leaf(self.plan().unchanged_scalar_leaf(column)?)
+    }
+
+    /// Whether the file does not have output column `column`, or the variants
+    /// that it is read out of. All its values are NULL then.
+    pub fn is_column_absent(&self, column: usize) -> bool {
+        let chunks = self.metadata().columns();
+        let mut leaves = self.plan().list_file_leaves(column).peekable();
+        leaves.peek().is_some() && leaves.all(|leaf| chunks[leaf].absent)
     }
 
     /// The pages of the decoded leaf `leaf`, unless the file does not have it.

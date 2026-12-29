@@ -82,6 +82,22 @@ pub fn skip_in_buffer(buffer: &Bytes, start: usize) -> (rest: Bytes)
     trusted_body!(buffer.slice(start..))
 }
 
+/// The bytes of `buffer` from `start` to `end`. This does not copy them.
+#[verifier::external_body]
+pub fn slice_buffer(buffer: &Bytes, start: usize, end: usize) -> (part: Bytes)
+    requires
+        start <= end <= buffer_bytes(*buffer).len(),
+    ensures
+        buffer_bytes(part) == buffer_bytes(*buffer).subrange(start as int, end as int),
+{
+    trusted_body!(buffer.slice(start..end))
+}
+
+pub assume_specification[ <Bytes as From<Vec<u8>>>::from ](bytes: Vec<u8>) -> (buffer: Bytes)
+    ensures
+        buffer_bytes(buffer) == bytes@,
+;
+
 /// A buffer that takes over the memory of `bytes`.
 #[verifier::external_body]
 pub fn create_buffer(bytes: SlabColumn<u8>) -> (buffer: Bytes)
@@ -229,8 +245,8 @@ pub open spec fn encoded_page(
     }
 }
 
-/// The value that `page` of `column` has for its row at `row`, or `None` if `page_encoding` does not
-/// say.
+/// The value that `page` of `column` has for its row at `row`, or `None` if `page_encoding` does
+/// not say.
 pub open spec fn stored_value_of(
     column: StoredColumn<'_>,
     column_type: Type,
@@ -316,13 +332,27 @@ pub open spec fn has_values_of(
 }
 
 /// The pages of `column`, if its values are stored one by one. `DecodeRange::stored_variant` has
-/// those of a variant. It takes pivot's own decoder to read a column that the file does not have.
+/// those of a variant.
 pub assume_specification[ DecodeRange::stored_column ](range: &DecodeRange, column: usize) -> (stored:
     Option<StoredColumn<'_>>)
     requires
         column < range.request().columns.len(),
     ensures
         stored matches Some(stored) ==> has_values_of(stored, *range, column as int),
+;
+
+/// Whether the file does not have `column`, which a table can get after the file was written.
+pub assume_specification[ DecodeRange::is_column_absent ](range: &DecodeRange, column: usize) -> (
+    is_absent: bool)
+    requires
+        column < range.request().columns.len(),
+    ensures
+        is_absent ==> forall|position: int|
+            0 <= position < range.request().row_group_rows().len() ==> #[trigger] value_in_table(
+                *range,
+                column as int,
+                position,
+            ) == Value::Null,
 ;
 
 /// The rows that the range is for are those of the table that were asked for.

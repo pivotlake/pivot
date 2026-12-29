@@ -10,16 +10,16 @@ use crate::sql::function::FunctionEvaluator;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal64Type, Decimal128Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StructArray, make_array};
-use arrow_buffer::NullBuffer;
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_cast::{CastOptions, cast_with_options};
-use arrow_schema::{ArrowError, DataType, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
-use dispatch::arrays::take;
 use dispatch::arrays::variant::unify_variant_layouts;
+use dispatch::arrays::{BitmapBuilder, take};
 use dispatch::{UnaryError, VariantExtract};
 use parquet_variant::VariantPathElement;
-use parquet_variant_compute::cast_to_variant;
-use planner::expression::extract_variant_path;
+use parquet_variant_compute::{VariantArray, cast_to_variant};
+use planner::expression::{extract_variant_path, read_struct_field};
 use planner::types::{Type, physical_arrow_type};
 use std::slice;
 use std::sync::Arc;
@@ -68,11 +68,15 @@ pub(crate) fn reinterpret_column(
 }
 
 /// The integers that Arrow holds for `column`, as values of a `data_type`.
-fn reinterpret_as_type(column: &ArrayRef, data_type: &DataType) -> Result<ArrayRef, ArrowError> {
+pub(crate) fn reinterpret_as_type(
+    column: &ArrayRef,
+    data_type: &DataType,
+) -> Result<ArrayRef, ArrowError> {
+    if column.data_type() == data_type {
+        return Ok(column.clone());
+    }
     // Arrow holds a boolean as a bit, so these need a new column.
-    if column.data_type() != data_type
-        && (*column.data_type() == DataType::Boolean || *data_type == DataType::Boolean)
-    {
+    if *column.data_type() == DataType::Boolean || *data_type == DataType::Boolean {
         return convert_to_type(column, data_type);
     }
     let data = column.to_data().into_builder().data_type(data_type.clone());
@@ -154,6 +158,112 @@ pub(crate) fn create_variants(metadata: ArrayRef, values: ArrayRef) -> ArrayRef 
     create_variant_array(vec![metadata, values], nulls)
 }
 
+pub(crate) fn create_typed_variants(
+    metadata: ArrayRef,
+    values: Option<ArrayRef>,
+    typed_values: ArrayRef,
+) -> Result<ArrayRef, UnaryError> {
+    // The structs of such a column would not be values, but some of the fields of objects.
+    if typed_values.data_type().is_nested() {
+        return Err(create_error("a variant cannot have a value of this type"));
+    }
+    if let Some(values) = &values {
+        let has_both = &find_values(&typed_values) & &find_values(values);
+        if has_both.count_set_bits() > 0 {
+            return Err(create_error("a variant has two values"));
+        }
+    }
+    join_variant_parts(metadata, values, typed_values)
+}
+
+/// A bit for each row, which is set if the row is not NULL.
+fn find_values(column: &ArrayRef) -> BooleanBuffer {
+    match column.nulls() {
+        Some(nulls) => nulls.inner().clone(),
+        None => BooleanBuffer::new_set(column.len()),
+    }
+}
+
+pub(crate) fn create_object_variants(
+    metadata: ArrayRef,
+    others: Option<ArrayRef>,
+    names: &[&str],
+    fields: &[ArrayRef],
+    are_objects: BitmapBuilder,
+) -> Result<ArrayRef, UnaryError> {
+    if (1..names.len()).any(|field| names[..field].contains(&names[field])) {
+        return Err(create_error("two fields have the same name"));
+    }
+    let row_count = are_objects.len();
+    let mut are_objects = BooleanBuffer::new(are_objects.into_buffer(), 0, row_count);
+    if let Some(others) = &others {
+        are_objects = &are_objects | &find_encoded_objects(others, &are_objects);
+    }
+    let own_metadata = metadata.to_data();
+    let columns = names.iter().zip(fields).map(|(name, variants)| {
+        let parts = variants.as_struct();
+        // The bytes of all fields are read with the metadata of the object.
+        if !parts.column(0).to_data().ptr_eq(&own_metadata) {
+            return Err(create_error("a field has other metadata than its object"));
+        }
+        let columns = (1..parts.num_columns()).map(|part| read_struct_field(variants, part));
+        let parts = StructArray::new(parts.fields()[1..].into(), columns.collect(), None);
+        let field = Field::new(*name, parts.data_type().clone(), false);
+        Ok((field, Arc::new(parts) as ArrayRef))
+    });
+    let columns = columns.collect::<Result<Vec<_>, _>>()?;
+    let (fields, columns): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    let nulls = Some(NullBuffer::new(are_objects));
+    let objects = StructArray::try_new_with_length(fields.into(), columns, nulls, row_count)
+        .map_err(|error| UnaryError::Operator(error.into()))?;
+    join_variant_parts(metadata, others, Arc::new(objects))
+}
+
+/// Finds the objects among the variants in the binary encoding, without looking at those of
+/// `except`. The lower two bits of the first byte say that a variant is an object. If the columns
+/// of its fields were NULL in such a row, some operators would not join the two parts.
+fn find_encoded_objects(encoded: &ArrayRef, except: &BooleanBuffer) -> BooleanBuffer {
+    let to_check = &find_values(encoded) & &!except;
+    if to_check.count_set_bits() == 0 {
+        return to_check;
+    }
+    let encoded = encoded.as_binary_view();
+    BooleanBuffer::collect_bool(encoded.len(), |row| {
+        to_check.value(row) && encoded.value(row).first().is_some_and(|byte| byte & 3 == 2)
+    })
+}
+
+/// Variants that are NULL where they have no metadata, or neither `values` nor `typed_values`.
+fn join_variant_parts(
+    metadata: ArrayRef,
+    values: Option<ArrayRef>,
+    typed_values: ArrayRef,
+) -> Result<ArrayRef, UnaryError> {
+    let mut is_there = find_values(&typed_values);
+    if let Some(values) = &values {
+        is_there = &is_there | &find_values(values);
+    }
+    let nulls = NullBuffer::union(metadata.nulls(), Some(&NullBuffer::new(is_there)));
+
+    let columns = [
+        ("metadata", Some(metadata), false),
+        ("value", values, true),
+        ("typed_value", Some(typed_values), true),
+    ];
+    let columns = columns.into_iter();
+    let (fields, columns): (Vec<_>, Vec<_>) = columns
+        .filter_map(|(name, column, can_be_null)| {
+            let column = column?;
+            let field = Field::new(name, column.data_type().clone(), can_be_null);
+            Some((field, column))
+        })
+        .unzip();
+    StructArray::try_new(fields.into(), columns, nulls)
+        .and_then(|variants| VariantArray::try_new(&variants))
+        .map(|variants| Arc::new(variants.into_inner()) as ArrayRef)
+        .map_err(|error| UnaryError::Operator(error.into()))
+}
+
 pub(crate) fn convert_to_variants(values: &ArrayRef) -> Result<ArrayRef, UnaryError> {
     let variants = cast_to_variant(values).map_err(|error| UnaryError::Operator(error.into()))?;
     let (_, parts, nulls) = variants.into_inner().into_parts();
@@ -174,6 +284,22 @@ pub(crate) fn create(columns: Vec<ArrayRef>) -> RecordBatch {
         .enumerate()
         .map(|(i, column)| (i.to_string(), column, true));
     RecordBatch::try_from_iter_with_nullable(columns).expect("the columns have as many values")
+}
+
+pub(crate) fn create_with_last_schema(
+    columns: Vec<ArrayRef>,
+    last_schema: &mut Option<SchemaRef>,
+) -> RecordBatch {
+    let data_types = || columns.iter().map(|column| column.data_type());
+    if let Some(schema) = last_schema
+        && data_types().eq(schema.fields().iter().map(|field| field.data_type()))
+    {
+        return RecordBatch::try_new(schema.clone(), columns)
+            .expect("the columns have as many values");
+    }
+    let batch = create(columns);
+    *last_schema = Some(batch.schema());
+    batch
 }
 
 pub(crate) fn concat(batches: Vec<RecordBatch>) -> RecordBatch {

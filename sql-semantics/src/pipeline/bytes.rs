@@ -59,6 +59,19 @@ pub fn read_u32(bytes: &[u8], start: usize) -> (number: u32)
     trusted_body!(u32::from_le(unsafe { bytes.as_ptr().add(start).cast::<u32>().read_unaligned() }))
 }
 
+/// The same for 2 bytes.
+#[verifier::external_body]
+#[inline(always)]
+pub fn read_u16(bytes: &[u8], start: usize) -> (number: u16)
+    requires
+        start + 2 <= bytes.len(),
+    ensures
+        number == number_of(bytes@.subrange(start as int, start + 2)),
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(u16::from_le(unsafe { bytes.as_ptr().add(start).cast::<u16>().read_unaligned() }))
+}
+
 /// The same for 8 bytes.
 #[verifier::external_body]
 #[inline(always)]
@@ -70,6 +83,39 @@ pub fn read_u64(bytes: &[u8], start: usize) -> (number: u64)
 {
     // SAFETY: the bytes are there, as every caller proves.
     trusted_body!(u64::from_le(unsafe { bytes.as_ptr().add(start).cast::<u64>().read_unaligned() }))
+}
+
+/// Writes `number` as the 8 bytes from `start` on. Nothing checks the bounds while the query runs.
+#[verifier::external_body]
+#[inline(always)]
+pub fn write_u64(bytes: &mut [u8], start: usize, number: u64)
+    requires
+        start + 8 <= old(bytes).len(),
+    ensures
+        final(bytes).len() == old(bytes).len(),
+        number_of(final(bytes)@.subrange(start as int, start + 8)) == number,
+        forall|i: int|
+            0 <= i < final(bytes).len() && !(start <= i < start + 8)
+                ==> #[trigger] final(bytes)[i] == old(bytes)[i],
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(unsafe {
+        bytes.as_mut_ptr().add(start).cast::<u64>().write_unaligned(number.to_le())
+    })
+}
+
+/// The number that the 8 bytes from `start` on are, where the first one is the most significant.
+/// Nothing checks the bounds while the query runs.
+#[verifier::external_body]
+#[inline(always)]
+pub fn read_reversed_u64(bytes: &[u8], start: usize) -> (number: u64)
+    requires
+        start + 8 <= bytes.len(),
+    ensures
+        number == number_of(bytes@.subrange(start as int, start + 8).reverse()),
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(u64::from_be(unsafe { bytes.as_ptr().add(start).cast::<u64>().read_unaligned() }))
 }
 
 /// The number that the 16 bytes from `start` on are, where the first one is the most significant.

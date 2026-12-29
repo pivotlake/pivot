@@ -4,10 +4,13 @@
 //! encoding. This reads the columns that the path leads to, and finds the rest of the path in the
 //! bytes of each variant. Pivot casts the values that are not simple to cast.
 
-use super::column_readers::KeptColumn;
+use super::column_readers::{DecoderMemory, KeptColumn};
 use super::columns::RowsToRead;
 #[cfg(verus_only)]
 use super::columns::has_stored_values;
+use super::variant_nodes::{KeptNode, read_bytes, read_node};
+#[cfg(verus_only)]
+use super::variant_nodes::{are_valid_nodes, has_names, is_variant_of};
 #[cfg(verus_only)]
 use crate::facts::arrivals::{rows_of_one, rows_of_two_lists};
 use crate::pipeline::batch::Batch;
@@ -67,6 +70,8 @@ pub struct KeptVariant {
     metadata: KeptColumn,
     encoded: KeptColumn,
     typed: KeptColumn,
+    /// For the columns that become a part of a column of variants.
+    nodes: Vec<KeptNode>,
 }
 
 impl KeptVariant {
@@ -74,6 +79,7 @@ impl KeptVariant {
         &&& self.metadata.is_valid()
         &&& self.encoded.is_valid()
         &&& self.typed.is_valid()
+        &&& are_valid_nodes(self.nodes@)
     }
 
     pub fn create() -> (kept: Self)
@@ -84,6 +90,7 @@ impl KeptVariant {
             metadata: KeptColumn::create(),
             encoded: KeptColumn::create(),
             typed: KeptColumn::create(),
+            nodes: Vec::new(),
         }
     }
 }
@@ -158,14 +165,14 @@ impl<'a> VariantToRead<'a> {
         }
     }
 
-    /// Decodes the values. Fails if one is an object some of whose fields are stored apart: nothing
-    /// here puts those together.
-    pub fn read(&self, allocator: &mut SlabAllocator, kept: &mut KeptVariant) -> (result: Result<
+    /// Decodes the values.
+    pub fn read(&self, memory: &mut DecoderMemory, kept: &mut KeptVariant) -> (result: Result<
         ArrayRef,
         UnaryError,
     >)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             old(kept).is_valid(),
         ensures
             result matches Ok(values) ==> {
@@ -177,9 +184,20 @@ impl<'a> VariantToRead<'a> {
             },
     {
         let (node, start) = find_node(&self.stored.node, self.stored.path);
-        let metadata = self.read_bytes(allocator, &mut kept.metadata, &self.stored.metadata)?;
-        let encoded = self.read_bytes(allocator, &mut kept.encoded, &node.value)?;
-        let typed = self.read_typed_values(allocator, &mut kept.typed, node, start)?;
+        if let Some(metadata) = self.stored.metadata {
+            let is_variant = match (self.column_type, &node.typed_value) {
+                (_, Some(TypedValue::Object(_))) => true,
+                (Type::Variant, Some(_)) => true,
+                (Type::Variant, None) => node.value.is_some(),
+                _ => false,
+            };
+            if start == self.stored.path.len() && is_variant {
+                return self.read_variants_of(memory, kept, metadata, node);
+            }
+        }
+        let metadata = self.read_bytes(memory, &mut kept.metadata, &self.stored.metadata)?;
+        let encoded = self.read_bytes(memory, &mut kept.encoded, &node.value)?;
+        let typed = self.read_typed_values(memory, &mut kept.typed, node, start)?;
         let columns = ColumnsAtPath {
             node,
             start,
@@ -187,9 +205,9 @@ impl<'a> VariantToRead<'a> {
             encoded: open_bytes(&encoded),
             typed,
         };
-        let found = self.find_values(allocator, &columns)?;
+        let found = self.find_values(&mut memory.batches, &columns)?;
         match &columns.typed {
-            Some(typed) => self.join_with_typed(allocator, typed, found),
+            Some(typed) => self.join_with_typed(&mut memory.batches, typed, found),
             None => {
                 proof {
                     assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] self.value(i)
@@ -207,16 +225,116 @@ impl<'a> VariantToRead<'a> {
         }
     }
 
+    /// Makes variants of the columns of `node`, which is at the end of the path, and casts them.
+    fn read_variants_of(
+        &self,
+        memory: &mut DecoderMemory,
+        kept: &mut KeptVariant,
+        metadata: StoredColumn<'a>,
+        node: &VariantNode<'a>,
+    ) -> (result: Result<ArrayRef, UnaryError>)
+        requires
+            0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
+            old(kept).is_valid(),
+            self.stored.metadata == Some(metadata),
+            leads_to(self.stored.node, self.stored.path@, *node, self.stored.path@.len() as int),
+        ensures
+            result matches Ok(values) ==> {
+                &&& final(kept).is_valid()
+                &&& values.values().len() == self.rows.len()
+                &&& values.column_type() == *self.column_type
+                &&& forall|i: int|
+                    0 <= i < self.rows.len() ==> #[trigger] self.value(i) == Some(values.values()[i])
+            },
+    {
+        hide(leads_to);
+        hide(stored_at);
+        hide(variant_in_row);
+        let names = read_names(memory, &mut kept.metadata, metadata, self.rows)?;
+        let (variants, _) = read_node(memory, &mut kept.nodes, 0, &names, node, self.rows)?;
+        let ghost found = variants.values();
+        let variants = if self.stored.path.is_empty() {
+            complete_documents(&mut memory.batches, &names, variants, self.rows.count())?
+        } else {
+            variants
+        };
+        let ghost completed = variants.values();
+        let values = cast_variants(variants, self.column_type)?;
+        proof {
+            assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] self.value(i) == Some(
+                values.values()[i],
+            ) by {
+                assert(is_variant_of(
+                    found[i],
+                    *node,
+                    names.values()[i],
+                    self.rows.position(i),
+                ));
+                self.node_has_the_value(*node, names.values()[i], found[i], completed[i], i);
+            }
+        }
+        Ok(values)
+    }
+
+    /// The value of a row that is `found` in the columns of `node`.
+    proof fn node_has_the_value(
+        &self,
+        node: VariantNode<'_>,
+        names: Value,
+        found: Value,
+        variant: Value,
+        i: int,
+    )
+        requires
+            leads_to(self.stored.node, self.stored.path@, node, self.stored.path@.len() as int),
+            names is Null || names is Binary,
+            self.stored.metadata matches Some(metadata) && stored_at(
+                metadata,
+                Type::Binary,
+                self.rows.position(i),
+            ) == Some(names),
+            is_variant_of(found, node, names, self.rows.position(i)),
+            variant == if self.stored.path@.len() == 0 {
+                complete_document(names, found)
+            } else {
+                found
+            },
+        ensures
+            self.value(i) == Some(
+                match variant {
+                    Value::Variant(variant) => value_of_part(
+                        Some(variant),
+                        cast_to(*self.column_type),
+                    ),
+                    _ => Value::Null,
+                },
+            ),
+    {
+        hide(stored_at);
+        if let Value::Binary(metadata) = names {
+            let path = names_in_path(self.stored.path@);
+            let position = self.rows.position(i);
+            assert(part_in_node(self.stored.node, metadata, position, path) == part_in_node(
+                node,
+                metadata,
+                position,
+                path.skip(path.len() as int),
+            ));
+        }
+    }
+
     /// Reads the values that `node` has without the binary encoding, if it is at the end of the path.
     fn read_typed_values<'b>(
         &self,
-        allocator: &mut SlabAllocator,
+        memory: &mut DecoderMemory,
         kept: &mut KeptColumn,
         node: &'b VariantNode<'_>,
         start: usize,
     ) -> (result: Result<Option<TypedColumn<'b>>, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             start <= self.stored.path@.len(),
             old(kept).is_valid(),
         ensures
@@ -230,12 +348,10 @@ impl<'a> VariantToRead<'a> {
         }
         match &node.typed_value {
             Some(TypedValue::Scalar(stored, scalar_type)) => {
-                let values = kept.read(allocator, *stored, scalar_type, self.rows)?;
+                let values = kept.read(memory, *stored, scalar_type, self.rows)?;
                 Ok(Some(TypedColumn { null_rows: NullRows::new(&values), values, scalar_type }))
             },
-            Some(TypedValue::Object(_)) => Err(
-                create_error("an object has fields that are stored apart"),
-            ),
+            Some(TypedValue::Object(_)) => Err(create_error("an object has no metadata")),
             None => Ok(None),
         }
     }
@@ -243,12 +359,13 @@ impl<'a> VariantToRead<'a> {
     /// Reads a column with binary data, if there is one.
     fn read_bytes(
         &self,
-        allocator: &mut SlabAllocator,
+        memory: &mut DecoderMemory,
         kept: &mut KeptColumn,
         stored: &Option<StoredColumn<'a>>,
     ) -> (result: Result<Option<ArrayRef>, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             old(kept).is_valid(),
         ensures
             result matches Ok(values) ==> {
@@ -257,7 +374,7 @@ impl<'a> VariantToRead<'a> {
             },
     {
         match stored {
-            Some(stored) => Ok(Some(kept.read(allocator, *stored, &Type::Binary, self.rows)?)),
+            Some(stored) => Ok(Some(kept.read(memory, *stored, &Type::Binary, self.rows)?)),
             None => Ok(None),
         }
     }
@@ -437,6 +554,7 @@ impl<'a> VariantToRead<'a> {
     ) -> (result: Result<FoundValues, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             self.has_columns(*columns),
         ensures
             result matches Ok(found) ==> self.are_found(columns.typed, found),
@@ -599,6 +717,7 @@ impl<'a> VariantToRead<'a> {
     ) -> (result: Result<ArrayRef, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             self.are_found(Some(*typed), found),
             typed.values.values().len() == self.rows.len(),
             typed.is_valid(),
@@ -612,35 +731,210 @@ impl<'a> VariantToRead<'a> {
     {
         let typed_values = cast_variants(convert_to_variants(&typed.values)?, self.column_type)?;
         let FoundValues { encoded, positions } = found;
-        let batches = vec![
-            RecordBatch::create(vec![typed_values]),
-            RecordBatch::create(vec![encoded]),
-        ];
+        let ghost all_encoded = encoded.values();
         proof {
-            let (first, second) = (batches[0], batches[1]);
-            assert(batches@ =~= seq![first] + seq![second]);
-            assert(first.column_types() =~= seq![*self.column_type]);
-            assert(second.column_types() =~= seq![*self.column_type]);
-            rows_of_two_lists(seq![first], seq![second]);
-            rows_of_one(first);
-            rows_of_one(second);
             assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] positions.values()[i]
                 < 2 * self.rows.len() by {
-                assert(self.is_at(Some(*typed), encoded.values(), positions.values()[i], i));
+                assert(self.is_at(Some(*typed), all_encoded, positions.values()[i], i));
             }
         }
-        let both = RecordBatch::concat(batches);
-        let values = both.select_rows(allocator, positions.as_slice())?.column(0).clone();
+        let values = select_from_both(allocator, typed_values, encoded, &positions)?;
         proof {
             assert forall|i: int| 0 <= i < self.rows.len() implies #[trigger] self.value(i) == Some(
                 values.values()[i],
             ) by {
-                assert(self.is_at(Some(*typed), encoded.values(), positions.values()[i], i));
-                assert(values.values()[i] == both.rows()[positions.values()[i] as int][0]);
+                assert(self.is_at(Some(*typed), all_encoded, positions.values()[i], i));
             }
         }
         Ok(values)
     }
+}
+
+/// Selects a row for each of the `positions`. The rows of `second` are counted after those of
+/// `first`.
+fn select_from_both(
+    allocator: &mut SlabAllocator,
+    first: ArrayRef,
+    second: ArrayRef,
+    positions: &SlabColumn<u32>,
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        first.column_type() == second.column_type(),
+        first.values().len() + second.values().len() <= u32::MAX,
+        0 < positions.values().len() <= MAX_NEW_ROWS,
+        forall|i: int|
+            0 <= i < positions.values().len() ==> #[trigger] positions.values()[i]
+                < first.values().len() + second.values().len(),
+    ensures
+        result matches Ok(values) ==> {
+            &&& values.column_type() == first.column_type()
+            &&& values.values().len() == positions.values().len()
+            &&& forall|i: int|
+                0 <= i < positions.values().len() ==> #[trigger] values.values()[i] == (
+                first.values() + second.values())[positions.values()[i] as int]
+        },
+{
+    let ghost (first_values, second_values) = (first.values(), second.values());
+    let batches = vec![RecordBatch::create(vec![first]), RecordBatch::create(vec![second])];
+    proof {
+        let (one, other) = (batches[0], batches[1]);
+        assert(batches@ =~= seq![one] + seq![other]);
+        assert(one.column_types() =~= other.column_types());
+        rows_of_two_lists(seq![one], seq![other]);
+        rows_of_one(one);
+        rows_of_one(other);
+    }
+    let both = RecordBatch::concat(batches);
+    let values = both.select_rows(allocator, positions.as_slice())?.column(0).clone();
+    proof {
+        assert forall|i: int| 0 <= i < positions.values().len() implies #[trigger]
+            values.values()[i] == (first_values + second_values)[positions.values()[i] as int] by {
+            assert(values.values()[i] == both.rows()[positions.values()[i] as int][0]);
+        }
+    }
+    Ok(values)
+}
+
+/// Reads the metadata of the variants.
+fn read_names(
+    memory: &mut DecoderMemory,
+    kept: &mut KeptColumn,
+    metadata: StoredColumn<'_>,
+    rows: RowsToRead<'_>,
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        0 < rows.len() <= MAX_NEW_ROWS,
+        rows.are_in_order(),
+        old(kept).is_valid(),
+    ensures
+        result matches Ok(names) ==> {
+            &&& final(kept).is_valid()
+            &&& has_names(names, rows.len())
+            &&& has_stored_values(names, metadata, Type::Binary, rows)
+        },
+{
+    match read_bytes(memory, kept, &Some(metadata), rows)? {
+        Some(names) => Ok(names),
+        None => Err(create_error("a variant has no metadata")),
+    }
+}
+
+/// What a document is that has `names`, and that is `variant` in the columns of the file.
+spec fn complete_document(names: Value, variant: Value) -> Value {
+    if variant is Null && !(names is Null) {
+        Value::Variant(VariantValue::Null)
+    } else {
+        variant
+    }
+}
+
+/// Makes a `null` of each document that has names, but no value in any column.
+fn complete_documents(
+    allocator: &mut SlabAllocator,
+    names: &ArrayRef,
+    variants: ArrayRef,
+    row_count: usize,
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        0 < row_count <= MAX_NEW_ROWS,
+        has_names(*names, row_count as nat),
+        variants.column_type() is Variant,
+        variants.values().len() == row_count,
+    ensures
+        result matches Ok(documents) ==> {
+            &&& documents.column_type() is Variant
+            &&& documents.values().len() == row_count
+            &&& forall|i: int|
+                0 <= i < row_count ==> #[trigger] documents.values()[i] == complete_document(
+                    names.values()[i],
+                    variants.values()[i],
+                )
+        },
+{
+    let without_value = NullRows::new(&variants);
+    if !without_value.contains_any() {
+        proof {
+            assert forall|i: int| 0 <= i < row_count implies !(#[trigger] variants.values()[i]
+                is Null) by {
+                assert(!without_value@[i]);
+            }
+        }
+        return Ok(variants);
+    }
+    let without_names = NullRows::new(names);
+    let mut positions = create_slab_column(allocator, row_count)?;
+    let mut are_complete = true;
+    for row in 0..row_count
+        invariant
+            row_count <= MAX_NEW_ROWS,
+            without_value@ == variants.values().map_values(|value: Value| value is Null),
+            without_names@ == names.values().map_values(|value: Value| value is Null),
+            variants.values().len() == row_count,
+            names.values().len() == row_count,
+            positions.capacity() == row_count,
+            positions.values().len() == row,
+            forall|i: int|
+                0 <= i < row ==> #[trigger] positions.values()[i] == if variants.values()[i] is Null
+                    && !(names.values()[i] is Null) {
+                    row_count + i
+                } else {
+                    i
+                },
+            are_complete ==> forall|i: int| 0 <= i < row ==> #[trigger] positions.values()[i] == i,
+    {
+        let is_missing = without_value.contains(row as u32) && !without_names.contains(row as u32);
+        if is_missing {
+            are_complete = false;
+        }
+        positions.push(
+            if is_missing {
+                (row_count + row) as u32
+            } else {
+                row as u32
+            },
+        );
+    }
+    if are_complete {
+        proof {
+            assert forall|i: int| 0 <= i < row_count implies #[trigger] variants.values()[i]
+                == complete_document(names.values()[i], variants.values()[i]) by {
+                assert(positions.values()[i] == i);
+            }
+        }
+        return Ok(variants);
+    }
+    let mut nulls = ColumnBuilder::<Bytes>::new(allocator, row_count);
+    let null: &[u8] = &[0];
+    for row in 0..row_count
+        invariant
+            null@ == seq![0u8],
+            nulls.capacity() == row_count,
+            nulls.column_type() is Binary,
+            nulls@.len() == row,
+            forall|i: int| 0 <= i < row ==> #[trigger] nulls@[i] == Value::Binary(seq![0u8]),
+    {
+        nulls.push(allocator, Some(Bytes(null)))?;
+    }
+    let nulls = create_variants(names.clone(), nulls.finish());
+    let documents = select_from_both(allocator, variants, nulls, &positions)?;
+    proof {
+        assert forall|i: int| 0 <= i < row_count implies #[trigger] documents.values()[i]
+            == complete_document(names.values()[i], variants.values()[i]) by {
+            assert(positions.values()[i] < 2 * row_count);
+            if let Value::Binary(metadata) = names.values()[i] {
+                a_zero_is_null(metadata);
+            }
+        }
+    }
+    Ok(documents)
+}
+
+/// The binary encoding of `null`.
+proof fn a_zero_is_null(metadata: Seq<u8>)
+    ensures
+        variant_of(metadata, seq![0u8]) == VariantValue::Null,
+{
+    reveal_with_fuel(variant_of, 1);
 }
 
 /// Whether the first `used` names of `path` lead from `root` to `node`, and the next one does not

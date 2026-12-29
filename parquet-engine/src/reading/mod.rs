@@ -34,6 +34,7 @@ pub use decompressor::{DecompressorFactory, Error as DecompressorError};
 pub(crate) mod decoding;
 pub use decoding::{
     ColumnDecoderError, Decoder, DecoderFactory, ScanEqualityPredicate, WorkerAllocator,
+    null_array_on_slabs,
 };
 
 mod range_cutter;

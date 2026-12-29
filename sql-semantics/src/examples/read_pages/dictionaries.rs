@@ -3,7 +3,8 @@
 
 #[cfg(verus_only)]
 use super::held_values::ValueInColumn;
-use super::page_values::{HeldValue, PageBuffer, StoredAs, ValuePlace};
+use super::open_page::open_bytes;
+use super::page_values::{HeldValue, StoredAs, ValuePlace};
 #[cfg(verus_only)]
 use super::page_values::{are_values_of, value_of_page};
 #[cfg(verus_only)]
@@ -14,7 +15,7 @@ use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
-use crate::scan::decoding::joined_buffers::join_buffers;
+use crate::scan::decoding::split_bytes::SplitBytes;
 use crate::scan::decoding::value_tables::ValueTable;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::ValueEncoding;
@@ -38,8 +39,8 @@ pub struct OpenDictionary<T: HeldValue> {
     page_buffers: Vec<Bytes>,
     physical_type: PhysicalType,
     values: ValueTable<T>,
-    /// The buffer that a column needs if one of the texts is a longer one.
-    text_buffer: Option<Bytes>,
+    /// The buffers that a column needs for the longer texts.
+    buffers: Vec<Bytes>,
 }
 
 /// How many values are read at once if they do not fit in a buffer of the ring.
@@ -71,10 +72,7 @@ impl<T: HeldValue> OpenDictionary<T> {
 
     /// The buffers that a column with the values has to start with.
     pub closed spec fn buffers(&self) -> Seq<Seq<u8>> {
-        match self.text_buffer {
-            Some(buffer) => seq![buffer_bytes(buffer)],
-            None => Seq::empty(),
-        }
+        bytes_of_buffers(self.buffers@)
     }
 
     /// Reads all values of `page`. Fails if there are less than it says.
@@ -93,36 +91,30 @@ impl<T: HeldValue> OpenDictionary<T> {
                 &&& dictionary.physical_type() == physical_type
             },
     {
-        let bytes = join_buffers(allocator, &page.buffers)?;
         let count = page.entry_count;
         let encoded = PageBytes::Plain(&page.buffers);
+        let bytes = open_bytes(allocator, &page.buffers, physical_type)?;
         let mut place = ValuePlace::new(allocator, encoded, &bytes, physical_type, count)?;
         let stored_as = StoredAs { physical_type, column_type };
         let fits_in_buffer = match count.checked_mul(size_of::<T>()) {
             Some(size) => size <= BUFFER_SIZE,
             None => false,
         };
-        let (values, is_needed) = if fits_in_buffer {
+        let mut buffers = Vec::new();
+        let values = if fits_in_buffer {
             let mut values = create_slab_column(allocator, count)?;
             proof {
                 T::can_be_any_bits();
             }
             let places = values.spare_mut(count);
-            let buffer = PageBuffer { number: 0, earlier: Ghost(Seq::empty()) };
-            let is_needed = T::read_values(&mut place, &bytes, stored_as, 0, places, buffer)?;
+            T::read_values(&mut place, &bytes, stored_as, 0, places, &mut buffers)?;
             let ghost read = places@;
             proof {
                 assert(values.values() =~= read);
             }
-            (ValueTable::InOneBuffer(values), is_needed)
+            ValueTable::InOneBuffer(values)
         } else {
-            read_many_values(allocator, &mut place, &bytes, stored_as, count)?
-        };
-        let ghost read = values.values();
-        let text_buffer = if is_needed {
-            Some(bytes)
-        } else {
-            None
+            read_many_values(allocator, &mut place, &bytes, stored_as, count, &mut buffers)?
         };
         let mut page_buffers: Vec<Bytes> = Vec::new();
         for i in 0..page.buffers.len()
@@ -137,9 +129,8 @@ impl<T: HeldValue> OpenDictionary<T> {
         }
         proof {
             have_same_bytes(page_buffers@, page.buffers@);
-            assert(Seq::<Seq<u8>>::empty().push(buffer_bytes(bytes)) =~= seq![buffer_bytes(bytes)]);
         }
-        Ok(OpenDictionary { page_buffers, physical_type, values, text_buffer })
+        Ok(OpenDictionary { page_buffers, physical_type, values, buffers })
     }
 
     /// Whether this is the dictionary `page`.
@@ -190,9 +181,16 @@ impl<T: HeldValue> OpenDictionary<T> {
         ensures
             bytes_of_buffers(buffers@) == self.buffers(),
     {
-        let mut buffers = Vec::new();
-        if let Some(buffer) = &self.text_buffer {
-            buffers.push(buffer.clone());
+        let mut buffers: Vec<Bytes> = Vec::with_capacity(self.buffers.len());
+        for i in 0..self.buffers.len()
+            invariant
+                buffers.len() == i,
+                forall|j: int|
+                    0 <= j < i ==> buffer_bytes(#[trigger] buffers[j]) == buffer_bytes(
+                        self.buffers[j],
+                    ),
+        {
+            buffers.push(self.buffers[i].clone());
         }
         proof {
             assert(bytes_of_buffers(buffers@) =~= self.buffers());
@@ -205,26 +203,23 @@ impl<T: HeldValue> OpenDictionary<T> {
 fn read_many_values<T: HeldValue>(
     allocator: &mut SlabAllocator,
     place: &mut ValuePlace,
-    bytes: &[u8],
+    bytes: &SplitBytes,
     stored_as: StoredAs<'_>,
     count: usize,
-) -> (result: Result<(ValueTable<T>, bool), UnaryError>)
+    buffers: &mut Vec<Bytes>,
+) -> (result: Result<ValueTable<T>, UnaryError>)
     requires
-        old(place).is_at(bytes@, stored_as.physical_type, 0),
+        old(place).is_at(bytes.bytes(), stored_as.physical_type, 0),
         old(place).encoding() == ValueEncoding::Plain,
         T::is_for(*stored_as.column_type),
     ensures
-        result matches Ok((values, is_needed)) ==> {
+        result matches Ok(values) ==> {
             &&& values.is_valid()
             &&& is_dictionary_of(
                 values.values(),
-                bytes@,
+                bytes.bytes(),
                 stored_as,
-                if is_needed {
-                    seq![bytes@]
-                } else {
-                    Seq::empty()
-                },
+                bytes_of_buffers(final(buffers)@),
             )
         },
 {
@@ -237,33 +232,19 @@ fn read_many_values<T: HeldValue>(
     let mut values = allocator.create_multi_slab_buffer::<T>(count, false);
     let mut read = [T::create_zero();VALUES_AT_ONCE];
     let read: &mut [T] = &mut read;
-    let buffer = PageBuffer { number: 0, earlier: Ghost(Seq::empty()) };
-    let mut is_needed = false;
     let mut done = 0;
-    let ghost no_buffers = Seq::<Seq<u8>>::empty();
-    let ghost one_buffer = seq![bytes@];
-    proof {
-        assert(no_buffers.push(bytes@) =~= one_buffer);
-        assert(no_buffers + one_buffer =~= one_buffer);
-    }
     while done < count
         invariant
             done <= count == values.values().len() <= u32::MAX,
             read.len() == VALUES_AT_ONCE,
-            place.is_at(bytes@, stored_as.physical_type, done as nat),
+            place.is_at(bytes.bytes(), stored_as.physical_type, done as nat),
             place.encoding() == ValueEncoding::Plain,
             T::is_for(*stored_as.column_type),
-            buffer.number == 0,
-            buffer.earlier@ == no_buffers,
-            no_buffers == Seq::<Seq<u8>>::empty(),
-            no_buffers.push(bytes@) == one_buffer,
-            no_buffers + one_buffer == one_buffer,
-            is_dictionary_of(values.values().take(done as int), bytes@, stored_as, one_buffer),
-            is_needed || is_dictionary_of(
+            is_dictionary_of(
                 values.values().take(done as int),
-                bytes@,
+                bytes.bytes(),
                 stored_as,
-                no_buffers,
+                bytes_of_buffers(buffers@),
             ),
         decreases count - done,
     {
@@ -274,7 +255,8 @@ fn read_many_values<T: HeldValue>(
         };
         let ghost before = values.values();
         let (next, _) = read.split_at_mut(next_count);
-        let is_buffer_needed = T::read_values(place, bytes, stored_as, done, next, buffer)?;
+        let ghost buffers_before = bytes_of_buffers(buffers@);
+        T::read_values(place, bytes, stored_as, done, next, buffers)?;
         for i in 0..next_count
             invariant
                 next.len() == next_count,
@@ -292,40 +274,31 @@ fn read_many_values<T: HeldValue>(
         }
         proof {
             let all = values.values().take(done + next_count);
-            let buffers = buffer.buffers(bytes@, is_buffer_needed);
+            let buffers = bytes_of_buffers(buffers@);
+            let more = buffers.skip(buffers_before.len() as int);
+            assert(buffers =~= buffers_before + more);
             assert forall|k: int|
                 #![trigger all[k]]
                 0 <= k < done + next_count implies {
-                let value = value_of_page(bytes@, ValueEncoding::Plain, stored_as, 0 + k);
+                let value = value_of_page(bytes.bytes(), ValueEncoding::Plain, stored_as, 0 + k);
                 &&& value is Some
-                &&& all[k].value_in(*stored_as.column_type, one_buffer) == value
-                &&& is_needed || is_buffer_needed || all[k].value_in(
-                    *stored_as.column_type,
-                    no_buffers,
-                ) == value
+                &&& all[k].value_in(*stored_as.column_type, buffers) == value
             } by {
                 if k < done {
                     assert(all[k] == before.take(done as int)[k]);
+                    all[k].stays_with_more_buffers(buffers_before, more);
                 } else {
-                    let read_value = next@[k - done];
-                    assert(all[k] == read_value);
+                    assert(all[k] == next@[k - done]);
                     assert(done + (k - done) == 0 + k);
-                    read_value.stays_with_more_buffers(no_buffers, one_buffer);
-                    assert(read_value.value_in(*stored_as.column_type, buffers) is Some);
-                    assert(read_value.value_in(*stored_as.column_type, no_buffers + one_buffer)
-                        == read_value.value_in(*stored_as.column_type, one_buffer));
                 }
             }
-        }
-        if is_buffer_needed {
-            is_needed = true;
         }
         done += next_count;
     }
     proof {
         assert(values.values().take(count as int) =~= values.values());
     }
-    Ok((ValueTable::InSeveral(values, count), is_needed))
+    Ok(ValueTable::InSeveral(values, count))
 }
 
 proof fn have_same_bytes(left: Seq<Bytes>, right: Seq<Bytes>)

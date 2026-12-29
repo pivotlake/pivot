@@ -1,6 +1,6 @@
 //! Decodes all columns of a range.
 
-use super::column_readers::KeptColumn;
+use super::column_readers::{DecoderMemory, KeptColumn};
 use super::columns::RowsToRead;
 #[cfg(verus_only)]
 use super::columns::has_stored_values;
@@ -10,8 +10,8 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
+use crate::pipeline::new_column::create_null_column;
 use crate::pipeline::operator::create_error;
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, read_types};
 #[cfg(verus_only)]
@@ -21,6 +21,7 @@ use crate::scan::stored_pages::{range_is_from_table, value_in_table};
 #[cfg(verus_only)]
 use crate::scan::table_reads::{ReadRequest, RequestedRow, is_from_table};
 use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::SchemaRef;
 use dispatch::UnaryError;
 use parquet_engine::{DecodeRange, RowSelection};
 use planner::types::Type;
@@ -60,8 +61,9 @@ pub open spec fn are_all_valid(kept: Seq<KeptParts>) -> bool {
 
 /// Reads `count` rows of `range`, from the one at `start` on. `kept` has something for each column.
 pub fn read_rows(
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     kept: &mut Vec<KeptParts>,
+    last_schema: &mut Option<SchemaRef>,
     range: &DecodeRange,
     column_types: &Vec<Type>,
     start: usize,
@@ -93,9 +95,16 @@ pub fn read_rows(
             };
             RowsToRead::From { first_row, count }
         },
-        RowSelection::Indices(positions) => RowsToRead::At(
-            slice_subrange(positions, first_row, first_row + count),
-        ),
+        RowSelection::Indices(positions) => {
+            let picked = slice_subrange(positions, first_row, first_row + count);
+            proof {
+                let requested = range.request().positions;
+                assert forall|i: int, j: int| 0 <= i < j < count implies picked[i] < picked[j] by {
+                    assert(requested[first_row + i] < requested[first_row + j]);
+                }
+            }
+            RowsToRead::At(picked)
+        },
     };
     let ghost request = range.request();
     proof {
@@ -108,6 +117,7 @@ pub fn read_rows(
             types_of(*range) == column_types@,
             0 < count <= MAX_NEW_ROWS,
             rows.len() == count,
+            rows.are_in_order(),
             kept.len() == column_types.len() == old(kept).len(),
             are_all_valid(kept@),
             forall|i: int|
@@ -118,11 +128,11 @@ pub fn read_rows(
                 0 <= c < columns.len() ==> is_column_of(*range, c, rows, #[trigger] columns[c]),
     {
         let column_type = &column_types[column];
-        let values = read_column(allocator, &mut kept[column], range, column, column_type, rows)?;
+        let values = read_column(memory, &mut kept[column], range, column, column_type, rows)?;
         columns.push(values);
     }
     let ghost read = columns@;
-    let batch = RecordBatch::create(columns);
+    let batch = RecordBatch::create_with_last_schema(columns, last_schema);
     proof {
         assert forall|c: int| 0 <= c < read.len() implies #[trigger] batch.column_types()[c]
             == column_types[c] by {
@@ -148,7 +158,7 @@ pub fn read_rows(
 
 /// Reads the values that `column` of `range` has in `rows`.
 fn read_column(
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     kept: &mut KeptParts,
     range: &DecodeRange,
     column: usize,
@@ -159,6 +169,7 @@ fn read_column(
         column < types_of(*range).len(),
         *column_type == types_of(*range)[column as int],
         0 < rows.len() <= MAX_NEW_ROWS,
+        rows.are_in_order(),
         forall|i: int|
             0 <= i < rows.len() ==> 0 <= #[trigger] rows.position(i)
                 < range.request().row_group_rows().len(),
@@ -170,10 +181,10 @@ fn read_column(
         },
 {
     if let Some(stored) = range.stored_column(column) {
-        kept.column.read(allocator, stored, column_type, rows)
+        kept.column.read(memory, stored, column_type, rows)
     } else if let Some(stored) = range.stored_variant(column) {
         let to_read = VariantToRead { stored, column_type, rows };
-        let values = to_read.read(allocator, &mut kept.variant)?;
+        let values = to_read.read(memory, &mut kept.variant)?;
         proof {
             assert forall|i: int| 0 <= i < rows.len() implies #[trigger] value_in_table(
                 *range,
@@ -184,8 +195,10 @@ fn read_column(
             }
         }
         Ok(values)
+    } else if range.is_column_absent(column) {
+        Ok(create_null_column(&mut memory.batches, column_type, rows.count()))
     } else {
-        Err(create_error("the file does not have a column"))
+        Err(create_error("a column is stored in a way that is not read here"))
     }
 }
 

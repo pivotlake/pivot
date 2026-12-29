@@ -126,6 +126,17 @@ impl DecodePlan {
         decoder.untransformed_leaf()
     }
 
+    /// The file leaves that output column `column` is read from.
+    pub fn list_file_leaves(&self, column: usize) -> impl Iterator<Item = usize> {
+        let positions = self.column_decoders[column].leaf_positions().iter();
+        positions.map(|&position| self.file_leaves[position])
+    }
+
+    /// Whether the dictionary of decoded leaf `leaf` can prune the row group.
+    pub fn has_eq_constant(&self, leaf: usize) -> bool {
+        self.eq_constants.iter().any(|&(own, _)| own == leaf)
+    }
+
     /// What output column `column` reads out of a variant, if it does.
     pub fn variant_read(&self, column: usize) -> Option<VariantRead<'_>> {
         self.column_decoders[column].variant_read()

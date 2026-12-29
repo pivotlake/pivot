@@ -7,6 +7,8 @@
 pub mod added_operators;
 pub mod aggregated_values;
 pub mod arrivals;
+pub mod differences;
+pub mod first_bytes;
 pub mod group_bags;
 pub mod join_properties;
 pub mod joined_rows;
@@ -20,3 +22,4 @@ pub mod table_rows;
 pub mod variant_paths;
 pub mod whole_columns;
 pub mod window_properties;
+pub mod word_bits;
