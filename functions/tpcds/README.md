@@ -48,6 +48,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 1.01 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `bulk_shoppers` | q34 | 0.55 s | 0.28 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.49 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.25 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
