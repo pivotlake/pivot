@@ -7,7 +7,7 @@ use super::picked_rows::pick_values;
 use super::picked_rows::row_in_block;
 use super::selected_rows::count_in_block;
 #[cfg(verus_only)]
-use super::selected_rows::positions_are_apart;
+use super::selected_rows::{positions_are_apart, rows_are_neighbors};
 #[cfg(verus_only)]
 use crate::facts::row_bags::is_ascending;
 use crate::pipeline::operator::create_error;
@@ -329,7 +329,14 @@ fn read_packed_positions<T: Copy>(
                 if !has_all_positions && !are_less(numbers, value_count) {
                     return Err(create_error("a dictionary does not have a value"));
                 }
-                find_picked_values(table, numbers, picked_here, places_here);
+                if row_count == count {
+                    table.find_values(numbers, places_here);
+                    proof {
+                        rows_are_neighbors(picked_here@, 0, count - 1);
+                    }
+                } else {
+                    find_picked_values(table, numbers, picked_here, places_here);
+                }
                 proof {
                     assert forall|i: int| 0 <= i < done + count implies table.has_value(
                         positions.at(picked[i]),
