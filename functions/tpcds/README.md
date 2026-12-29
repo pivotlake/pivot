@@ -37,6 +37,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `weekly_remote_sales_growth` | q02 | 7.98 s | 0.238 s | the same 2,513 rows in the same order; also for another year (7.98 s → 0.238 s) |
 | `weekly_store_sales_growth` | q59 | 12.16 s | 1.02 s | the same 100 rows in the same order; also for another month (12.17 s → 1.02 s) |
 | `customers_growing_online` | q74 | 7.65 s | 0.65 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
+| `customers_growing_in_catalog` | q04 | 23.4 s | 1.53 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.89 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.82 s | the same 100 rows in the same order; also for another month (3.31 s → 0.78 s) |
 | `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
@@ -130,3 +131,9 @@ Notes:
   `answer_plan/other_years.rs` proves that the sums of the other years cannot pass, so only the
   two years are read. It decodes one more decimal column for each sale than
   `customers_growing_online`, which is most of the difference between the two.
+- `customers_growing_in_catalog` is the member of the family with three kinds of sale and a
+  six-way join. Its amounts are floats: the plan casts each sale's amount to a float before it
+  halves and adds it, and a sum of floats has several right values, one for each order of the
+  additions. The function adds in its own order (consecutive sales of one customer and year
+  first), which the definition allows; on this data it returns the same rows as pivot's plan.
+  `answer_plan/possible_totals.rs` has the facts about such sums.
