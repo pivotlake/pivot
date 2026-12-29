@@ -40,7 +40,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.53 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.89 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
-| `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
+| `best_and_worst_items` | q44 | 2.23 s | 0.55 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 1.04 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.56 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
@@ -226,4 +226,9 @@ Notes:
   (the groups of shoppers first, the days last). They gain little: a third of their time is the
   kit's filter on the six million addresses and the 1.9 million groups, which evaluates the
   plan's condition row by row through `Value`s, about a hundred times what the comparison needs.
+- `best_and_worst_items` reads its sales through the selective scan with the store of the
+  argument as the one key (`store_sales.rs`; the chain with the key is made of a count over the
+  items, with the constant put in its place). It took 0.72 s with pivot's scan of all sales. The
+  filter itself is now cheap; the time is in the three sent columns, which are stored as
+  differences and decoded a page at a time, and every page has a sale of the store.
 

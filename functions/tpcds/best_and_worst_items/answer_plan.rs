@@ -1,14 +1,37 @@
 //! The chain that runs in place of the plan. The plan scans the sales four times, twice for
-//! each of its two rankings, and all four are scans of one table. So the sales are scanned and
-//! summed once on every worker, and one worker sends the items above the threshold, which both
-//! rankings read. pivot's own operators then do what is left, which is small: the two windows
-//! that rank the items, the join of the two rankings on the rank, the two joins that look up
-//! the names of the items, and the sort.
+//! each of its two rankings, and all four are scans of one table that only keep the sales of
+//! one store. So the sales of that store are scanned and summed once on every worker, and one
+//! worker sends the items above the threshold, which both rankings read. pivot's own operators
+//! then do what is left, which is small: the two windows that rank the items, the join of the
+//! two rankings on the rank, the two joins that look up the names of the items, and the sort.
 
 mod answer_rows;
 mod inner_join;
 mod key_sums;
+mod kit_bound;
+mod kit_compute;
+mod kit_expression;
+mod kit_group;
+mod kit_group_keys;
+mod kit_join;
+mod kit_join_order;
+mod kit_join_sides;
+mod kit_lost_rows;
+mod kit_pick;
+mod kit_rows;
+mod kit_scalar;
+mod kit_scan;
+mod kit_value;
 mod named_pairs;
+mod page_column_rows;
+mod page_key_chains;
+mod page_key_rows;
+mod page_prune_row_groups;
+mod page_ranges;
+mod page_requested_ranges;
+mod page_select_for_plan;
+mod page_select_requested;
+mod page_select_rows;
 mod pair_maps;
 mod profit_rows;
 mod ranked_items;
@@ -16,6 +39,7 @@ mod ranked_rows;
 mod row_lists;
 mod send_items;
 mod shared_rows;
+mod store_sales;
 mod sum_profits;
 
 use self::inner_join::{have_equal, join_on_one_column, sent_columns};
@@ -153,6 +177,7 @@ pub fn answer_plan(
         assert(tables[1].column_types() == tables[0].column_types());
         assert(pick_columns(tables[0].column_types(), scanned_positions()) =~= scanned_types());
         assert(pick_columns(tables[4].column_types(), name_positions()) =~= name_types());
+        assert(pick_columns(tables[4].column_types(), seq![0usize]) =~= seq![Type::Int32]);
     }
     // Both rankings read the same items, so the two thresholds have to be the same one. They
     // are, as the query says both in the same way. pivot's window cannot keep no rank at all.
@@ -171,6 +196,7 @@ pub fn answer_plan(
         send_items_above(
             dispatcher,
             &tables[0],
+            &tables[4],
             store,
             limit_of_lowest,
             factor_of_lowest,

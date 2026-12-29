@@ -1,8 +1,8 @@
-//! The chain for the two rankings of the query. The sales are scanned once, with an operator on
-//! every worker that sums the profits of the sales that each of the two scans of the query
-//! keeps, and one operator on one worker that adds up the sums and sends the items above the
-//! threshold. For each ranking, pivot's own window then ranks them by their average and keeps
-//! the first ranks.
+//! The chain for the two rankings of the query. The sales of the store are scanned once, with
+//! an operator on every worker that sums the profits of the sales that each of the two scans of
+//! the query keeps, and one operator on one worker that adds up the sums and sends the items
+//! above the threshold. For each ranking, pivot's own window then ranks them by their average
+//! and keeps the first ranks.
 
 use super::profit_rows::{
     a_scanned_sale_passes_as_its_sale, answers, conditions, first_and_count, is_above,
@@ -13,6 +13,7 @@ use super::ranked_rows::{
     is_at_most, rank_only, ranked_rows_end_with_a_rank, rows_within_the_limit_pass,
 };
 use super::send_items::{SendItemsFactory, are_constants, send_items_is_proved, sends_items};
+use super::store_sales::{sale_positions, scan_sales_of_store};
 use super::sum_profits::{
     Partial, SumProfitsFactory, kept_sales_in, rows_of_scan, sum_profits_is_proved, sums_profits,
 };
@@ -23,7 +24,7 @@ use dispatch::{
 };
 use parquet_engine::ParquetTable;
 use planner::types::Type;
-use sql_semantics::examples::scan_table::{a_scan_is_a_projection, rows_with_columns, scan_table};
+use sql_semantics::examples::scan_table::{a_scan_is_a_projection, rows_with_columns};
 use sql_semantics::facts::arrivals::{
     each_item_is_in_a_list, received_batches_have_types, rows_in, rows_in_order_are_all_rows,
 };
@@ -231,9 +232,11 @@ proof fn sums_are_of_all_kept_sales(
         forall|w: int|
             0 <= w < sent.len() ==> rows_of_items(#[trigger] sent[w], rows_of_scan(only_null_keys))
                 == rows_of_items(received[w], kept_sales_in(only_null_keys, store)),
-        rows_of_items(batches.flatten_alt(), rows_in()) == rows_with_columns(
-            table,
-            scanned_positions(),
+        kept_of_scanned(rows_of_items(batches.flatten_alt(), rows_in()), only_null_keys, store)
+            == kept_of_scanned(
+            rows_with_columns(table, scanned_positions()),
+            only_null_keys,
+            store,
         ),
     ensures
         rows_of_items(sent.flatten_alt(), rows_of_scan(only_null_keys)) == kept_sales(
@@ -270,16 +273,20 @@ pub open spec fn are_sums_of_both_scans(
     }
 }
 
-/// Scans the store, the item, the address and the profit of every sale once, and sums on every
-/// worker the profits of the sales that each of the two scans of the query keeps.
+/// Scans the store, the item, the address and the profit of the sales of the store once, and
+/// sums on every worker the profits of the sales that each of the two scans of the query keeps.
+/// `key_table` is a small table that the scan reads to make the row with the key of the store.
 fn sum_on_all_workers(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
+    key_table: &Arc<ParquetTable>,
     store: Option<i32>,
 ) -> (sums: BoxedChain<Partial>)
     requires
         has_readable_columns(table.column_types(), scanned_positions()),
         pick_columns(table.column_types(), scanned_positions()) == scanned_types(),
+        has_readable_columns(key_table.column_types(), seq![0usize]),
+        pick_columns(key_table.column_types(), seq![0usize]) == seq![Type::Int32],
     ensures
         sums.worker_count() == worker_count(*dispatcher),
         forall|sent: Seq<Seq<Partial>>, is_finished: bool| #[trigger]
@@ -293,9 +300,8 @@ fn sum_on_all_workers(
 {
     let ghost store_value = value_or_null(store);
     let ghost all_sales = table.rows_by_row_group();
-    let columns = vec![7, 2, 6, 22];
-    assert(columns@ =~= scanned_positions());
-    let batches = scan_table(dispatcher, table, columns);
+    assert(scanned_positions() =~= sale_positions());
+    let batches = scan_sales_of_store(dispatcher, table, key_table, store);
     let worker_count = batches.dispatcher().worker_count();
     let ghost definition = sums_profits(store_value);
     let ghost definitions = Seq::new(worker_count as nat, |w: int| definition);
@@ -455,12 +461,14 @@ pub open spec fn constants_of(store: Option<i32>, limit: i64, factor: f64) -> Ro
     seq![value_or_null(store), Value::Integer(limit as int), Value::Float(factor)]
 }
 
-/// Scans the sales of the table once, and sends from one worker each item of the store whose
+/// Scans the sales of the store once, and sends from one worker each item of the store whose
 /// average profit is above the threshold, with that average. The chain fails with `refusal`
-/// instead of finishing, if there is one.
+/// instead of finishing, if there is one. `key_table` is a small table that the scan reads to
+/// make the row with the key of the store.
 pub fn send_items_above(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
+    key_table: &Arc<ParquetTable>,
     store: Option<i32>,
     limit: i64,
     factor: f64,
@@ -469,6 +477,8 @@ pub fn send_items_above(
     requires
         has_readable_columns(table.column_types(), scanned_positions()),
         pick_columns(table.column_types(), scanned_positions()) == scanned_types(),
+        has_readable_columns(key_table.column_types(), seq![0usize]),
+        pick_columns(key_table.column_types(), seq![0usize]) == seq![Type::Int32],
     ensures
         items.worker_count() == worker_count(*dispatcher),
         sends_types(items, item_types()),
@@ -483,7 +493,7 @@ pub fn send_items_above(
     let ghost store_value = value_or_null(store);
     let ghost kept_items = kept_sales(table.rows_by_row_group(), false, store_value);
     let ghost kept_of_store = kept_sales(table.rows_by_row_group(), true, store_value);
-    let sums = sum_on_all_workers(dispatcher, table, store);
+    let sums = sum_on_all_workers(dispatcher, table, key_table, store);
     let worker_count = dispatcher.worker_count();
     let worker = dispatcher.next_worker();
     let ghost definition = sends_items(constants, refusal is None);
