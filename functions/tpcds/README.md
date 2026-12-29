@@ -60,7 +60,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `catalog_sales_by_zip` | q15 | 0.45 s | 0.12 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.12 s) |
 | `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
-| `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.11 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.12 s) |
+| `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -296,4 +296,12 @@ Notes:
   in four or more of a range is asked for, and row by row below that: a row that is asked for
   costs about 11 ns the sparse way, a row of a whole page about 3 ns. That is for a plan whose
   first filter passes most rows of the row groups that are read, as the days do.
+- The selective scan has its own reader for a page that stores differences
+  (`page_differences.rs`): a part of 256 numbers at a time into a buffer of 1 KB, unpacked and
+  added up four at a time with the NEON instructions of `sql_semantics::simd::neon`, and a part
+  none of whose rows is asked for is only added up. The first filter tests the keys of a part
+  as they are made; a sent column keeps the numbers of the asked rows. The reader of the spec
+  library writes a whole page as 64-bit numbers and costs about four times as much. A function
+  with this file builds on aarch64 only. `brand_sales_by_year_for_maker` is the first plan
+  with it (0.11 s to 0.08 s).
 

@@ -1112,11 +1112,17 @@ impl SelectorState {
     }
 }
 
+/// A column is read with the reader of whole pages when at least one row in so many of a range
+/// is read. Reading a page at single rows costs about four times as much for a row as decoding
+/// it with all the others.
+pub const DENSE_SHARE: usize = 4;
+
 /// Reads the values that `column` of `range` has in the rows at `positions`: positions in the
 /// row group, which ascend and are among the `count` rows of the range from `first` on. A
 /// column of 32-bit whole numbers or of short decimals is read from its pages as they are
-/// stored, where they are stored in a way that is read so; any other one with the reader that
-/// keeps `kept`.
+/// stored, where they are stored in a way that is read so and fewer than one row in
+/// `DENSE_SHARE` is read; any other one with the reader that keeps `kept`, which decodes whole
+/// pages.
 fn read_values_at_rows(
     allocator: &mut SlabAllocator,
     kept: &mut KeptColumn,
@@ -1150,7 +1156,7 @@ fn read_values_at_rows(
         },
 {
     let at = RowsToRead::At(positions);
-    let from_pages = if can_read_at_rows(column_type) {
+    let from_pages = if can_read_at_rows(column_type) && positions.len() < count / DENSE_SHARE {
         read_keys_at_rows(kept_keys, allocator, range, column, column_type, first, count, positions)?
     } else {
         None

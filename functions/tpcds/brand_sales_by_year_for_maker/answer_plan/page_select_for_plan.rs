@@ -53,6 +53,10 @@
 //! - This holds for columns of 32-bit integers and of decimals of at most 18 digits that the
 //!   file stores as 32-bit integers. Any other column is read by the reader of the spec
 //!   library, which first marks every row of the page that has a value.
+//! - Where one row in four or more of a range is read, the reader of the spec library reads
+//!   these columns too: it decodes the page whole, which costs less for a row than reading at
+//!   single rows. That is the case after a first filter that most rows of a row group pass,
+//!   like the days where the table is stored by the day.
 
 use super::kit_lost_rows::{has_all_but, sends_all_but};
 use super::kit_rows::sends_exactly;
