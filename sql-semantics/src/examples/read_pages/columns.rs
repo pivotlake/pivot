@@ -131,10 +131,13 @@ pub trait ColumnWriter {
             },
     ;
 
-    /// Whether `pick_rows` can find the rows of `page`.
-    fn can_pick_rows(&self, page: &OpenPage) -> bool
+    /// Whether `pick_rows` can find the rows of `page` that are at `picked` in the row group, and
+    /// takes less time for them than reading a block after the other.
+    fn can_pick_rows(&self, page: &OpenPage, picked: &[u32]) -> bool
         requires
             self.is_valid(),
+            0 < picked.len(),
+            is_ascending(picked@),
     ;
 
     /// Writes the rows of `page` that are at `picked` in the row group, without reading those

@@ -290,21 +290,24 @@ impl ValueReader {
         Ok(())
     }
 
-    /// Whether `read_picked` can find each value without reading those before it.
-    pub fn can_pick<T: HeldValue>(&self, column_type: &Type) -> bool
+    /// Whether `read_picked` can find each value without reading those before it, and takes less
+    /// time for the rows at `picked` than reading all between them.
+    pub fn can_pick<T: HeldValue>(&self, column_type: &Type, picked: &[u32]) -> bool
         requires
             T::is_for(*column_type),
+            0 < picked.len(),
+            is_ascending(picked@),
     {
         match &self.kind {
-            ReaderKind::Own(ValuePlace::SameLength) => T::can_pick(self.physical_type, column_type),
-            ReaderKind::Own(_) => false,
+            ReaderKind::Own(place) => T::can_pick(place, self.physical_type, column_type, picked),
             ReaderKind::Positions(_) | ReaderKind::NoPositions => true,
         }
     }
 
     /// Reads the values for the rows at `picked`, where the first of them has the next one, and
     /// leaves out those between them. If the page has positions, `dictionary` has the values, whose
-    /// texts are in `buffers`. Fails if `can_pick` is false.
+    /// texts are in `buffers`. The column also gets the `buffers` that it needs for other texts.
+    /// Fails if `can_pick` is false.
     pub fn read_picked<T: HeldValue>(
         &mut self,
         values: &SplitBytes,
@@ -312,7 +315,7 @@ impl ValueReader {
         dictionary: Option<&ValueTable<T>>,
         picked: &[u32],
         places: &mut [T],
-        buffers: Ghost<Seq<Seq<u8>>>,
+        buffers: &mut Vec<Bytes>,
     ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_in(values.bytes()),
@@ -326,7 +329,7 @@ impl ValueReader {
                     dictionary.values(),
                     bytes,
                     StoredAs { physical_type: old(self).physical_type(), column_type },
-                    buffers@,
+                    bytes_of_buffers(old(buffers)@),
                 )
             },
         ensures
@@ -334,6 +337,8 @@ impl ValueReader {
             final(self).encoding() == old(self).encoding(),
             final(self).physical_type() == old(self).physical_type(),
             result is Ok ==> {
+                let buffers_after = bytes_of_buffers(final(buffers)@);
+                &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
                 &&& final(self).is_in(values.bytes())
                 &&& final(self).done() == old(self).done() + (picked[picked.len() - 1] - picked[0])
                     + 1
@@ -344,7 +349,7 @@ impl ValueReader {
                     StoredAs { physical_type: old(self).physical_type(), column_type },
                     old(self).done() as int,
                     picked@,
-                    buffers@,
+                    buffers_after,
                 )
             },
     {
@@ -357,22 +362,16 @@ impl ValueReader {
         };
         let stored_as = StoredAs { physical_type: self.physical_type, column_type };
         match &mut self.kind {
-            ReaderKind::Own(ValuePlace::SameLength) => {
-                T::read_picked_values(values, stored_as, self.done, picked, places)?;
-                proof {
-                    assert(are_picked_values_of(
-                        places@,
-                        values.bytes(),
-                        ValueEncoding::Plain,
-                        stored_as,
-                        self.done as int,
-                        picked@,
-                        buffers@,
-                    ));
-                }
-            },
-            ReaderKind::Own(_) => {
-                return Err(create_error("the values of a page can only be read in their order"));
+            ReaderKind::Own(place) => {
+                T::read_picked_values(
+                    place,
+                    values,
+                    stored_as,
+                    self.done,
+                    picked,
+                    places,
+                    buffers,
+                )?;
             },
             ReaderKind::Positions(reader) => {
                 let Some(dictionary) = dictionary else {
@@ -380,6 +379,8 @@ impl ValueReader {
                 };
                 read_picked_positions(dictionary, reader, values, picked, places)?;
                 proof {
+                    let buffers = bytes_of_buffers(buffers@);
+                    keeps_buffers(buffers);
                     let all = page_positions(values.bytes());
                     let first = self.done as int;
                     let left = all.skip(first);
@@ -393,7 +394,7 @@ impl ValueReader {
                             stored_as,
                             first + (picked[i] - picked[0]),
                         );
-                        value is Some && places[i].value_in(*column_type, buffers@) == value
+                        value is Some && places[i].value_in(*column_type, buffers) == value
                     } by {
                         reveal(value_of_page);
                         let row = picked[i] - picked[0];

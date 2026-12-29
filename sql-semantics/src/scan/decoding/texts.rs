@@ -80,7 +80,7 @@ pub proof fn a_text_stays(view: u128, earlier: Seq<Seq<u8>>, buffers: Seq<Seq<u8
     a_text_stays_with_more_buffers(view, earlier, more);
 }
 
-proof fn has_buffers_of_all_before(
+pub proof fn has_buffers_of_all_before(
     buffers: Seq<Seq<u8>>,
     earlier: Seq<Seq<u8>>,
     first: Seq<Seq<u8>>,
@@ -95,7 +95,10 @@ proof fn has_buffers_of_all_before(
 }
 
 /// The number that a column has for `buffer`, or the one it gets as the next one.
-fn find_buffer_number(buffers: &Vec<Bytes>, buffer: &Bytes) -> (result: Result<u32, UnaryError>)
+pub fn find_buffer_number(buffers: &Vec<Bytes>, buffer: &Bytes) -> (result: Result<
+    u32,
+    UnaryError,
+>)
     ensures
         result matches Ok(number) ==> can_be_buffer(
             bytes_of_buffers(buffers@),
@@ -116,7 +119,7 @@ fn find_buffer_number(buffers: &Vec<Bytes>, buffer: &Bytes) -> (result: Result<u
 }
 
 /// Adds `buffer` if the column does not have it yet.
-fn add_buffer(buffers: &mut Vec<Bytes>, number: u32, buffer: &Bytes)
+pub fn add_buffer(buffers: &mut Vec<Bytes>, number: u32, buffer: &Bytes)
     requires
         can_be_buffer(
             bytes_of_buffers(old(buffers)@),
@@ -411,7 +414,7 @@ fn read_split_text(
 
 /// Creates the view of a `text` that no buffer of the column has. If it is a longer one, the column
 /// gets it as a buffer.
-fn create_view_of_buffer(text: Bytes, buffers: &mut Vec<Bytes>) -> (result: Result<
+pub fn create_view_of_buffer(text: Bytes, buffers: &mut Vec<Bytes>) -> (result: Result<
     u128,
     UnaryError,
 >)
@@ -798,13 +801,33 @@ pub fn skip_texts_after_lengths(
     if lengths.len() - first < count || count > u32::MAX as usize {
         return Err(create_error("a page has less texts than values"));
     }
-    let skipped = slice_subrange(lengths, first, first + count);
+    let len = add_lengths(lengths, first, count);
+    if len > (bytes.count_bytes()? - start) as u64 {
+        return Err(create_error("a page ends before a text does"));
+    }
+    Ok(start + len as usize)
+}
+
+/// How many bytes the `count` texts from the one at `first` on have.
+#[inline(always)]
+pub fn add_lengths(lengths: &[u64], first: usize, count: usize) -> (len: u64)
+    requires
+        first + count <= lengths.len(),
+        count <= u32::MAX,
+    ensures
+        len <= count * u32::MAX,
+        len == len_of_texts(lengths@, (first + count) as nat) - len_of_texts(
+            lengths@,
+            first as nat,
+        ),
+{
+    let added = slice_subrange(lengths, first, first + count);
     let mut len: u64 = 0;
     for i in 0..count
         invariant
-            count == skipped.len() <= u32::MAX,
+            count == added.len() <= u32::MAX,
             first + count <= lengths.len(),
-            skipped@ == lengths@.subrange(first as int, first + count),
+            added@ == lengths@.subrange(first as int, first + count),
             len <= i * u32::MAX,
             len == len_of_texts(lengths@, (first + i) as nat) - len_of_texts(
                 lengths@,
@@ -817,12 +840,9 @@ pub fn skip_texts_after_lengths(
                     i < u32::MAX,
             ;
         }
-        len += skipped[i] as u32 as u64;
+        len += added[i] as u32 as u64;
     }
-    if len > (bytes.count_bytes()? - start) as u64 {
-        return Err(create_error("a page ends before a text does"));
-    }
-    Ok(start + len as usize)
+    len
 }
 
 } // verus!

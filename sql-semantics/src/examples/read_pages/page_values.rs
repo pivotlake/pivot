@@ -32,6 +32,7 @@ use crate::scan::decoding::differences::is_converted;
 use crate::scan::decoding::differences::{DifferenceReader, read_all_numbers};
 use crate::scan::decoding::marks::append_booleans;
 use crate::scan::decoding::page_parts::find_boolean_runs;
+use crate::scan::decoding::picked_texts::{are_few_picked, pick_texts_after_lengths};
 use crate::scan::decoding::pieces::{BytesToRead, Piece};
 use crate::scan::decoding::runs::RunReader;
 #[cfg(verus_only)]
@@ -114,38 +115,59 @@ pub trait HeldValue: ValueInColumn {
             },
     ;
 
-    /// Whether `read_picked_values` can read values of this type.
-    fn can_pick(physical_type: PhysicalType, column_type: &Type) -> bool
+    /// Whether `read_picked_values` can read the values of a page that has the next one at `place`,
+    /// and takes less time for the rows at `picked` than reading all between them.
+    fn can_pick(
+        place: &ValuePlace,
+        physical_type: PhysicalType,
+        column_type: &Type,
+        picked: &[u32],
+    ) -> bool
         requires
             Self::is_for(*column_type),
+            0 < picked.len(),
+            is_ascending(picked@),
     ;
 
-    /// Reads the values for the rows at `picked`, where the first of them has the one at `first`.
-    /// Fails if a value can only be found by reading those before it.
+    /// Reads the values for the rows at `picked`, where the first of them has the one at `first`,
+    /// and leaves out those between them. The column also gets the `buffers` that it needs for
+    /// them. Fails if a value can only be found by reading those before it.
     fn read_picked_values(
+        place: &mut ValuePlace,
         values: &SplitBytes,
         stored_as: StoredAs<'_>,
         first: usize,
         picked: &[u32],
         places: &mut [Self],
+        buffers: &mut Vec<Bytes>,
     ) -> (result: Result<(), UnaryError>)
         requires
+            old(place).is_at(values.bytes(), stored_as.physical_type, first as nat),
             Self::is_for(*stored_as.column_type),
             0 < picked.len() == old(places).len(),
             is_ascending(picked@),
             first + (picked[picked.len() - 1] - picked[0]) < usize::MAX,
         ensures
             final(places).len() == old(places).len(),
-            result is Ok ==> forall|buffers: Seq<Seq<u8>>| #[trigger]
-                are_picked_values_of(
+            final(place).encoding() == old(place).encoding(),
+            result is Ok ==> {
+                let buffers_after = bytes_of_buffers(final(buffers)@);
+                &&& final(place).is_at(
+                    values.bytes(),
+                    stored_as.physical_type,
+                    (first + (picked[picked.len() - 1] - picked[0]) + 1) as nat,
+                )
+                &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
+                &&& are_picked_values_of(
                     final(places)@,
                     values.bytes(),
-                    ValueEncoding::Plain,
+                    old(place).encoding(),
                     stored_as,
                     first as int,
                     picked@,
-                    buffers,
-                ),
+                    buffers_after,
+                )
+            },
     ;
 
     /// What a row without a value has.
@@ -1379,18 +1401,31 @@ impl HeldValue for u128 {
         Ok(())
     }
 
-    fn can_pick(physical_type: PhysicalType, column_type: &Type) -> bool {
-        false
+    fn can_pick(
+        place: &ValuePlace,
+        physical_type: PhysicalType,
+        column_type: &Type,
+        picked: &[u32],
+    ) -> bool {
+        matches!(place, ValuePlace::TextsAfterLengths { .. }) && are_few_picked(picked)
     }
 
     fn read_picked_values(
+        place: &mut ValuePlace,
         values: &SplitBytes,
         stored_as: StoredAs<'_>,
         first: usize,
         picked: &[u32],
         places: &mut [u128],
+        buffers: &mut Vec<Bytes>,
     ) -> Result<(), UnaryError> {
-        Err(create_error("the texts of a page can only be read in their order"))
+        reveal(value_of_page);
+        let ValuePlace::TextsAfterLengths { lengths, next } = place else {
+            return Err(create_error("the texts of a page can only be read in their order"));
+        };
+        let lengths = lengths.as_slice();
+        *next = pick_texts_after_lengths(values, lengths, *next, picked, places, buffers, first)?;
+        Ok(())
     }
 
     fn create_zero() -> u128 {
@@ -1517,17 +1552,33 @@ macro_rules! hold_numbers {
                 read_numbers(place, values, stored_as, first, places)
             }
 
-            fn can_pick(physical_type: PhysicalType, column_type: &Type) -> bool {
-                can_pick_numbers::<$number>(physical_type, column_type)
+            fn can_pick(
+                place: &ValuePlace,
+                physical_type: PhysicalType,
+                column_type: &Type,
+                picked: &[u32],
+            ) -> bool {
+                matches!(place, ValuePlace::SameLength) && can_pick_numbers::<$number>(
+                    physical_type,
+                    column_type,
+                )
             }
 
             fn read_picked_values(
+                place: &mut ValuePlace,
                 values: &SplitBytes,
                 stored_as: StoredAs<'_>,
                 first: usize,
                 picked: &[u32],
                 places: &mut [$number],
+                buffers: &mut Vec<Bytes>,
             ) -> Result<(), UnaryError> {
+                proof {
+                    keeps_buffers(bytes_of_buffers(buffers@));
+                }
+                if !matches!(place, ValuePlace::SameLength) {
+                    return Err(create_error("numbers of a page have to be read in their order"));
+                }
                 read_picked_numbers(values, stored_as, first, picked, places)
             }
 

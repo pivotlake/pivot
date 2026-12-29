@@ -602,6 +602,10 @@ fn reads_pages_that_are_larger_than_a_buffer() {
     let texts = (0..ROW_COUNT).map(|row| format!("{row} ").repeat(row % 50));
     let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
     let (rows, types) = create_batch(vec![(Type::Utf8, texts)], true);
+    let selected = Vec::from_iter((0..ROW_COUNT as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let expected = take_record_batch(&rows, &UInt32Array::from(selected)).unwrap();
+    let columns = Projection::columns(0..types.len());
 
     for has_dictionary in [false, true] {
         for encoding in [Encoding::PLAIN, Encoding::DELTA_LENGTH_BYTE_ARRAY] {
@@ -614,6 +618,8 @@ fn reads_pages_that_are_larger_than_a_buffer() {
                     .set_compression(Compression::UNCOMPRESSED)
             });
             assert_reads_table(&dispatch, &table, &types);
+            let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+            assert_same_columns(&read.unwrap(), &expected);
         }
     }
 
