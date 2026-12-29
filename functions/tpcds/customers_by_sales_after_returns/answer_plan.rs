@@ -4,6 +4,7 @@
 
 mod kit_bound;
 mod kit_compute;
+mod kit_distinct_keys;
 mod kit_expression;
 mod kit_filter;
 mod kit_group;
@@ -11,6 +12,7 @@ mod kit_group_keys;
 mod kit_join;
 mod kit_join_order;
 mod kit_join_sides;
+mod kit_joined_keys;
 mod kit_lost_rows;
 mod kit_order;
 mod kit_pick;
@@ -20,13 +22,20 @@ mod kit_scan;
 mod kit_share;
 mod kit_value;
 mod page_column_rows;
+mod page_differences;
 mod page_key_chains;
+mod page_key_rows;
+mod page_key_tables;
+mod page_level_counts;
+mod page_levels;
 mod page_prune_row_groups;
 mod page_ranges;
 mod page_requested_ranges;
+mod page_runs;
 mod page_select_for_plan;
 mod page_select_requested;
 mod page_select_rows;
+mod page_sparse_keys;
 mod plan_parts;
 
 use self::kit_compute::compute_rows;

@@ -40,16 +40,16 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_in_catalog` | q04 | 23.4 s | 1.38 s | the same 100 rows in the same order; also for another year (22.9 s → 1.54 s) |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.76 s | the same 100 rows in the same order; also for another year (14.70 s → 0.99 s, with other work on the machine) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
-| `best_and_worst_items` | q44 | 2.23 s | 0.515 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
-| `customers_by_sales_after_returns` | q93 | 1.45 s | 1.04 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
+| `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
+| `customers_by_sales_after_returns` | q93 | 1.45 s | 0.73 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.56 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
-| `frequent_shoppers` | q73 | 0.52 s | 0.14 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 0.85 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `bulk_shoppers` | q34 | 0.55 s | 0.23 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_away_from_home` | q46 | 0.91 s | 0.33 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.22 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `big_spenders_on_a_color` | q24 | 2.52 s | 1.20 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
+| `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 0.72 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `bulk_shoppers` | q34 | 0.55 s | 0.135 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_away_from_home` | q46 | 0.91 s | 0.225 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.124 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `big_spenders_on_a_color` | q24 | 2.52 s | 0.98 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.37 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.74 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.255 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
@@ -322,4 +322,15 @@ Notes:
   them all — some 500 row groups of 21,974. An item that is never sold makes it read the whole
   column, which is what the query costs today. That the groups of the join with the sales are
   the groups of the semi join with the items seen is `repeated_rows.rs`.
+- The five plans of shoppers by ticket leave out the joins that only check a key again. The
+  selective scan promises that the days, the stores and the households each have a key once
+  (the query fails if two rows of one of them share a key), so a sale that the scan sends is
+  joined with exactly one row of each, and a join that takes no other column from that row
+  returns the sale itself (`kit_dropped_joins.rs`). Four plans have no join of the sales left;
+  `shoppers_by_coupon_and_profit` keeps the one with the stores, whose city it needs (0.85 s
+  to 0.72 s). The rest of what these plans gained is the page files: 0.14 s to 0.095 s,
+  0.23 s to 0.135 s, 0.33 s to 0.225 s, 0.22 s to 0.124 s.
+- `customers_by_sales_after_returns`, `best_and_worst_items` and `big_spenders_on_a_color` take
+  the page files with the reader of differences and nothing else: 1.04 s to 0.73 s, 0.515 s to
+  0.315 s and 1.20 s to 0.98 s.
 

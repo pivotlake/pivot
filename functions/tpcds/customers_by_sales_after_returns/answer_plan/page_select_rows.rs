@@ -9,6 +9,13 @@
 //! rows, the column of each later filter only at the rows that are left, and the columns to send
 //! only at the rows that passed every filter. NULL is not an allowed key.
 //!
+//! The column of the first filter is read from its pages as they are stored
+//! (`page_key_rows.rs`). So is a column that is read at some rows only, a later filter or a
+//! column to send, if it has 32-bit whole numbers, or decimals of at most 18 digits that the
+//! file stores as such (`page_sparse_keys.rs`). A column of another type, or one that is stored
+//! in a way that those do not read, is read with the reader of the spec library
+//! (`page_column_rows.rs`).
+//!
 //! `select_rows_after` is the chain. It sends exactly the rows of
 //! `project(filter(table, the keys are allowed), sent columns)`.
 //!
@@ -18,6 +25,10 @@
 
 use super::page_column_rows::{
     are_in_row_group, are_values_in_rows, find_rows_of_range, read_column_rows,
+};
+use super::page_key_rows::{KeptKeys, find_rows_with_allowed_keys};
+use super::page_sparse_keys::{
+    KeptSparseKeys, are_all_kept, can_read_at_rows, read_keys_at_rows,
 };
 use super::page_ranges::{
     a_row_has_the_values_of_its_position, are_ranges_of, arrived_ranges_are_ranges_of,
@@ -348,6 +359,101 @@ impl KeyFlags {
         }
         None
     }
+
+    /// The first flag at `start` or after it that is set, among those of the first `most_words`
+    /// words.
+    pub fn find_next(&self, start: usize, most_words: usize) -> (next: Option<usize>)
+        requires
+            most_words <= MOST_WORDS_WITH_KEYS,
+        ensures
+            match next {
+                Some(place) => {
+                    &&& start <= place < self@.len()
+                    &&& place < most_words * 64
+                    &&& self@[place as int]
+                    &&& forall|other: int| start <= other < place ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int|
+                    start <= other < self@.len() && other < most_words * 64 ==> !#[trigger] self@[other],
+            },
+    {
+        let word_count = if self.words.len() < most_words {
+            self.words.len()
+        } else {
+            most_words
+        };
+        let mut place = start;
+        while place / 64 < word_count
+            invariant
+                start <= place,
+                word_count <= most_words <= MOST_WORDS_WITH_KEYS,
+                word_count <= self.words.len(),
+                word_count == self.words.len() || word_count == most_words,
+                forall|other: int|
+                    start <= other < place && other < word_count * 64 ==> !#[trigger] self@[other],
+            decreases word_count * 64 - place,
+        {
+            let index = place / 64;
+            if place % 64 == 0 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place <= other < place + 64 implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                place += 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                place += 1;
+            }
+        }
+        None
+    }
+
+    /// The last flag at `start` or before it that is set.
+    pub fn find_previous(&self, start: usize) -> (previous: Option<usize>)
+        requires
+            start < self@.len(),
+        ensures
+            match previous {
+                Some(place) => {
+                    &&& place <= start
+                    &&& self@[place as int]
+                    &&& forall|other: int| place < other <= start ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int| 0 <= other <= start ==> !#[trigger] self@[other],
+            },
+    {
+        let mut place = start;
+        loop
+            invariant
+                place <= start < self@.len(),
+                forall|other: int| place < other <= start ==> !#[trigger] self@[other],
+            decreases place,
+        {
+            let index = place / 64;
+            if place % 64 == 63 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place - 63 <= other <= place implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                if place < 64 {
+                    return None;
+                }
+                place -= 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                if place == 0 {
+                    return None;
+                }
+                place -= 1;
+            }
+        }
+    }
 }
 
 /// A set of keys: those from `first_key` on whose flag is set.
@@ -428,14 +534,29 @@ impl Selection {
         self.passes_first(self.key_sets.len() as int)
     }
 
-    /// Whether `pruning` only leaves out row groups without an allowed key of the first filter.
+    /// Whether no row of a row group holds an allowed key of filter `f`.
+    pub open spec fn holds_no_key_of(self, row_group: int, f: int) -> bool {
+        let column = self.columns[self.filter_columns[f] as int] as int;
+        forall|i: int|
+            0 <= i < self.table.rows_by_row_group()[row_group].len() ==> !is_allowed_key(
+                self.key_sets[f],
+                (#[trigger] self.table.rows_by_row_group()[row_group][i])[column],
+            )
+    }
+
+    /// Whether one of the filters allows no key that a row of the row group holds: no row of
+    /// such a row group passes.
+    pub open spec fn holds_no_key_of_a_filter(self, row_group: int) -> bool {
+        exists|f: int| 0 <= f < self.key_sets.len() && #[trigger] self.holds_no_key_of(row_group, f)
+    }
+
+    /// Whether `pruning` only leaves out row groups without an allowed key of one of the
+    /// filters.
     pub open spec fn can_prune_with(self, pruning: Option<RowGroupFilter>) -> bool {
-        pruning matches Some(filter) ==> leaves_out_only_without_keys(
-            filter,
-            self.table,
-            self.columns[self.filter_columns[0] as int] as int,
-            self.key_sets[0],
-        )
+        pruning matches Some(filter) ==> forall|row_group: int|
+            0 <= row_group < self.table.rows_by_row_group().len() && #[trigger] filter.can_leave_out(
+                self.table.row_group(row_group),
+            ) ==> self.holds_no_key_of_a_filter(row_group)
     }
 
     /// The types of the columns that are sent.
@@ -451,6 +572,28 @@ impl Selection {
     /// The rows that are sent of a range.
     pub open spec fn selected_rows(self) -> spec_fn(DecodeRange) -> Rows {
         |range: DecodeRange| self.selected_of(range.requested_rows().to_multiset())
+    }
+}
+
+/// A filter of row groups that only leaves out those without a key of the first filter can be
+/// pruned with.
+pub proof fn the_first_filter_can_prune(selection: Selection, filter: RowGroupFilter)
+    requires
+        selection.is_valid(),
+        leaves_out_only_without_keys(
+            filter,
+            selection.table,
+            selection.columns[selection.filter_columns[0] as int] as int,
+            selection.key_sets[0],
+        ),
+    ensures
+        selection.can_prune_with(Some(filter)),
+{
+    assert forall|row_group: int|
+        0 <= row_group < selection.table.rows_by_row_group().len() && #[trigger] filter.can_leave_out(
+            selection.table.row_group(row_group),
+        ) implies selection.holds_no_key_of_a_filter(row_group) by {
+        assert(selection.holds_no_key_of(row_group, 0));
     }
 }
 
@@ -525,7 +668,7 @@ pub open spec fn are_keys_at(found: Seq<i32>, values: Seq<Value>, places: Seq<u3
 
 /// The most words of flags that stay in the memory next to the processor while a column is
 /// read. With more, looking up the flag of a key is what takes the time.
-const MOST_WORDS_AT_HAND: usize = 0x8000;
+pub const MOST_WORDS_AT_HAND: usize = 0x8000;
 
 /// Collects the positions of the rows whose key is allowed, and their keys, where `values` has
 /// the key of each row of a range that starts at `first` of its row group.
@@ -938,8 +1081,16 @@ pub open spec fn are_filters_of_sent(
 pub struct SelectorState {
     /// What is kept of the column of each filter for the next range.
     kept_filters: Vec<KeptColumn>,
+    /// What is kept of the column of the first filter where its pages are read as they are
+    /// stored.
+    kept_keys: KeptKeys,
+    /// What is kept of the column of each later filter where its pages are read as they are
+    /// stored.
+    kept_filter_keys: Vec<KeptSparseKeys>,
     /// What is kept of each column that is sent and is not the column of a filter.
     kept_sent: Vec<KeptColumn>,
+    /// What is kept of each such column where its pages are read as they are stored.
+    kept_sent_keys: Vec<KeptSparseKeys>,
     /// The positions in the row group of the rows that passed the filters so far.
     positions: Vec<u32>,
     /// Where the rows that passed a filter were among those that it read.
@@ -951,9 +1102,81 @@ impl SelectorState {
     pub closed spec fn is_valid(&self, selection: Selection) -> bool {
         &&& self.kept_filters.len() == selection.filter_columns.len()
         &&& are_all_valid(self.kept_filters@)
+        &&& self.kept_keys.is_valid(selection.key_sets[0])
+        &&& self.kept_filter_keys.len() == selection.filter_columns.len()
+        &&& are_all_kept(self.kept_filter_keys@)
         &&& self.kept_sent.len() == selection.sent_columns.len()
         &&& are_all_valid(self.kept_sent@)
+        &&& self.kept_sent_keys.len() == selection.sent_columns.len()
+        &&& are_all_kept(self.kept_sent_keys@)
     }
+}
+
+/// A column is read with the reader of whole pages when at least one row in so many of a range
+/// is read. Reading a page at single rows costs about four times as much for a row as decoding
+/// it with all the others.
+pub const DENSE_SHARE: usize = 4;
+
+/// Reads the values that `column` of `range` has in the rows at `positions`: positions in the
+/// row group, which ascend and are among the `count` rows of the range from `first` on. A
+/// column of 32-bit whole numbers or of short decimals is read from its pages as they are
+/// stored, where they are stored in a way that is read so and fewer than one row in
+/// `DENSE_SHARE` is read; any other one with the reader that keeps `kept`, which decodes whole
+/// pages.
+fn read_values_at_rows(
+    allocator: &mut SlabAllocator,
+    kept: &mut KeptColumn,
+    kept_keys: &mut KeptSparseKeys,
+    range: &DecodeRange,
+    column: usize,
+    column_type: &Type,
+    first: usize,
+    count: usize,
+    positions: &[u32],
+) -> (result: Result<ArrayRef, UnaryError>)
+    requires
+        old(kept).is_valid(),
+        old(kept_keys).is_valid(),
+        column < range.request().columns.len(),
+        *column_type == type_in_range(*range, column as int),
+        first + count <= range.request().row_group_rows().len(),
+        0 < count,
+        0 < positions.len() <= MAX_NEW_ROWS,
+        forall|k: int| 0 <= k < positions.len() ==> first <= #[trigger] positions[k] < first + count,
+        forall|j: int, k: int|
+            0 <= j < k < positions.len() ==> #[trigger] positions[j] < #[trigger] positions[k],
+    ensures
+        result is Ok ==> final(kept).is_valid() && final(kept_keys).is_valid(),
+        result matches Ok(values) ==> {
+            &&& values.values().len() == positions.len()
+            &&& values.column_type() == type_in_range(*range, column as int)
+            &&& forall|k: int|
+                0 <= k < positions.len() ==> value_in_table(*range, column as int, positions[k] as int)
+                    == #[trigger] values.values()[k]
+        },
+{
+    let at = RowsToRead::At(positions);
+    let from_pages = if can_read_at_rows(column_type) && positions.len() < count / DENSE_SHARE {
+        read_keys_at_rows(kept_keys, allocator, range, column, column_type, first, count, positions)?
+    } else {
+        None
+    };
+    let values = match from_pages {
+        Some(values) => values,
+        None => read_column_rows(allocator, kept, range, column, column_type, at)?,
+    };
+    proof {
+        assert(are_values_in_rows(*range, column as int, at, values));
+        assert forall|k: int| 0 <= k < positions.len() implies value_in_table(
+            *range,
+            column as int,
+            positions[k] as int,
+        ) == #[trigger] values.values()[k] by {
+            assert(at.position(k) == positions[k]);
+            assert(value_in_table(*range, column as int, at.position(k)) == values.values()[k]);
+        }
+    }
+    Ok(values)
 }
 
 /// Reads what is sent of `range`: the columns `sent_columns` of the rows that hold allowed keys
@@ -1005,7 +1228,6 @@ fn select_rows_of_range(
     if let Some(filter) = pruning {
         if !filter.keeps(range.metadata().get_metadata()) {
             proof {
-                let column = selection.filter_columns[0] as int;
                 let request = range.request();
                 let row_group = choose|row_group: int|
                     0 <= row_group < selection.table.rows_by_row_group().len() && request
@@ -1014,6 +1236,14 @@ fn select_rows_of_range(
                         row_group,
                         selection.columns,
                     );
+                assert(filter.can_leave_out(selection.table.row_group(row_group)));
+                assert(selection.holds_no_key_of_a_filter(row_group));
+                let f = choose|f: int|
+                    0 <= f < selection.key_sets.len() && #[trigger] selection.holds_no_key_of(
+                        row_group,
+                        f,
+                    );
+                let column = selection.filter_columns[f] as int;
                 assert forall|i: int| 0 <= i < rows.len() implies !(selection.passes())(
                     #[trigger] rows[i],
                 ) by {
@@ -1021,7 +1251,7 @@ fn select_rows_of_range(
                     assert(request.positions[range.first_row() + i] == first + i);
                     let table_row = selection.table.rows_by_row_group()[row_group][first + i];
                     assert(rows[i][column] == table_row[selection.columns[column] as int]);
-                    assert(!is_allowed_key(selection.key_sets[0], rows[i][column]));
+                    assert(!is_allowed_key(selection.key_sets[f], rows[i][column]));
                 }
                 no_passing_rows_select_none(rows, selection);
             }
@@ -1029,47 +1259,78 @@ fn select_rows_of_range(
         }
     }
     state.positions.clear();
-    let all = find_rows_of_range(Ghost(*range), first, count)?;
     let column = filter_columns[0];
-    let values = read_column_rows(
-        &mut state.allocator,
-        &mut state.kept_filters[0],
-        range,
-        column,
-        &column_types[column],
-        all,
-    )?;
     proof {
         assert forall|i: int| 0 <= i < count implies (selection.passes_first(1))(#[trigger] rows[i])
-            == is_allowed_key(selection.key_sets[0], values.values()[i]) && rows[i][column as int]
-            == values.values()[i] by {
+            == is_allowed_key(
+            selection.key_sets[0],
+            value_in_table(*range, column as int, first + i),
+        ) && rows[i][column as int] == value_in_table(*range, column as int, first + i) by {
             a_row_has_the_values_of_its_position(*range, i, column as int);
-            assert(all.position(i) == first + i);
         }
     }
     let ghost mut indexes = Seq::<u32>::empty();
     // The keys that the rows that are left hold, for each filter that they passed.
     let mut keys: Vec<Vec<i32>> = Vec::new();
     let mut found: Vec<i32> = Vec::new();
-    let all_found = find_allowed_rows(
-        &values,
-        count,
+    let found_in_pages = find_rows_with_allowed_keys(
+        &mut state.kept_keys,
+        &mut state.allocator,
+        range,
+        column,
         &filters[0],
         first,
+        count,
         &mut state.positions,
         &mut found,
         Ghost(selection.key_sets[0]),
         Ghost(rows),
         Ghost(selection.passes_first(1)),
-    );
-    proof {
-        indexes = all_found@;
-        assert(are_keys_of_rows(found@, rows, indexes, column as int)) by {
-            assert forall|a: int| 0 <= a < found.len() implies rows[indexes[a] as int][column as int]
-                == Value::Integer(#[trigger] found[a] as int) by {
-                assert(rows[indexes[a] as int][column as int] == values.values()[indexes[a] as int]);
+    )?;
+    match found_in_pages {
+        Some(all_found) => {
+            proof {
+                indexes = all_found@;
             }
-        }
+        },
+        None => {
+            let all = find_rows_of_range(Ghost(*range), first, count)?;
+            let values = read_column_rows(
+                &mut state.allocator,
+                &mut state.kept_filters[0],
+                range,
+                column,
+                &column_types[column],
+                all,
+            )?;
+            proof {
+                assert forall|i: int| 0 <= i < count implies rows[i][column as int]
+                    == #[trigger] values.values()[i] by {
+                    assert(all.position(i) == first + i);
+                }
+            }
+            let all_found = find_allowed_rows(
+                &values,
+                count,
+                &filters[0],
+                first,
+                &mut state.positions,
+                &mut found,
+                Ghost(selection.key_sets[0]),
+                Ghost(rows),
+                Ghost(selection.passes_first(1)),
+            );
+            proof {
+                indexes = all_found@;
+                assert forall|a: int| 0 <= a < found.len() implies rows[indexes[a] as int][column as int]
+                    == Value::Integer(#[trigger] found[a] as int) by {
+                    assert(rows[indexes[a] as int][column as int] == values.values()[indexes[a] as int]);
+                }
+            }
+        },
+    }
+    proof {
+        assert(are_keys_of_rows(found@, rows, indexes, column as int));
     }
     keys.push(found);
     let mut f: usize = 1;
@@ -1102,13 +1363,27 @@ fn select_rows_of_range(
                 assert(state.positions[k] == first + indexes[k]);
             }
         }
-        let values = read_column_rows(
+        proof {
+            assert forall|j: int, k: int| 0 <= j < k < state.positions.len() implies
+                #[trigger] state.positions[j] < #[trigger] state.positions[k] by {
+                assert(state.positions[j] == first + indexes[j]);
+                assert(state.positions[k] == first + indexes[k]);
+            }
+            assert forall|k: int| 0 <= k < state.positions.len() implies first
+                <= #[trigger] state.positions[k] < first + count by {
+                assert(state.positions[k] == first + indexes[k]);
+            }
+        }
+        let values = read_values_at_rows(
             &mut state.allocator,
             &mut state.kept_filters[f],
+            &mut state.kept_filter_keys[f],
             range,
             column,
             &column_types[column],
-            at,
+            first,
+            count,
+            state.positions.as_slice(),
         )?;
         let ghost passes_before = selection.passes_first(f as int);
         let ghost passes = selection.passes_first(f + 1);
@@ -1120,6 +1395,11 @@ fn select_rows_of_range(
                 let i = indexes[k] as int;
                 a_row_has_the_values_of_its_position(*range, i, column as int);
                 assert(at.position(k) == state.positions[k]);
+                assert(values.values()[k] == value_in_table(
+                    *range,
+                    column as int,
+                    state.positions[k] as int,
+                ));
                 assert(passes_before(rows[i]));
             }
         }
@@ -1224,6 +1504,18 @@ fn select_rows_of_range(
             are_all_valid(state.kept_filters@),
             state.kept_sent.len() == selection.sent_columns.len(),
             are_all_valid(state.kept_sent@),
+            state.kept_filter_keys.len() == selection.filter_columns.len(),
+            are_all_kept(state.kept_filter_keys@),
+            state.kept_sent_keys.len() == selection.sent_columns.len(),
+            are_all_kept(state.kept_sent_keys@),
+            0 < count,
+            first + count <= u32::MAX,
+            forall|k: int|
+                0 <= k < state.positions.len() ==> first <= #[trigger] state.positions[k] < first
+                    + count,
+            forall|j: int, k: int|
+                0 <= j < k < state.positions.len() ==> #[trigger] state.positions[j]
+                    < #[trigger] state.positions[k],
             0 < state.positions.len() <= MAX_NEW_ROWS,
             at.len() == state.positions.len(),
             forall|k: int| 0 <= k < state.positions.len() ==> #[trigger] at.position(k) == state.positions[k],
@@ -1264,14 +1556,33 @@ fn select_rows_of_range(
                 }
                 values
             },
-            None => read_column_rows(
-                &mut state.allocator,
-                &mut state.kept_sent[s],
-                range,
-                column,
-                &column_types[column],
-                at,
-            )?,
+            None => {
+                let values = read_values_at_rows(
+                    &mut state.allocator,
+                    &mut state.kept_sent[s],
+                    &mut state.kept_sent_keys[s],
+                    range,
+                    column,
+                    &column_types[column],
+                    first,
+                    count,
+                    state.positions.as_slice(),
+                )?;
+                proof {
+                    assert forall|a: int| 0 <= a < at.len() implies #[trigger] value_in_table(
+                        *range,
+                        column as int,
+                        at.position(a),
+                    ) == values.values()[a] by {
+                        assert(values.values()[a] == value_in_table(
+                            *range,
+                            column as int,
+                            state.positions[a] as int,
+                        ));
+                    }
+                }
+                values
+            },
         };
         columns.push(values);
     }
@@ -1305,7 +1616,8 @@ fn select_rows_of_range(
 /// next range of the same row group.
 pub struct RowSelector {
     filter_columns: Vec<usize>,
-    filters: Vec<AllowedKeys>,
+    /// The flags of the keys of each filter. All workers can hold the same ones.
+    filters: Arc<Vec<AllowedKeys>>,
     sent_columns: Vec<usize>,
     /// For each column that is sent, the filter of the same column, if there is one: its keys
     /// are sent as they were read for the filter.
@@ -1348,7 +1660,7 @@ impl RowSelector {
 
     /// Only a worker can create one, because it gets memory of the worker's ring.
     pub fn create(
-        filters: Vec<AllowedKeys>,
+        filters: Arc<Vec<AllowedKeys>>,
         filter_columns: Vec<usize>,
         sent_columns: Vec<usize>,
         column_types: Vec<Type>,
@@ -1367,30 +1679,41 @@ impl RowSelector {
             selector.selection() == selection@,
     {
         let mut kept_filters: Vec<KeptColumn> = Vec::new();
+        let mut kept_filter_keys: Vec<KeptSparseKeys> = Vec::new();
         for f in 0..filter_columns.len()
             invariant
                 kept_filters.len() == f,
                 are_all_valid(kept_filters@),
+                kept_filter_keys.len() == f,
+                are_all_kept(kept_filter_keys@),
         {
             kept_filters.push(KeptColumn::create());
+            kept_filter_keys.push(KeptSparseKeys::create());
         }
+        let mut kept_sent_keys: Vec<KeptSparseKeys> = Vec::new();
         let mut kept_sent: Vec<KeptColumn> = Vec::new();
         let mut sent_filters: Vec<Option<usize>> = Vec::new();
         for s in 0..sent_columns.len()
             invariant
                 kept_sent.len() == s,
                 are_all_valid(kept_sent@),
+                kept_sent_keys.len() == s,
+                are_all_kept(kept_sent_keys@),
                 sent_filters.len() == s,
                 forall|c: int|
                     0 <= c < s ==> (#[trigger] sent_filters[c] matches Some(g) ==> g
                         < filter_columns.len() && filter_columns[g as int] == sent_columns[c]),
         {
             kept_sent.push(KeptColumn::create());
+            kept_sent_keys.push(KeptSparseKeys::create());
             sent_filters.push(find_filter_of_column(&filter_columns, sent_columns[s]));
         }
         let state = SelectorState {
             kept_filters,
+            kept_keys: KeptKeys::create(),
+            kept_filter_keys,
             kept_sent,
+            kept_sent_keys,
             positions: Vec::new(),
             sources: Vec::new(),
             allocator: SlabAllocator::new(false),
@@ -1492,7 +1815,7 @@ impl SelectRows {
             operator.history() == Seq::<Taken<DecodeRange, RecordBatch>>::empty(),
     {
         let selector = RowSelector::create(
-            filters,
+            Arc::new(filters),
             filter_columns,
             sent_columns,
             column_types,
