@@ -1,7 +1,7 @@
 //! The chain that runs in place of the plan: every step of the plan, one after the other. In
 //! place of the plan's scan of all sales there is a scan that only sends the sales on a day of
-//! the month and of an item of the manager, which is all that the two joins keep. For that the
-//! days and the items are read a second time, before the sales.
+//! the month and of an item of the manager, which is all that the two joins keep. The days and
+//! the items are read once: the scan takes its keys from them, and the joins their rows.
 
 mod kit_bound;
 mod kit_expression;
@@ -16,6 +16,7 @@ mod kit_pick;
 mod kit_rows;
 mod kit_scalar;
 mod kit_scan;
+mod kit_share;
 mod kit_value;
 mod page_column_rows;
 mod page_key_chains;
@@ -37,6 +38,7 @@ use self::kit_order::{sort_and_limit_rows, sort_keys};
 use self::kit_pick::pick_columns_of;
 use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
 use self::kit_scan::scan_rows;
+use self::kit_share::{run_with_source, share_rows};
 use self::kit_value::{read_count_constant, read_int32_constant};
 use self::page_key_chains::{are_equal, is_equal_to_a_key};
 use self::page_select_for_plan::{
@@ -298,18 +300,31 @@ pub fn answer_plan(
     let row_count = read_count_constant(constants, 3);
     let offset = read_count_constant(constants, 4);
 
-    // The items of the manager and the days of the month: once for the joins, and once for the
-    // scan of the sales, which only sends the sales that have a key of both.
+    // The items of the manager and the days of the month. Each is read once and has two
+    // readers: one for its join, and one for the scan of the sales, which only sends the sales
+    // that have a key of both.
     let item_types = vec![Type::Int32, Type::Utf8, Type::Int32];
     let day_types = vec![Type::Int32, Type::Int32];
     assert(item_types@ =~= types_of_items());
     assert(day_types@ =~= types_of_days());
-    let items = read_items_of_manager(dispatcher, constants, tables);
-    let days = read_days_of_month(dispatcher, constants, tables);
-    let item_keys = read_items_of_manager(dispatcher, constants, tables);
-    let day_keys = read_days_of_month(dispatcher, constants, tables);
     let ghost item_rows = items_of_manager(all_tables, given);
     let ghost day_rows = days_of_month(all_tables, given);
+    let all_items = read_items_of_manager(dispatcher, constants, tables);
+    let (mut item_readers, shared_items) = share_rows(all_items, 2);
+    let ghost both_item_readers = item_readers@;
+    let item_keys = item_readers.pop().unwrap();
+    let items = item_readers.pop().unwrap();
+    assert(item_keys == both_item_readers[1] && items == both_item_readers[0]);
+    assert(sends_exactly(items, item_rows, types_of_items()));
+    assert(sends_exactly(item_keys, item_rows, types_of_items()));
+    let all_days = read_days_of_month(dispatcher, constants, tables);
+    let (mut day_readers, shared_days) = share_rows(all_days, 2);
+    let ghost both_day_readers = day_readers@;
+    let day_keys = day_readers.pop().unwrap();
+    let days = day_readers.pop().unwrap();
+    assert(day_keys == both_day_readers[1] && days == both_day_readers[0]);
+    assert(sends_exactly(days, day_rows, types_of_days()));
+    assert(sends_exactly(day_keys, day_rows, types_of_days()));
 
     // The sales. The days come first of the two filters: the sales are stored by their day, so
     // the row groups of other months are left out as a whole.
@@ -475,7 +490,10 @@ pub fn answer_plan(
     let sorted = sort_and_limit_rows(brands, order, row_count, offset, Ghost(brand_types));
     let ghost answers = limit(sort(brand_rows, by_year_sum_and_brand()), given[3], given[4]);
     assert(sends_in_order(sorted, answers, brand_types));
-    return_in_order(sorted, Ghost(answers), Ghost(brand_types))
+    // The whole plan runs with the items and the days that its readers take their rows from.
+    let with_days = run_with_source(shared_days, sorted);
+    let whole = run_with_source(shared_items, with_days);
+    return_in_order(whole, Ghost(answers), Ghost(brand_types))
 }
 
 } // verus!

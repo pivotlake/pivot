@@ -4,8 +4,13 @@
 //!
 //! `select_rows_with_keys` takes the columns to read, as `kit_scan::scan_rows` does, and for
 //! each filter a chain with the keys and the column that has to hold one of them. The chains
-//! are run to their end before the table is read, so a function builds each of them a second
-//! time for this, next to the one that the join takes.
+//! are run to their end before the table is read.
+//!
+//! The join after the scan needs the rows of such a chain too. So that they are read once:
+//! - share the chain: `kit_share::share_rows(chain, 2)` returns two readers of it,
+//! - give one reader to the scan as the chain with the keys, and the other one to the join,
+//! - put `kit_share::run_with_source` around the end of the whole plan, once for each chain
+//!   that is shared. The scan and the join both have to be a part of what it is given.
 //!
 //! The scan sends all columns that it reads, also those of the filters. What it promises is
 //! said against the plan's scan of the same columns: only rows are missing in which a filter
