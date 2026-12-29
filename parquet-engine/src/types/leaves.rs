@@ -460,9 +460,10 @@ pub(crate) fn first_child_records_object_presence(field: &Field, first_in_object
 /// file source for every descendant that remains.
 ///
 /// `records_object_presence` marks the leaf (or the wrapper leading to it)
-/// whose definition levels record an enclosing shredded object's presence.
-/// That leaf is kept even when all its values are null, because an object none
-/// of whose fields is present is an empty object, not a missing one.
+/// that has to record an enclosing shredded object's presence. That leaf is
+/// kept even when all its values are null, because an object none of whose
+/// fields is present is an empty object, not a missing one. An object is only
+/// given such a leaf when no leaf that stays for its values records the same.
 fn prune_null_leaves(
     field: &FieldRef,
     first_leaf: usize,
@@ -482,8 +483,35 @@ fn prune_null_leaves(
         return Some(field.clone());
     };
 
-    let first_child_records_presence =
+    let mut first_child_records_presence =
         first_child_records_object_presence(field, records_object_presence);
+    if first_child_records_presence && field.is_nullable() {
+        // `field` is a shredded object. Every optional leaf sitting directly
+        // in one of its required field pairs carries the object's presence in
+        // its definition levels, and the decoder reads it from the first leaf
+        // left in the object. When that first leaf is one that stays for its
+        // own values, the first field's leaf need not be kept for presence.
+        let mut pair_first_leaf = first_leaf;
+        'pairs: for pair in children {
+            let DataType::Struct(pair_children) = pair.data_type() else {
+                break;
+            };
+            if pair.is_nullable() {
+                break;
+            }
+            for (offset, pair_child) in pair_children.iter().enumerate() {
+                if matches!(pair_child.data_type(), DataType::Struct(_)) {
+                    break 'pairs;
+                }
+                let leaf = pair_first_leaf + offset;
+                if !leaf_is_semantically_null(pair_child, leaf, metadata, value_leaves) {
+                    first_child_records_presence = !pair_child.is_nullable();
+                    break 'pairs;
+                }
+            }
+            pair_first_leaf += leaf_count(pair);
+        }
+    }
     let mut pruned_children = Vec::with_capacity(children.len());
     let mut child_first_leaf = first_leaf;
     for (index, child) in children.iter().enumerate() {

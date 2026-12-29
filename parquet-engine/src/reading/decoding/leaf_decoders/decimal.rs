@@ -386,6 +386,14 @@ impl<T: DecimalCarrier, S: DecimalStorage> DecimalLeafDecoder<T, S> {
 }
 
 impl<T: DecimalCarrier, S: DecimalStorage> LeafDecoder for DecimalLeafDecoder<T, S> {
+    fn track_parent_validity(&mut self) {
+        self.inner.track_parent_validity();
+    }
+
+    fn parent_validity(&self) -> Option<&arrow_buffer::NullBuffer> {
+        self.inner.parent_validity()
+    }
+
     fn available(&self) -> usize {
         self.inner.available()
     }

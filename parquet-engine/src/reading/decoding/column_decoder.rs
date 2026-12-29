@@ -243,8 +243,9 @@ impl ColumnDecoder {
     }
 
     /// A shredded object can be present even when every child is absent.
-    /// Its first field's optional value sits under a required pair, so the
-    /// level immediately below the leaf tells us whether the object exists.
+    /// The first leaf read for it is an optional leaf under a required field
+    /// pair, so the level immediately below the leaf tells us whether the
+    /// object exists.
     pub(super) fn track_object_validity(&self, decoders: &mut [Box<dyn LeafDecoder>]) {
         if !crate::is_variant_field(&self.pre_transform_field) {
             return;

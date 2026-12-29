@@ -445,6 +445,14 @@ fn attach_timestamp_timezone(
 }
 
 impl LeafDecoder for TimestampMicrosecondLeafDecoder {
+    fn track_parent_validity(&mut self) {
+        self.inner.track_parent_validity();
+    }
+
+    fn parent_validity(&self) -> Option<&arrow_buffer::NullBuffer> {
+        self.inner.parent_validity()
+    }
+
     fn available(&self) -> usize {
         self.inner.available()
     }
