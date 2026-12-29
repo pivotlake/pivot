@@ -58,6 +58,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.36 s | the same row; also for other arguments (0.51 s → 0.33 s) |
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.35 s | the same row; also for other arguments |
 | `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |
+| `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -243,4 +244,14 @@ Notes:
   for each worker. They sent one for each batch of customers, and pivot's ORDER BY with a limit
   copies the buffers of everything it has merged for every batch it is given: that was 8% to 16%
   of a call (0.65 s, 0.89 s and 1.53 s before).
+- `items_sold_again_next_year` is a plan on the kit over 19 scans. The items of the six colors in
+  the price band are found first (some 200 of 300,000), and the catalog sales, the catalog returns
+  and the store returns are read with the selective scan by them. The store sales are read by
+  the items and then by the days of the two years, which leaves out three row groups in five: the
+  plan filters the two years only after its big GROUP BY, and the proof carries the year from the
+  day's join through fourteen joins and the GROUP BY to that filter (`lost_by_column.rs`,
+  `group_lost_rows.rs`). The time is of calls in a row: the function needs three calls to have
+  its row groups in memory where the query needs two (3.8 s, 1.2 s, 0.92 s, 0.91 s against 2.4 s,
+  1.45 s, 1.37 s, 1.34 s). What is left is reading: every row group of the four tables has rows
+  of a wanted item, so all of them are fetched and their item columns decoded.
 
