@@ -4,6 +4,9 @@
 //!
 //! A tail uses this when the plan has the large input first: pivot's join keeps the rows of its
 //! second input in memory.
+//!
+//! `second_rows_are_joined_one_by_one` reads a join one row of its second input at a time, as
+//! `kit_join_order::rows_are_joined_one_by_one` does for the first.
 
 use super::kit_join::{
     can_be_keys, columns_are_kept, equal_columns, join_on_equal_columns, joined_columns,
@@ -120,6 +123,79 @@ proof fn pairs_are_made_in_either_order(
             create_with(create, row),
         );
     }
+}
+
+/// What a join returns for one row of the first input and `other`, a row of the second.
+pub open spec fn match_before(conditions: Seq<Expression>, outputs: Seq<Expression>, other: Row) -> spec_fn(
+    Row,
+) -> Rows {
+    |row: Row| select_row(conditions, outputs, row + other)
+}
+
+/// What a join returns for all of `rows`, the first input, and one row of the second.
+pub open spec fn matches_before(rows: Rows, conditions: Seq<Expression>, outputs: Seq<Expression>) -> spec_fn(
+    Row,
+) -> Rows {
+    |other: Row| for_each_row(rows, match_before(conditions, outputs, other))
+}
+
+/// A join returns, for each row of its second input, what it returns for each row of the first
+/// input and that row.
+pub proof fn second_rows_are_joined_one_by_one(
+    first: Rows,
+    second: Rows,
+    conditions: Seq<Expression>,
+    outputs: Seq<Expression>,
+)
+    ensures
+        project(filter(product(first, second), conditions), outputs) == for_each_row(
+            second,
+            matches_before(first, conditions, outputs),
+        ),
+{
+    let create = |row: Row, other: Row| select_row(conditions, outputs, row + other);
+    rows_are_joined_one_by_one(first, second, conditions, outputs);
+    pairs_are_made_in_either_order(first, second, create);
+    assert forall|row: Row| first.count(row) > 0 implies #[trigger] matches_of(
+        second,
+        conditions,
+        outputs,
+    )(row) == create_with_each(second, create)(row) by {
+        assert forall|other: Row| second.count(other) > 0 implies #[trigger] match_of(
+            conditions,
+            outputs,
+            row,
+        )(other) == create_with(create, row)(other) by {}
+        for_each_row_creates_the_same(
+            second,
+            match_of(conditions, outputs, row),
+            create_with(create, row),
+        );
+    }
+    for_each_row_creates_the_same(
+        first,
+        matches_of(second, conditions, outputs),
+        create_with_each(second, create),
+    );
+    assert forall|other: Row| second.count(other) > 0 implies #[trigger] create_before_each(
+        first,
+        create,
+    )(other) == matches_before(first, conditions, outputs)(other) by {
+        assert forall|row: Row| first.count(row) > 0 implies #[trigger] create_before(
+            create,
+            other,
+        )(row) == match_before(conditions, outputs, other)(row) by {}
+        for_each_row_creates_the_same(
+            first,
+            create_before(create, other),
+            match_before(conditions, outputs, other),
+        );
+    }
+    for_each_row_creates_the_same(
+        second,
+        create_before_each(first, create),
+        matches_before(first, conditions, outputs),
+    );
 }
 
 /// Projecting created rows is creating the projected rows.

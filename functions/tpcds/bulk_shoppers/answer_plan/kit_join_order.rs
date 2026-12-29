@@ -5,6 +5,11 @@
 //! A tail uses this when the order of the plan pairs up many rows before a later join drops most
 //! of them: it runs the joins in the other order, and proves with
 //! `joins_can_be_regrouped` that the rows are those of the plan.
+//!
+//! The lemmas under it read a join one row at a time, and a proof of a plan can use them
+//! directly: a join returns, for each row of its first input, what it makes of that row
+//! (`rows_are_joined_one_by_one`), and `for_each_row_of_created`, `for_each_row_creates_the_same`
+//! and `for_each_kept_row` say what several joins, or a join of filtered rows, make of each row.
 
 use sql_semantics::facts::properties::{for_each_row_adds_a_row, project_adds_a_row};
 use sql_semantics::sql::expression::Expression;
@@ -126,6 +131,76 @@ pub proof fn for_each_row_of_one(row: Row, create: spec_fn(Row) -> Rows)
     for_each_row_adds_a_row(nothing, create, row);
     assert(nothing.insert(row) =~= Multiset::singleton(row));
     assert(for_each_row(nothing, create).add(create(row)) =~= create(row));
+}
+
+/// What `create` makes of a row that `is_kept` holds for, and nothing for another row.
+pub open spec fn create_for_kept(is_kept: spec_fn(Row) -> bool, create: spec_fn(Row) -> Rows) -> spec_fn(
+    Row,
+) -> Rows {
+    |row: Row|
+        if is_kept(row) {
+            create(row)
+        } else {
+            Multiset::empty()
+        }
+}
+
+/// The rows created for the rows that are kept are those created for every row, if nothing is
+/// created for a row that is not kept.
+pub proof fn for_each_kept_row(
+    input: Rows,
+    is_kept: spec_fn(Row) -> bool,
+    create: spec_fn(Row) -> Rows,
+)
+    ensures
+        for_each_row(input.filter(is_kept), create) == for_each_row(
+            input,
+            create_for_kept(is_kept, create),
+        ),
+    decreases input.len(),
+{
+    let nothing = Multiset::<Row>::empty();
+    if input.len() == 0 {
+        assert(input.filter(is_kept) =~= nothing);
+    } else {
+        let row = input.choose();
+        let rest = input.remove(row);
+        for_each_kept_row(rest, is_kept, create);
+        assert(input =~= rest.insert(row));
+        let kept_of_rest = rest.filter(is_kept);
+        if is_kept(row) {
+            assert(input.filter(is_kept) =~= kept_of_rest.insert(row));
+            for_each_row_adds_a_row(kept_of_rest, create, row);
+        } else {
+            assert(input.filter(is_kept) =~= kept_of_rest);
+            assert(for_each_row(kept_of_rest, create).add(nothing) =~= for_each_row(
+                kept_of_rest,
+                create,
+            ));
+        }
+    }
+}
+
+/// The values of `expressions` on one row.
+pub open spec fn read_row(expressions: Seq<Expression>) -> spec_fn(Row) -> Rows {
+    |row: Row| Multiset::singleton(evaluate_each(expressions, row))
+}
+
+/// A projection returns, for each row of the input, the values of the expressions on it.
+pub proof fn rows_are_projected_one_by_one(input: Rows, expressions: Seq<Expression>)
+    ensures
+        project(input, expressions) == for_each_row(input, read_row(expressions)),
+    decreases input.len(),
+{
+    if input.len() > 0 {
+        let row = input.choose();
+        let rest = input.remove(row);
+        rows_are_projected_one_by_one(rest, expressions);
+        let read = evaluate_each(expressions, row);
+        assert(project(rest, expressions).insert(read) =~= project(rest, expressions).add(
+            Multiset::singleton(read),
+        ));
+    }
 }
 
 /// Two functions that create the same rows for each row of the input create the same rows for

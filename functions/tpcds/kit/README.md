@@ -50,21 +50,22 @@ Three more facts are for chains that do not send the same rows every time, and f
 | `kit_conditions.rs` | `compile_conditions(conditions, types)`; `ColumnCondition` with `check` and `is_true_on` | no node: conditions that only compare a column with a constant of the column's type (whole numbers of up to 64 bits, dates, decimals of the column's scale, text), and `AND` and `OR` of such, in a form that `keep_rows` checks on a row in the column's own type, without `ExecExpression::evaluate`. A plan does not call it: `keep_rows` does, and evaluates the expressions as they are if one of them has no such form | `pipeline::bytes::are_same_bytes` |
 | `kit_compute.rs` | `compute_rows(chain, outputs, types, result_types)` | `project` / `project_in_order` of any expressions; keeps the order. An output that is only a column is handed on as it is, whatever its type | `pipeline::map::project`, `ColumnBuilder` |
 | `kit_join.rs` | `join_on_equal_columns(probe, build, types, keys, outputs)`; `keys_are_compared`, `columns_are_kept`, `one_key_matches`, `two_keys_match` | `project(filter(product(probe, build), equal_columns(..)), joined_columns(..))`; what its conditions and outputs are on a row of each input | `pipeline::join::join`, inner |
-| `kit_join_sides.rs` | `join_keeping_first(first, second, types, keys, outputs)`; `swapped_join_returns_the_same`, `sides_of_join_can_be_swapped` | the same node as `join_on_equal_columns(first, second, ..)`, but the first input is the one kept in memory; a join returns the rows of the join with swapped sides, once its columns are put back in order | `join_on_equal_columns`, `pick_columns_of` |
+| `kit_join_sides.rs` | `join_keeping_first(first, second, types, keys, outputs)`; `swapped_join_returns_the_same`, `sides_of_join_can_be_swapped`, `second_rows_are_joined_one_by_one` | the same node as `join_on_equal_columns(first, second, ..)`, but the first input is the one kept in memory; a join returns the rows of the join with swapped sides, once its columns are put back in order; a join read one row of its second input at a time | `join_on_equal_columns`, `pick_columns_of` |
 | `kit_join_ranges.rs` | `join_on_compared_columns(chain, others, types, (key, compare, other_key), outputs)` | `project(filter(product(chain, others), compared_columns(..)), joined_columns(..))`: the one condition says that a column of the first is less or greater than a column of the second. A sub-query with one row that every row is compared with is such a node | `pipeline::join::range_join` |
 | `kit_join_kinds.rs` | `keep_rows_with_match`, `keep_rows_without_match`, `left_join_on_equal_columns` | `project(semi_join(rows, others, equal_columns(..)), read_columns(output))`, the same with `anti_join`, and `project(left_join(rows, others, equal_columns(..), n), joined_columns(..))` | `pipeline::join::join` with `ProbeSemi`, `ProbeAnti`, `ProbeOuter` |
 | `kit_lost_rows.rs` | `has_all_but`, `sends_all_but`; `join_loses_no_other_rows`, `join_with_lost_loses_no_other_rows`, `join_misses_no_row`, `join_with_lost_misses_no_row`, `filter_loses_no_other_rows`, `projection_loses_no_other_rows`, `all_rows_are_sent`, `rows_never_lost_are_sent`, `more_rows_can_be_lost` | lemmas only: a chain that left out rows which a later join drops still gives the rows of the plan | the per-run facts of `kit_rows` |
 | `kit_joined_keys.rs` | `has_equal_columns`, `projected_row_has_all_columns`, `first_of_pair_has_a_key`, `second_of_pair_has_a_key` | lemmas only, for the premises of `kit_lost_rows` after the selective scan (`page_select_for_plan.rs`): a pair of rows that passes `column = key column` has, in that column, a key of the other input (`is_equal_to_a_key`); a row of a projection has one value for each expression | `page_key_chains::is_equal_to_a_key` |
 | `kit_join_conditions.rs` | `other_conditions_can_come_after` | lemma only: `join_on_equal_columns` with the outputs of the plan and then `keep_rows` with the other conditions, written for the kept columns, is the plan's join with all its conditions | the definitions of `filter` and `project` |
-| `kit_distinct_keys.rs` | `has_each_key_once`, `rows_with_a_key`; `join_with_distinct_keys_reads_the_rows`, `rows_with_a_key_can_be_projected_later`, `scanned_numbers_are_numbers` | lemmas only: a join on `column = key` with rows that have each key once, which takes nothing else from them, returns the rows that have a key, each once, with the key read from the row itself. No step shows `has_each_key_once` of a chain yet | `kit_join_order`, `page_key_chains` |
+| `kit_distinct_keys.rs` | `has_each_key_once`, `rows_with_a_key`; `join_with_distinct_keys_reads_the_rows`, `one_row_is_joined_with_its_key`, `rows_with_a_key_can_be_projected_later`, `scanned_numbers_are_numbers` | lemmas only: a join on `column = key` with rows that have each key once, which takes nothing else from them, returns the rows that have a key, each once, with the key read from the row itself; the same for one row and all the keys. `select_rows_with_distinct_keys` shows `has_each_key_once` of a chain (see "Reading pages") | `kit_join_order`, `page_key_chains` |
+| `kit_dropped_joins.rs` | `first_key_join_reads_columns`, `next_key_join_reads_columns`, `rows_with_three_keys`; `join_of_read_rows_with_distinct_keys` | lemmas only: a plan's joins of a big table with chains of keys, one after the other, each of which takes nothing but the key, return columns of the rows that have a key of every chain, which is what a scan with distinct keys sends; so the plan needs none of these joins | `kit_distinct_keys`, `kit_join`, `kit_join_order`, `page_select_for_plan` |
 | `kit_bound.rs` | `count_rows_up_to(chain, most, checked, types)` | no node: the rows as they are, but the query fails if a worker gets more than `most` rows, or a decimal of 18 digits or more in the columns `checked` | a `Unary` operator of its own |
-| `kit_group.rs` | `group_rows(chain, keys, functions, types)`, `distinct_rows(chain, keys, types)`, `aggregate_all_rows(chain, functions, types)` with `GroupFunction::{CountStar, Count, Sum, Min, Max}` of a column | `aggregate(rows, read_columns(keys), functions)`, with keys and functions, with keys only (a `DISTINCT`), and without keys (one row) | `group_by_aggregate` with `RowKeyExtractor`, `aggregate` |
+| `kit_group.rs` | `group_rows(chain, keys, functions, types)`, `distinct_rows(chain, keys, types)`, `aggregate_all_rows(chain, functions, types)` with `GroupFunction::{CountStar, Count, Sum, Min, Max}` of a column | `aggregate(rows, read_columns(keys), functions)`, with keys and functions, with keys only (a `DISTINCT`), and without keys (one row) | `group_by_aggregate` with `RowKeyExtractor`, `aggregate`. `group_rows` keeps for each group only what counts and sums need (`Dynamic<i128, true, u8>`) if no function is a `Min` or a `Max`, which is less to do for each row |
 | `kit_group_keys.rs` | `can_be_group_keys`, `return_keys_with_their_types` | no node: the step inside `group_rows` and `distinct_rows` that reads the days and booleans among the keys again, which pivot's `GROUP BY` returns as numbers | `Batch::reinterpret_column` |
 | `kit_group_columns.rs` | `aggregate_reads_computed_columns`, `aggregate_reads_projection`, `distinct_is_an_aggregate` | lemmas only: an aggregate whose keys and arguments are expressions is `group_rows` after a `compute_rows` of these expressions; `distinct(rows)` is `distinct_rows` over all columns | the definition of `aggregate` |
 | `kit_call.rs` | `call_function(chain, function, arguments, types)`; `picked_columns_have_the_call` | `project(rows, columns_and_call(..))`: every column, and then what one of pivot's functions returns for the columns `arguments`; with a `pick_columns_of` after it, a projection that has the call among its expressions (`columns_with_call`) | `Batch::call_function`, a `Unary` operator of its own |
 | `kit_fail.rs` | `fail_plan(dispatcher, message)` | no node: the chain to return when a plan cannot be made. It fails when it runs, so nothing has to be shown about its answer | `no_op`, a `Unary` operator of its own |
 | `kit_union.rs` | `unite_rows(first, second, types)` | `union_all(first, second)` | `RecordBatchOperatorSpec::union_all` |
-| `kit_join_order.rs` | `joins_can_be_regrouped`, `projected_rows_have_all_columns` | `(first JOIN second) JOIN third` returns the rows of `first JOIN (second JOIN third)` if both return the same for every three rows | the definitions of `product`, `filter`, `project` |
+| `kit_join_order.rs` | `joins_can_be_regrouped`, `projected_rows_have_all_columns`; `rows_are_joined_one_by_one`, `for_each_row_of_created`, `for_each_row_creates_the_same`, `for_each_kept_row` | `(first JOIN second) JOIN third` returns the rows of `first JOIN (second JOIN third)` if both return the same for every three rows; a join, several joins and a join of filtered rows read one row at a time | the definitions of `product`, `filter`, `project` |
 | `kit_order.rs` | `sort_rows`, `sort_and_limit_rows` | `sort(rows, keys)`, `limit(sort(rows, keys), count, offset)` | `order_by`, `order_by_limit_offset` |
 | `kit_share.rs` | `share_rows(source, reader_count)`, `run_with_source(shared, chain)` | a part of the plan that is read more than once | `share_batches`, `SharedBatches::run_with` |
 | `kit_value.rs` | `ExecValue`, `ReadColumn`, `WriteColumn`, `read_int32_constant`, `read_int64_constant`, `read_count_constant` (for `LIMIT` and `OFFSET`) | the values of SQL at run time, read from and written to columns | `Column::read`, `ColumnBuilder` |
@@ -233,19 +234,60 @@ below it.
 | file | what it is |
 |---|---|
 | `page_select_for_plan.rs` | the step of a plan: chains with keys in, `sends_all_but` out |
-| `page_key_chains.rs` | the chains with the keys: one chain of all of them, the flags of each filter, `ends_after` |
+| `page_key_chains.rs` | the chains with the keys: one chain of all of them, the flags of one chain's keys, `ends_after` |
+| `page_key_tables.rs` | the operator that makes the flags of all filters once, on one worker, for all workers of the scan; it also checks that a chain has each key once where the plan asks for that |
 | `page_select_requested.rs`, `page_requested_ranges.rs` | the operator that asks for row groups, also late, and reads their ranges |
-| `page_prune_row_groups.rs` | leaves out row groups by the smallest and largest key of any filter |
+| `page_prune_row_groups.rs` | leaves out row groups by the smallest and largest key of any filter, and by the wide gaps between its keys |
 | `page_select_rows.rs` | `RowSelector`: the filters and the sent columns of one range, and the chain `select_rows_after` for a function without the kit |
 | `page_ranges.rs` | what a range of rows is in the table |
 | `page_key_rows.rs` | reader of the first filter: flags for each entry of a dictionary, one look at a run |
 | `page_sparse_keys.rs` | reader of a later filter or a sent column at some rows: 32-bit integers, and decimals of at most 18 digits stored as such |
 | `page_levels.rs`, `page_level_counts.rs`, `page_runs.rs` | under `page_sparse_keys.rs`: levels counted a run at a time |
+| `page_differences.rs` | under `page_key_rows.rs` and `page_sparse_keys.rs`: a page that stores differences, read a part (256 numbers) at a time in 32 bits; a part without a row that is read is only added up. It needs `sql_semantics::simd::neon`; a function with this file builds on aarch64 only |
 | `page_column_rows.rs` | the reader of the spec library, for every other column |
 | `page_columns.rs`, `page_cursor.rs`, `page_positions.rs` | an earlier reader of whole columns with cursors; only `weekly_store_sales_by_pages` uses it, and it is not for new functions |
 
 A function that uses `page_select_for_plan.rs` copies every file of the table but the last
-row, and has a `mod` line for each.
+row, and has a `mod` line for each. They need `kit_lost_rows.rs`, `kit_rows.rs` and
+`kit_distinct_keys.rs` (with `kit_joined_keys.rs` and `kit_join_order.rs`, which that one uses).
+A plan that leaves joins out also copies `kit_dropped_joins.rs`.
+
+`select_rows_with_distinct_keys` is `select_rows_with_keys` with one more argument: for each
+chain, whether it has to have each key once. For such a chain the query fails if two of its
+rows have the same key, and whenever the scan has finished, `has_each_key_once` of
+`kit_distinct_keys.rs` is true for it — also if no row was read. A join after the scan that
+only checks such a key again can then be left out with the lemmas of that file.
+
+A plan that leaves such joins out says `sends_exactly` of the scan with `rows_with_keys`. Its
+next step says `sends_projected` or `sends_joined`, so a finished run of that step comes with
+a finished run of the scan, and that run gives `has_each_key_once`. What is left is a lemma
+about rows, in a module of the plan:
+
+- every join of the big table only checks a key: the plan picks the columns of the last join
+  from the scanned rows with `pick_columns_of`. `kit_dropped_joins.rs` has one lemma for each
+  join of the plan (`first_key_join_reads_columns`, then `next_key_join_reads_columns`), and
+  `rows_with_three_keys` says that the rows left after them are the rows that the scan sends;
+- one join takes other columns (the city of a store): the plan joins the scanned rows with
+  that chain only, and the lemma is shown one row of the big table at a time.
+  `rows_are_joined_one_by_one` and `second_rows_are_joined_one_by_one` turn each join of the
+  plan into `for_each_row`, `for_each_row_of_created` puts them under one `for_each_row` of
+  the table, `for_each_kept_row` does that for the scanned rows, and
+  `one_row_is_joined_with_its_key` says what a dropped join makes of one row.
+
+The order of the filters is the plan's choice, and it is worth measuring: on plans that filter
+sales by days, stores and households, the days first where the plan asks for the days of a few
+months or of one weekday, the stores first where the query names a few cities or counties,
+never the households first.
+
+Every filter leaves out row groups, whichever place it has. A row group is not read if its
+values of the filter's column are all below the smallest key, all above the largest key, or
+all inside one gap between two neighbouring keys. Gaps count if they are at least one part in
+512 of the distance from the smallest to the largest key, and at most 512 of them: the months
+or quarters of every year in the table of dates do, single days of every month over two
+hundred years do not. Pivot only compares a row group's smallest and largest value with a
+published value, so each gap costs two published values and two filters of row groups for
+each worker; a row group is looked up among the gaps by halving. So a filter on the column
+that the table is stored by does not have to come first to leave out row groups.
 
 What a column costs, by its place and by how the file stores it. A page is what one column has
 for one row group (131,072 rows). The times are of one core. They are estimates: the share of
@@ -254,11 +296,28 @@ a reader in a profile, divided by the number of pages it read, on store sales wi
 
 | place | page with a dictionary | page that stores differences |
 |---|---|---|
-| first filter | every run of positions is looked at once, a packed run key by key; with the marks of the rows about 0.18 ms a page | decoded whole, then every key is tested |
-| later filter, sent column | a page without a row that is left: nothing. Otherwise every run before the last row that is read is passed: about 0.03 ms for the levels, and for the positions up to 0.04 ms where values repeat over neighbouring rows (the columns that all rows of a ticket share), much less where they change from row to row | decoded whole when its first row is read, whatever the number of rows: roughly 0.15 ms a page |
+| first filter | every run of positions is looked at once, a packed run key by key; with the marks of the rows about 0.18 ms a page | read a part (256 keys) at a time, and the keys of a part are tested as soon as they are read: about 0.06 ms a page for the reading |
+| later filter, sent column | a page without a row that is left: nothing. Otherwise every run before the last row that is read is passed: about 0.03 ms for the levels, and for the positions up to 0.04 ms where values repeat over neighbouring rows (the columns that all rows of a ticket share), much less where they change from row to row | every part before the last row that is read is added up, and only a part with such a row is written out: about 0.035 ms a page where few parts have one, up to 0.06 ms where all have. The reader of the spec library, which decodes the page whole into 64-bit numbers, took 0.23 ms a page in the same run (all 32 cores busy) |
+
+Where one row in four or more of a range (16,384 rows) is read, a later filter or a sent
+column is read by the reader of the spec library, which decodes the page whole: about 3 ns a
+row of the page, against about 12 ns for each row that is read singly. So a first filter that
+most rows of a row group pass, like the days where the table is stored by the day, does not
+make the columns after it expensive.
+
+The costs of a page with a dictionary in the table are those of a selection that leaves few
+rows of a page. A row that is read singly costs 12 to 15 ns for each column, so where one row
+in ten of every page is left, a later column costs about 0.2 ms a page, and four of them cost
+more than decoding them for every row.
+
+A dictionary that the file holds in several buffers (the customer of store sales) is not read
+at single rows: such a column goes to the reader of the spec library, which passes over the
+rows between those it reads. Reading it at single rows was tried on two plans that send that
+column for few rows of a page and changed no time, so the readers were left as they are.
 
 Runs have no index, so a row can only be reached by going past every run before it, and a
 value that is stored as a difference only by adding up all differences before it. The file
 stores differences where a column has too many distinct values in a row group for a dictionary.
-Such a column is the expensive one to send or to filter by later; as the first filter it costs
-the same decode and nothing more.
+Adding up cannot be left out, but writing the values can: `page_differences.rs` only adds up a
+part that has no row that is read, in registers, which takes about half the time of reading it.
+What is left of the time of either is mostly waiting for the bytes of the page.

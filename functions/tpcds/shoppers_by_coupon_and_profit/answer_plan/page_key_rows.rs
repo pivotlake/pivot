@@ -6,10 +6,11 @@
 //! are stored in runs, and a run that repeats one position needs the flag once, however many
 //! keys it has. Which rows the allowed keys are in is only counted from the marks of the rows
 //! afterwards, for those keys. A page that
-//! has the differences between its keys: the keys of the page are added up once, and tested
-//! where they are. A column that is stored in another way is left to the reader of the spec
+//! has the differences between its keys: these are added up a part of the page at a time, and
+//! the keys of a part are tested as soon as they are read. A column that is stored in another way is left to the reader of the spec
 //! library: `find_rows_with_allowed_keys` returns `None` then.
 
+use super::page_differences::DifferenceCursor;
 use super::page_select_rows::{AllowedKeys, KeySet, MOST_WORDS_AT_HAND, are_at, is_allowed_key};
 use sql_semantics::examples::read_pages::open_page::joined_bytes_of;
 use sql_semantics::facts::row_bags::{add_passing_position, are_passing_positions};
@@ -19,7 +20,6 @@ use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::pipeline::ring_memory::{
     SlabAllocator, SlabValues, create_slab_column, group_ring_memory,
 };
-use sql_semantics::scan::decoding::differences::read_numbers_from_differences;
 use sql_semantics::scan::decoding::joined_buffers::join_buffers;
 use sql_semantics::scan::decoding::marks::{
     marks_count_values, read_marks, values_of_two_parts, zero_has_no_marks,
@@ -195,8 +195,9 @@ impl EntryFlags {
 enum KeyValues {
     /// The page has positions in a dictionary.
     Positions(RunReader),
-    /// The bits of all keys of the page, which were stored as differences.
-    Numbers(SlabColumn<u64>),
+    /// The page has the differences between its keys. The cursor is where they were added up
+    /// to.
+    Differences(DifferenceCursor),
 }
 
 /// A page of a column of 32-bit keys that is being read. The next range often has the rows
@@ -853,7 +854,7 @@ impl OpenKeyPage {
     spec fn encoding(&self) -> ValueEncoding {
         match self.values {
             KeyValues::Positions(_) => ValueEncoding::Dictionary(self.dictionary@),
-            KeyValues::Numbers(_) => ValueEncoding::DeltaBinaryPacked,
+            KeyValues::Differences(_) => ValueEncoding::DeltaBinaryPacked,
         }
     }
 
@@ -884,11 +885,10 @@ impl OpenKeyPage {
                     self.values_done as int,
                 )
             },
-            KeyValues::Numbers(numbers) => {
+            KeyValues::Differences(cursor) => {
                 &&& self.page.bytes() is DeltaBinaryPacked
-                &&& self.values_done <= numbers.values().len()
-                &&& numbers_from_differences(value_bytes) matches Some((all, _)) && all
-                    == numbers.values()
+                &&& cursor.is_in(value_bytes)
+                &&& self.values_done <= cursor.count()
             },
         }
         &&& self.values_done == count_values(self.levels@, max_level, self.done as nat)
@@ -983,9 +983,12 @@ impl OpenKeyPage {
                 }
                 KeyValues::Positions(RunReader::new(skip_bytes(parts.values, 1), width))
             },
-            _ => KeyValues::Numbers(
-                read_numbers_from_differences(allocator, parts.values, row_count)?.numbers,
-            ),
+            _ => {
+                let Some(cursor) = DifferenceCursor::open(parts.values)? else {
+                    return Ok(None);
+                };
+                KeyValues::Differences(cursor)
+            },
         };
         let value_bytes = skip_in_buffer(&joined, bytes.len() - parts.values.len());
         proof {
@@ -1103,7 +1106,9 @@ impl OpenKeyPage {
     proof fn next_row_has_number(&self, k: int, count: int, numbers: Seq<u64>)
         requires
             self.is_valid(),
-            self.values matches KeyValues::Numbers(all) && all.values() == numbers,
+            self.values is Differences,
+            numbers_from_differences(buffer_bytes(self.value_bytes)) matches Some((all, _)) && all
+                == numbers,
             0 <= k < count,
             self.done + count <= self.row_count,
             self.values_done + count <= numbers.len(),
@@ -1152,8 +1157,8 @@ impl OpenKeyPage {
                     ));
                 }
             },
-            KeyValues::Numbers(numbers) => {
-                if values_done > numbers.len() {
+            KeyValues::Differences(cursor) => {
+                if values_done > cursor.find_count() {
                     return Err(create_error("a page has less values than rows"));
                 }
             },
@@ -1364,7 +1369,7 @@ impl OpenKeyPage {
                 }
                 written
             },
-            KeyValues::Numbers(_) => {
+            KeyValues::Differences(_) => {
                 return Err(create_error("a page has no positions"));
             },
         };
@@ -1428,7 +1433,7 @@ impl OpenKeyPage {
     ) -> (result: Result<Ghost<Seq<u32>>, UnaryError>)
         requires
             old(self).is_valid(),
-            old(self).values is Numbers,
+            old(self).values is Differences,
             old(self).done + count <= old(self).row_count,
             filter.are_keys(keys@),
             first + count <= u32::MAX,
@@ -1457,38 +1462,47 @@ impl OpenKeyPage {
         let Some(values_done) = self.values_done.checked_add(value_count) else {
             return Err(create_error("a page has less values than rows"));
         };
-        let numbers = match &self.values {
-            KeyValues::Numbers(numbers) => numbers.as_slice(),
+        let bytes: &[u8] = &self.value_bytes;
+        let cursor = match &mut self.values {
+            KeyValues::Differences(cursor) => cursor,
             KeyValues::Positions(_) => {
-                return Err(create_error("a page has no numbers"));
+                return Err(create_error("a page has no differences"));
             },
         };
-        if values_done > numbers.len() {
+        let page_count = cursor.find_count();
+        if values_done > page_count {
             return Err(create_error("a page has less values than rows"));
         }
         let marks = self.marks.as_slice();
         let done = self.done;
         let start = self.values_done;
         let ghost value_bytes = buffer_bytes(self.value_bytes);
+        let ghost all = numbers_from_differences(value_bytes)->Some_0.0;
         let ghost mut indexes = Seq::<u32>::empty();
+        proof {
+            cursor.cursor_keeps_numbers(value_bytes);
+        }
         let mut i: usize = 0;
         if value_count < count {
             let mut seen: usize = 0;
             while i < count
                 invariant
                     before.is_valid(),
-                    before.values is Numbers,
+                    before.values is Differences,
                     before.done == done,
                     before.values_done == start,
                     done + count <= before.row_count,
                     value_bytes == buffer_bytes(before.value_bytes),
-                    numbers_from_differences(value_bytes) matches Some((all, _)) && all
-                        == numbers@,
+                    value_bytes == bytes@,
+                    cursor.is_in(value_bytes),
+                    numbers_from_differences(value_bytes) matches Some((numbers, _)) && numbers
+                        == all,
+                    all.len() == page_count,
                     before.max_level > 0,
                     marks@ == before.marks.values(),
                     value_count == count_set_bits(before.marks.values(), done as int, count as nat),
                     seen == count_set_bits(before.marks.values(), done as int, i as nat),
-                    start + value_count <= numbers.len(),
+                    start + value_count <= all.len(),
                     filter.are_keys(keys@),
                     first + count <= u32::MAX,
                     i <= count == rows@.len(),
@@ -1509,10 +1523,10 @@ impl OpenKeyPage {
                     before.next_row_has_value(i as int, count as int);
                 }
                 if has_mark_at(marks, done + i) {
-                    let key = numbers[start + seen] as u32 as i32;
+                    let key = cursor.read_number_at(bytes, start + seen)? as i32;
                     let is_allowed = filter.has_key(key);
                     proof {
-                        a_number_is_its_key(value_bytes, numbers@, (start + seen) as nat);
+                        a_number_is_its_key(value_bytes, all, (start + seen) as nat);
                         assert(before.value(done + i) == Some(Value::Integer(key as int)));
                         assert(filter.has(key as int) == (keys@)(key as int));
                         assert(is_allowed == (passes@)(rows@[i as int]));
@@ -1543,19 +1557,22 @@ impl OpenKeyPage {
             while i < count
                 invariant
                     before.is_valid(),
-                    before.values is Numbers,
+                    before.values is Differences,
                     before.done == done,
                     before.values_done == start,
                     done + count <= before.row_count,
                     value_bytes == buffer_bytes(before.value_bytes),
-                    numbers_from_differences(value_bytes) matches Some((all, _)) && all
-                        == numbers@,
+                    value_bytes == bytes@,
+                    cursor.is_in(value_bytes),
+                    numbers_from_differences(value_bytes) matches Some((numbers, _)) && numbers
+                        == all,
+                    all.len() == page_count,
                     before.max_level > 0 ==> count_set_bits(
                         before.marks.values(),
                         done as int,
                         count as nat,
                     ) == count,
-                    start + count <= numbers.len(),
+                    start + count <= all.len(),
                     filter.are_keys(keys@),
                     first + count <= u32::MAX,
                     i <= count == rows@.len(),
@@ -1572,16 +1589,25 @@ impl OpenKeyPage {
                         ),
                 decreases count - i,
             {
-                let number = numbers[start + i];
-                let key = number as u32 as i32;
+                let number = cursor.read_number_at(bytes, start + i)?;
+                let key = number as i32;
                 let mut end = i + 1;
-                while end < count && numbers[start + end] == number
+                while end < count
                     invariant
                         i < end <= count,
-                        start + count <= numbers.len(),
-                        forall|k: int| i <= k < end ==> #[trigger] numbers[start + k] == number,
+                        start + count <= all.len(),
+                        value_bytes == bytes@,
+                        cursor.is_in(value_bytes),
+                        numbers_from_differences(value_bytes) matches Some((numbers, _)) && numbers
+                            == all,
+                        all.len() == page_count,
+                        forall|k: int| i <= k < end ==> #[trigger] all[start + k] as u32 == number,
                     decreases count - end,
                 {
+                    let next = cursor.read_number_at(bytes, start + end)?;
+                    if next != number {
+                        break ;
+                    }
                     end += 1;
                 }
                 let is_allowed = filter.has_key(key);
@@ -1591,8 +1617,8 @@ impl OpenKeyPage {
                         == is_allowed && before.value(done + k) == Some(
                         Value::Integer(key as int),
                     ) by {
-                        before.next_row_has_number(k, count as int, numbers@);
-                        assert(numbers[start + k] == number);
+                        before.next_row_has_number(k, count as int, all);
+                        assert(all[start + k] as u32 == number);
                     }
                 }
                 if is_allowed {
@@ -1646,23 +1672,27 @@ impl OpenKeyPage {
                 }
             }
         } else {
-            // Every row has a key.
+            // Every row has a key. The keys are tested a part of the page at a time, as soon as
+            // the part was read.
             while i < count
                 invariant
+                    cursor.is_in(value_bytes),
                     before.is_valid(),
-                    before.values is Numbers,
+                    before.values is Differences,
                     before.done == done,
                     before.values_done == start,
                     done + count <= before.row_count,
                     value_bytes == buffer_bytes(before.value_bytes),
-                    numbers_from_differences(value_bytes) matches Some((all, _)) && all
-                        == numbers@,
+                    value_bytes == bytes@,
+                    numbers_from_differences(value_bytes) matches Some((numbers, _)) && numbers
+                        == all,
+                    all.len() == page_count,
                     before.max_level > 0 ==> count_set_bits(
                         before.marks.values(),
                         done as int,
                         count as nat,
                     ) == count,
-                    start + count <= numbers.len(),
+                    start + count <= all.len(),
                     filter.are_keys(keys@),
                     first + count <= u32::MAX,
                     i <= count == rows@.len(),
@@ -1679,25 +1709,77 @@ impl OpenKeyPage {
                         ),
                 decreases count - i,
             {
-                let key = numbers[start + i] as u32 as i32;
-                let is_allowed = filter.has_key(key);
-                proof {
-                    before.next_row_has_value(i as int, count as int);
-                    a_number_is_its_key(value_bytes, numbers@, (start + i) as nat);
-                    assert(before.value(done + i) == Some(Value::Integer(key as int)));
-                    assert(filter.has(key as int) == (keys@)(key as int));
-                    assert(is_allowed == (passes@)(rows@[i as int]));
-                    add_passing_position(indexes, rows@, passes@, i as u32);
-                }
-                if is_allowed {
-                    positions.push((first + i) as u32);
-                    found.push(key);
+                cursor.keep_number_at(bytes, start + i)?;
+                let read = cursor.find_kept_from(start + i, Ghost(value_bytes));
+                let read_start = i;
+                let read_end = if read.len() < count - i {
+                    i + read.len()
+                } else {
+                    count
+                };
+                while i < read_end
+                    invariant
+                        before.is_valid(),
+                        before.values is Differences,
+                        before.done == done,
+                        before.values_done == start,
+                        done + count <= before.row_count,
+                        value_bytes == buffer_bytes(before.value_bytes),
+                        value_bytes == bytes@,
+                        numbers_from_differences(value_bytes) matches Some((numbers, _)) && numbers
+                                == all,
+                        all.len() == page_count,
+                        before.max_level > 0 ==> count_set_bits(
+                            before.marks.values(),
+                            done as int,
+                            count as nat,
+                        ) == count,
+                        start + count <= all.len(),
+                        filter.are_keys(keys@),
+                        first + count <= u32::MAX,
+                        i <= count == rows@.len(),
+                        forall|k: int|
+                            0 <= k < count ==> (before.value(done + k) matches Some(value) ==> (
+                            passes@)(#[trigger] rows@[k]) == is_allowed_key(keys@, value)),
+                        are_at(positions@, indexes, first as int),
+                        are_passing_positions(indexes, rows@, passes@, i as int),
+                        positions.len() <= i,
+                        found.len() == indexes.len(),
+                        forall|a: int|
+                            0 <= a < indexes.len() ==> before.value(done + indexes[a]) == Some(
+                                Value::Integer(#[trigger] found[a] as int),
+                            ),
+                        read_start <= i <= read_end <= count,
+                        read_end - read_start <= read.len(),
+                        forall|j: int|
+                            0 <= j < read.len() ==> #[trigger] read[j] == all[start + read_start
+                                + j] as u32,
+                    decreases read_end - i,
+                {
+                    let key = read[i - read_start] as i32;
+                    let is_allowed = filter.has_key(key);
                     proof {
-                        indexes = indexes.push(i as u32);
+                        before.next_row_has_value(i as int, count as int);
+                        a_number_is_its_key(value_bytes, all, (start + i) as nat);
+                        assert(all[start + read_start + (i - read_start)] == all[start + i]);
+                        assert(before.value(done + i) == Some(Value::Integer(key as int)));
+                        assert(filter.has(key as int) == (keys@)(key as int));
+                        assert(is_allowed == (passes@)(rows@[i as int]));
+                        add_passing_position(indexes, rows@, passes@, i as u32);
                     }
+                    if is_allowed {
+                        positions.push((first + i) as u32);
+                        found.push(key);
+                        proof {
+                            indexes = indexes.push(i as u32);
+                        }
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
+        }
+        proof {
+            cursor.cursor_keeps_numbers(value_bytes);
         }
         self.values_done = values_done;
         self.done += count;
@@ -1936,7 +2018,7 @@ fn find_rows_in_open_page(
     };
     let is_dictionary = match &open.values {
         KeyValues::Positions(_) => true,
-        KeyValues::Numbers(_) => false,
+        KeyValues::Differences(_) => false,
     };
     if is_dictionary {
         let Some(entries) = &kept.entries else {
