@@ -4,7 +4,6 @@ use super::column_readers::{DecoderMemory, KeptColumn};
 use super::columns::RowsToRead;
 #[cfg(verus_only)]
 use super::columns::has_stored_values;
-use super::selected_rows::have_row_order;
 use super::variants::{KeptVariant, VariantToRead};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
@@ -97,11 +96,14 @@ pub fn read_rows(
             RowsToRead::From { first_row, count }
         },
         RowSelection::Indices(positions) => {
-            let positions = slice_subrange(positions, first_row, first_row + count);
-            if !have_row_order(positions) {
-                return Err(create_error("the rows to read are not in order"));
+            let picked = slice_subrange(positions, first_row, first_row + count);
+            proof {
+                let requested = range.request().positions;
+                assert forall|i: int, j: int| 0 <= i < j < count implies picked[i] < picked[j] by {
+                    assert(requested[first_row + i] < requested[first_row + j]);
+                }
             }
-            RowsToRead::At(positions)
+            RowsToRead::At(picked)
         },
     };
     let ghost request = range.request();
