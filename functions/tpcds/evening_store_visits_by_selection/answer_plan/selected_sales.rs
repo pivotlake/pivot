@@ -171,6 +171,7 @@ fn select_sales_with_keys(joined: Ghost<JoinedRows>, selection: Ghost<Selection>
                         filter_columns,
                         sent_columns,
                         column_types,
+                        None,
                         selection,
                     )
                 },

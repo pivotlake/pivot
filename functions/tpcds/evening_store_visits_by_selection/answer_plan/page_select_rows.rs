@@ -10,6 +10,10 @@
 //!
 //! `select_rows_after` is the chain. It sends exactly the rows of
 //! `project(filter(table, the keys are allowed), sent columns)`.
+//!
+//! A selector can be given a filter of row groups that only leaves out row groups without an
+//! allowed key of the first filter (`page_prune_row_groups.rs` makes one from the smallest and
+//! the largest allowed key). The ranges of such a row group are not decoded.
 
 use super::page_column_rows::{
     are_in_row_group, are_values_in_rows, find_rows_of_range, read_column_rows,
@@ -54,6 +58,7 @@ use sql_semantics::pipeline::operator::{
 };
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::scan::parquet_table::{Table, has_readable_columns};
+use sql_semantics::scan::row_group_filter::LeavesOutRowGroups;
 use sql_semantics::scan::scan_operators::RowsToDecode;
 use sql_semantics::scan::stored_pages::{type_in_range, value_in_table};
 use sql_semantics::sql::operator::{evaluate_each, project, read_columns};
@@ -63,7 +68,7 @@ use dispatch::{
     DataFlowDispatcher, OperatorIO, Sender, Unary, UnaryError, UnaryResult, WorkStatus,
     stealable_fifo,
 };
-use parquet_engine::{DecodeRange, ParquetTable};
+use parquet_engine::{DecodeRange, ParquetTable, RowGroupFilter};
 use planner::types::Type;
 use std::sync::Arc;
 use vstd::multiset::Multiset;
@@ -76,9 +81,27 @@ broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_mu
 /// A set of keys: whether each whole number is one of them.
 pub type KeySet = spec_fn(int) -> bool;
 
-/// Whether `value` is one of `keys`. NULL is none.
+/// Whether `value` is one of `keys`. NULL is none, and neither is a number that 32 bits do not
+/// hold.
 pub open spec fn is_allowed_key(keys: KeySet, value: Value) -> bool {
-    value matches Value::Integer(key) && keys(key)
+    value matches Value::Integer(key) && i32::MIN <= key <= i32::MAX && keys(key)
+}
+
+/// Whether `filter` only leaves out row groups of `table` in which no row holds one of `keys`
+/// in `column`.
+pub open spec fn leaves_out_only_without_keys(
+    filter: RowGroupFilter,
+    table: ParquetTable,
+    column: int,
+    keys: KeySet,
+) -> bool {
+    forall|row_group: int, i: int|
+        0 <= row_group < table.rows_by_row_group().len() && filter.can_leave_out(
+            table.row_group(row_group),
+        ) && 0 <= i < table.rows_by_row_group()[row_group].len() ==> !is_allowed_key(
+            keys,
+            (#[trigger] table.rows_by_row_group()[row_group][i])[column],
+        )
 }
 
 /// A set of keys: those from `first_key` on whose flag is set.
@@ -157,6 +180,16 @@ impl Selection {
     /// Whether a row with `columns` holds an allowed key in the column of every filter.
     pub open spec fn passes(self) -> spec_fn(Row) -> bool {
         self.passes_first(self.key_sets.len() as int)
+    }
+
+    /// Whether `pruning` only leaves out row groups without an allowed key of the first filter.
+    pub open spec fn can_prune_with(self, pruning: Option<RowGroupFilter>) -> bool {
+        pruning matches Some(filter) ==> leaves_out_only_without_keys(
+            filter,
+            self.table,
+            self.columns[self.filter_columns[0] as int] as int,
+            self.key_sets[0],
+        )
     }
 
     /// The types of the columns that are sent.
@@ -281,7 +314,7 @@ fn find_allowed_rows(
     let numbers = column.as_slice();
     let ghost mut indexes = Seq::<u32>::empty();
     let mut i: usize = 0;
-    while i < count
+    while i < numbers.len()
         invariant
             i <= count == column@.len() == values.values().len() == rows@.len(),
             first + count <= u32::MAX,
@@ -584,11 +617,13 @@ fn select_rows_of_range(
     sent_columns: &Vec<usize>,
     sent_filters: &Vec<Option<usize>>,
     column_types: &Vec<Type>,
+    pruning: &Option<RowGroupFilter>,
     range: &DecodeRange,
     selection: Ghost<Selection>,
 ) -> (result: Result<Option<RecordBatch>, UnaryError>)
     requires
         selection@.is_valid(),
+        selection@.can_prune_with(*pruning),
         filter_columns@ == selection@.filter_columns,
         sent_columns@ == selection@.sent_columns,
         column_types@ == selection@.column_types,
@@ -618,6 +653,32 @@ fn select_rows_of_range(
     proof {
         assert(range.request().columns.len() == selection.columns.len());
         assert(types_of(*range) == selection.column_types);
+    }
+    if let Some(filter) = pruning {
+        if !filter.keeps(range.metadata().get_metadata()) {
+            proof {
+                let column = selection.filter_columns[0] as int;
+                let request = range.request();
+                let row_group = choose|row_group: int|
+                    0 <= row_group < selection.table.rows_by_row_group().len() && request
+                        == #[trigger] request_row_group(
+                        selection.table,
+                        row_group,
+                        selection.columns,
+                    );
+                assert forall|i: int| 0 <= i < rows.len() implies !(selection.passes())(
+                    #[trigger] rows[i],
+                ) by {
+                    a_row_has_the_values_of_its_position(*range, i, column);
+                    assert(request.positions[range.first_row() + i] == first + i);
+                    let table_row = selection.table.rows_by_row_group()[row_group][first + i];
+                    assert(rows[i][column] == table_row[selection.columns[column] as int]);
+                    assert(!is_allowed_key(selection.key_sets[0], rows[i][column]));
+                }
+                no_passing_rows_select_none(rows, selection);
+            }
+            return Ok(None);
+        }
     }
     state.positions.clear();
     let all = find_rows_of_range(Ghost(*range), first, count)?;
@@ -902,6 +963,8 @@ pub struct RowSelector {
     /// are sent as they were read for the filter.
     sent_filters: Vec<Option<usize>>,
     column_types: Vec<Type>,
+    /// Says of which row groups nothing has to be decoded, if anything does.
+    pruning: Option<RowGroupFilter>,
     state: SelectorState,
     selection: Ghost<Selection>,
 }
@@ -931,6 +994,7 @@ impl RowSelector {
         &&& self.column_types@ == self.selection@.column_types
         &&& are_filters_of(self.filters@, self.selection@.key_sets)
         &&& are_filters_of_sent(self.sent_filters@, self.filter_columns@, self.sent_columns@)
+        &&& self.selection@.can_prune_with(self.pruning)
         &&& self.state.is_valid(self.selection@)
     }
 
@@ -940,10 +1004,12 @@ impl RowSelector {
         filter_columns: Vec<usize>,
         sent_columns: Vec<usize>,
         column_types: Vec<Type>,
+        pruning: Option<RowGroupFilter>,
         selection: Ghost<Selection>,
     ) -> (selector: Self)
         requires
             selection@.is_valid(),
+            selection@.can_prune_with(pruning),
             filter_columns@ == selection@.filter_columns,
             sent_columns@ == selection@.sent_columns,
             column_types@ == selection@.column_types,
@@ -987,6 +1053,7 @@ impl RowSelector {
             sent_columns,
             sent_filters,
             column_types,
+            pruning,
             state,
             selection,
         }
@@ -1015,6 +1082,7 @@ impl RowSelector {
             &self.sent_columns,
             &self.sent_filters,
             &self.column_types,
+            &self.pruning,
             range,
             self.selection,
         )
@@ -1053,16 +1121,19 @@ pub struct SelectRows {
 }
 
 impl SelectRows {
-    /// Only a worker can create one.
+    /// Only a worker can create one. With `pruning`, the ranges of the row groups that it
+    /// leaves out are not decoded.
     pub fn create(
         filters: Vec<AllowedKeys>,
         filter_columns: Vec<usize>,
         sent_columns: Vec<usize>,
         column_types: Vec<Type>,
+        pruning: Option<RowGroupFilter>,
         selection: Ghost<Selection>,
     ) -> (operator: Self)
         requires
             selection@.is_valid(),
+            selection@.can_prune_with(pruning),
             filter_columns@ == selection@.filter_columns,
             sent_columns@ == selection@.sent_columns,
             column_types@ == selection@.column_types,
@@ -1077,6 +1148,7 @@ impl SelectRows {
             filter_columns,
             sent_columns,
             column_types,
+            pruning,
             selection,
         );
         let operator = SelectRows { selector: Ok(selector), selection, history: Ghost(Seq::empty()) };

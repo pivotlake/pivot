@@ -137,3 +137,10 @@ Notes:
   additions. The function adds in its own order (consecutive sales of one customer and year
   first), which the definition allows; on this data it returns the same rows as pivot's plan.
   `answer_plan/possible_totals.rs` has the facts about such sums.
+- `brand_sales_in_month_by_selection` is `brand_sales_in_month` with the selective scan under the
+  same mirrored plan (`answer_plan/page_select_for_plan.rs`: the keys of the wanted days and of
+  the wanted items are read first, and the scan of the sales sends only the rows that hold both).
+  It takes 0.108 s where the plain scan took 0.73 s; pivot's plan takes 0.048 s, because it does
+  not ask for the row groups of other months at all, while the selective scan still asks for
+  every row group and only skips decoding them.
+
