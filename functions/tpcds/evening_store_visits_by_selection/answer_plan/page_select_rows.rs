@@ -19,6 +19,7 @@
 use super::page_column_rows::{
     are_in_row_group, are_values_in_rows, find_rows_of_range, read_column_rows,
 };
+use super::page_key_rows::{KeptKeys, find_rows_with_allowed_keys};
 use super::page_ranges::{
     a_row_has_the_values_of_its_position, are_ranges_of, arrived_ranges_are_ranges_of,
     find_positions, has_positions_from, is_range_of, range_rows, read_ranges,
@@ -525,7 +526,7 @@ pub open spec fn are_keys_at(found: Seq<i32>, values: Seq<Value>, places: Seq<u3
 
 /// The most words of flags that stay in the memory next to the processor while a column is
 /// read. With more, looking up the flag of a key is what takes the time.
-const MOST_WORDS_AT_HAND: usize = 0x8000;
+pub const MOST_WORDS_AT_HAND: usize = 0x8000;
 
 /// Collects the positions of the rows whose key is allowed, and their keys, where `values` has
 /// the key of each row of a range that starts at `first` of its row group.
@@ -938,6 +939,9 @@ pub open spec fn are_filters_of_sent(
 pub struct SelectorState {
     /// What is kept of the column of each filter for the next range.
     kept_filters: Vec<KeptColumn>,
+    /// What is kept of the column of the first filter where its pages are read as they are
+    /// stored.
+    kept_keys: KeptKeys,
     /// What is kept of each column that is sent and is not the column of a filter.
     kept_sent: Vec<KeptColumn>,
     /// The positions in the row group of the rows that passed the filters so far.
@@ -951,6 +955,7 @@ impl SelectorState {
     pub closed spec fn is_valid(&self, selection: Selection) -> bool {
         &&& self.kept_filters.len() == selection.filter_columns.len()
         &&& are_all_valid(self.kept_filters@)
+        &&& self.kept_keys.is_valid(selection.key_sets[0])
         &&& self.kept_sent.len() == selection.sent_columns.len()
         &&& are_all_valid(self.kept_sent@)
     }
@@ -1029,47 +1034,78 @@ fn select_rows_of_range(
         }
     }
     state.positions.clear();
-    let all = find_rows_of_range(Ghost(*range), first, count)?;
     let column = filter_columns[0];
-    let values = read_column_rows(
-        &mut state.allocator,
-        &mut state.kept_filters[0],
-        range,
-        column,
-        &column_types[column],
-        all,
-    )?;
     proof {
         assert forall|i: int| 0 <= i < count implies (selection.passes_first(1))(#[trigger] rows[i])
-            == is_allowed_key(selection.key_sets[0], values.values()[i]) && rows[i][column as int]
-            == values.values()[i] by {
+            == is_allowed_key(
+            selection.key_sets[0],
+            value_in_table(*range, column as int, first + i),
+        ) && rows[i][column as int] == value_in_table(*range, column as int, first + i) by {
             a_row_has_the_values_of_its_position(*range, i, column as int);
-            assert(all.position(i) == first + i);
         }
     }
     let ghost mut indexes = Seq::<u32>::empty();
     // The keys that the rows that are left hold, for each filter that they passed.
     let mut keys: Vec<Vec<i32>> = Vec::new();
     let mut found: Vec<i32> = Vec::new();
-    let all_found = find_allowed_rows(
-        &values,
-        count,
+    let found_in_pages = find_rows_with_allowed_keys(
+        &mut state.kept_keys,
+        &mut state.allocator,
+        range,
+        column,
         &filters[0],
         first,
+        count,
         &mut state.positions,
         &mut found,
         Ghost(selection.key_sets[0]),
         Ghost(rows),
         Ghost(selection.passes_first(1)),
-    );
-    proof {
-        indexes = all_found@;
-        assert(are_keys_of_rows(found@, rows, indexes, column as int)) by {
-            assert forall|a: int| 0 <= a < found.len() implies rows[indexes[a] as int][column as int]
-                == Value::Integer(#[trigger] found[a] as int) by {
-                assert(rows[indexes[a] as int][column as int] == values.values()[indexes[a] as int]);
+    )?;
+    match found_in_pages {
+        Some(all_found) => {
+            proof {
+                indexes = all_found@;
             }
-        }
+        },
+        None => {
+            let all = find_rows_of_range(Ghost(*range), first, count)?;
+            let values = read_column_rows(
+                &mut state.allocator,
+                &mut state.kept_filters[0],
+                range,
+                column,
+                &column_types[column],
+                all,
+            )?;
+            proof {
+                assert forall|i: int| 0 <= i < count implies rows[i][column as int]
+                    == #[trigger] values.values()[i] by {
+                    assert(all.position(i) == first + i);
+                }
+            }
+            let all_found = find_allowed_rows(
+                &values,
+                count,
+                &filters[0],
+                first,
+                &mut state.positions,
+                &mut found,
+                Ghost(selection.key_sets[0]),
+                Ghost(rows),
+                Ghost(selection.passes_first(1)),
+            );
+            proof {
+                indexes = all_found@;
+                assert forall|a: int| 0 <= a < found.len() implies rows[indexes[a] as int][column as int]
+                    == Value::Integer(#[trigger] found[a] as int) by {
+                    assert(rows[indexes[a] as int][column as int] == values.values()[indexes[a] as int]);
+                }
+            }
+        },
+    }
+    proof {
+        assert(are_keys_of_rows(found@, rows, indexes, column as int));
     }
     keys.push(found);
     let mut f: usize = 1;
@@ -1390,6 +1426,7 @@ impl RowSelector {
         }
         let state = SelectorState {
             kept_filters,
+            kept_keys: KeptKeys::create(),
             kept_sent,
             positions: Vec::new(),
             sources: Vec::new(),

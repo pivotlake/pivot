@@ -20,6 +20,7 @@ mod kit_share;
 mod kit_value;
 mod page_column_rows;
 mod page_key_chains;
+mod page_key_rows;
 mod page_prune_row_groups;
 mod page_ranges;
 mod page_requested_ranges;

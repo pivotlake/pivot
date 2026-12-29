@@ -27,8 +27,8 @@
 use super::kit_lost_rows::{has_all_but, sends_all_but};
 use super::kit_rows::sends_exactly;
 use super::page_key_chains::{
-    KeyBatch, are_batches_of_chains, are_equal, is_equal_to_a_key, keys_in_column,
-    list_keys_of_chain, unite_key_chains,
+    KeyBatch, are_batches_of_chains, are_equal, ends_after, has_run_to_its_end, is_equal_to_a_key,
+    keys_in_column, list_keys_of_chain, unite_key_chains,
 };
 use super::page_prune_row_groups::{KeyRange, leave_out_row_groups_without_keys};
 use super::page_requested_ranges::{ReadRange, plan_late_requests, read_requested_ranges};
@@ -427,7 +427,9 @@ fn create_with_keys(
 /// small chains: the rows that have a key of every chain. Chain `f` sends `key_rows[f]`, with
 /// its keys in column `key_columns[f]`; a row is sent if, for every `f`, its column
 /// `filter_columns[f]` (a place in `columns`) is equal to the key of one of them. The chains run
-/// to their end before the table is read.
+/// to their end before the table is read, so the returned chain can only be finished if each of
+/// them can be: what a step of such a chain makes sure of before it finishes is true whenever
+/// the returned chain has finished.
 pub fn select_rows_with_keys(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -474,8 +476,10 @@ pub fn select_rows_with_keys(
             ),
             types@,
         ),
+        forall|f: int| 0 <= f < key_chains.len() ==> ends_after(chain, #[trigger] key_chains[f]),
 {
     let ghost read = columns@;
+    let ghost all_key_chains = key_chains@;
     let ghost selection = selection_with_keys(
         &**table,
         read,
@@ -596,6 +600,17 @@ pub fn select_rows_with_keys(
             chain.can_send(sent, true) implies rows_of_workers(sent) == selection.selected_of(all) by {
             assert(rows.can_send(sent, true));
             rows_of_workers_are_rows_of_batches(sent);
+        }
+        assert forall|f: int| 0 <= f < all_key_chains.len() implies ends_after(
+            chain,
+            #[trigger] all_key_chains[f],
+        ) by {
+            assert(ends_after(keys, all_key_chains[f]));
+            assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+                chain.can_send(sent, true) implies has_run_to_its_end(all_key_chains[f]) by {
+                assert(rows.can_send(sent, true));
+                let taken = choose|taken: Seq<Seq<KeyBatch>>| #[trigger] keys.can_send(taken, true);
+            }
         }
     }
     chain

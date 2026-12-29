@@ -586,6 +586,9 @@ pub fn select_requested_rows_after<
                 &&& arrived.subset_of(wanted)
                 &&& is_finished ==> arrived == wanted
             },
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            rows.can_send(sent, true) ==> exists|taken: Seq<Seq<K>>| #[trigger]
+                keys.can_send(taken, true),
 {
     let ghost selection = selection@;
     let ghost requests = requests@;
@@ -661,6 +664,23 @@ pub fn select_requested_rows_after<
                 assert(arrives_at_any_worker(cut, taken, is_finished));
                 requested_rows_arrive(selection, requests, cut, taken, sent, is_finished);
             }
+        }
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            rows.can_send(sent, true) implies exists|taken: Seq<Seq<K>>| #[trigger]
+            keys.can_send(taken, true) by {
+            assert(!is_before_start(sent, true));
+            let (all, cut, taken) = choose|
+                all: Seq<K>,
+                cut: Seq<Seq<ReadRange>>,
+                taken: Seq<Seq<ReadRange>>,
+            |
+                {
+                    &&& #[trigger] can_be_all_sent(keys, all)
+                    &&& cut.len() == worker_count
+                    &&& #[trigger] ranges.can_send(cut, true)
+                    &&& #[trigger] channels.can_deliver(cut, taken, true)
+                    &&& operators_can_send(definitions_after(all), taken, sent, true)
+                };
         }
     }
     rows

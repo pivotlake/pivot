@@ -19,8 +19,7 @@ use super::page_requested_ranges::{
 use super::page_select_rows::{
     RowSelector, Selection, is_allowed_key, selected_of_each, sent_rows_are_selected,
 };
-use sql_semantics::examples::carry_info::{WithInfo, all_have_info};
-use sql_semantics::examples::return_rows::Reader;
+use sql_semantics::examples::carry_info::WithInfo;
 use sql_semantics::examples::read_pages::has_rows_of_types;
 use sql_semantics::examples::read_pages::row_groups::request_row_group;
 use sql_semantics::examples::scan_table::rows_with_columns;
@@ -28,9 +27,7 @@ use sql_semantics::facts::arrivals::{
     a_list_is_part_of_all, each_item_is_in_a_list, rows_in, taking_in_and_sending_goes_on,
 };
 use sql_semantics::facts::projected_rows::fewer_rows_have_fewer_projected;
-use sql_semantics::facts::row_bags::{
-    item_is_only_in_its_list, rows_of_both, rows_of_items, rows_of_one_item,
-};
+use sql_semantics::facts::row_bags::{rows_of_both, rows_of_items, rows_of_one_item};
 use sql_semantics::facts::whole_columns::{
     projection_reads_whole_columns, whole_columns_have_their_types,
 };
@@ -41,9 +38,7 @@ use sql_semantics::pipeline::chain::{
 use sql_semantics::pipeline::chain_after::{
     AllSent, can_be_all_sent, chain_after, creates_after, is_before_start,
 };
-use sql_semantics::pipeline::channels::{
-    Channels, WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker,
-};
+use sql_semantics::pipeline::channels::{Channels, arrives_at_any_worker};
 use sql_semantics::pipeline::operator;
 use sql_semantics::pipeline::operator::{
     OperatorDefinition, SenderSpec, Taken, UnarySpec, create_error, is_proved, items_sent,
@@ -61,7 +56,7 @@ use sql_semantics::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
 use dispatch::{
     DataFlowDispatcher, OperatorIO, Projection, Sender, Unary, UnaryResult, WorkStatus,
-    return_to_worker_mpsc,
+    stealable_fifo,
 };
 use parquet_engine::{
     DecodeRange, ParquetTable, QueryRowGroupMetadata, RowGroupFilter, RowSelection,
@@ -542,43 +537,6 @@ proof fn requested_rows_arrive(
 
 /// Reads the rows of `table` that hold allowed keys, once `keys` has finished, from the row
 /// groups that the workers ask for then. `ranges` and `requests` are what
-/// Ranges that each arrive at the worker that read them arrive once, at some worker.
-proof fn ranges_at_their_reader_arrive(
-    cut: Seq<Seq<ReadRange>>,
-    taken: Seq<Seq<ReadRange>>,
-    is_finished: bool,
-)
-    requires
-        arrives_at_its_worker(cut, taken, is_finished),
-        forall|w: int|
-            0 <= w < cut.len() ==> all_have_info(#[trigger] cut[w], Reader { worker: w as usize }),
-    ensures
-        arrives_at_any_worker(cut, taken, is_finished),
-{
-    let all = cut.flatten_alt();
-    let all_taken = taken.flatten_alt();
-    assert forall|range: ReadRange|
-        all_taken.to_multiset().count(range) <= #[trigger] all.to_multiset().count(range) && (
-        is_finished ==> all_taken.to_multiset().count(range) == all.to_multiset().count(range)) by {
-        let w = range.worker();
-        assert forall|other: int| 0 <= other < taken.len() && other != w implies !(
-        #[trigger] taken[other]).contains(range) by {
-            assert(taken[other].to_multiset().count(range) == 0);
-        }
-        item_is_only_in_its_list(taken, w, range);
-        if 0 <= w < taken.len() {
-            assert(taken[w].to_multiset().count(range) <= all.to_multiset().count(range));
-        } else if all.contains(range) {
-            let at = all.index_of(range);
-            each_item_is_in_a_list(cut, at);
-        }
-    }
-    assert(all_taken.to_multiset().subset_of(all.to_multiset()));
-    if is_finished {
-        assert(all_taken.to_multiset() =~= all.to_multiset());
-    }
-}
-
 /// `read_requested_ranges` returned for the columns of `selection`; `create[w]` builds the
 /// operator of worker `w` from everything that `keys` sent, with `SelectRequestedRows::create`
 /// and the share of the worker. Of the rows of `project(table, columns)` that pass
@@ -628,6 +586,9 @@ pub fn select_requested_rows_after<
                 &&& arrived.subset_of(wanted)
                 &&& is_finished ==> arrived == wanted
             },
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            rows.can_send(sent, true) ==> exists|taken: Seq<Seq<K>>| #[trigger]
+                keys.can_send(taken, true),
 {
     let ghost selection = selection@;
     let ghost requests = requests@;
@@ -635,7 +596,7 @@ pub fn select_requested_rows_after<
     let worker_count = dispatcher.worker_count();
     let ghost definitions = selecting_definitions(selection, requests);
     let ghost definitions_after = |all: Seq<K>| definitions;
-    let channels = return_to_worker_mpsc::<ReadRange>(worker_count);
+    let channels = stealable_fifo(ranges.dispatcher().topology());
     proof {
         assert forall|
             all: Seq<K>,
@@ -652,7 +613,7 @@ pub fn select_requested_rows_after<
             taken[w].take(i),
             #[trigger] taken[w][i],
         ) by {
-            ranges_at_their_reader_arrive(cut, taken, false);
+            assert(arrives_at_any_worker(cut, taken, false));
             let range = taken[w][i];
             a_list_is_part_of_all(taken, w, i);
             assert(taken.flatten_alt().to_multiset().contains(range));
@@ -667,12 +628,6 @@ pub fn select_requested_rows_after<
             }
             assert(is_range_of(range.item, **table, read));
             whole_columns_have_their_types(read, table.column_types());
-        }
-        assert forall|cut: Seq<Seq<ReadRange>>, w: int, i: int|
-            cut.len() == worker_count && ranges.can_send(cut, false) && 0 <= w < cut.len() && 0 <= i
-                < cut[w].len() implies channels.can_carry(#[trigger] cut[w][i]) by {
-            assert(are_cut_for(cut, requests, false));
-            assert(cut[w][i].worker() == w);
         }
         select_requested_rows_is_proved();
     }
@@ -706,9 +661,26 @@ pub fn select_requested_rows_after<
                         &&& #[trigger] channels.can_deliver(cut, taken, is_finished)
                         &&& operators_can_send(definitions_after(all), taken, sent, is_finished)
                     };
-                ranges_at_their_reader_arrive(cut, taken, is_finished);
+                assert(arrives_at_any_worker(cut, taken, is_finished));
                 requested_rows_arrive(selection, requests, cut, taken, sent, is_finished);
             }
+        }
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            rows.can_send(sent, true) implies exists|taken: Seq<Seq<K>>| #[trigger]
+            keys.can_send(taken, true) by {
+            assert(!is_before_start(sent, true));
+            let (all, cut, taken) = choose|
+                all: Seq<K>,
+                cut: Seq<Seq<ReadRange>>,
+                taken: Seq<Seq<ReadRange>>,
+            |
+                {
+                    &&& #[trigger] can_be_all_sent(keys, all)
+                    &&& cut.len() == worker_count
+                    &&& #[trigger] ranges.can_send(cut, true)
+                    &&& #[trigger] channels.can_deliver(cut, taken, true)
+                    &&& operators_can_send(definitions_after(all), taken, sent, true)
+                };
         }
     }
     rows
