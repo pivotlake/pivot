@@ -718,6 +718,7 @@ impl DifferenceReader {
         assert(self.differences_here(bytes, here) =~= other.differences_here(bytes, here));
     }
 
+    #[inline(always)]
     fn find_part_end(&self, bytes: BytesToRead<'_>, header: Ghost<DeltaHeader>) -> (result: Result<
         usize,
         UnaryError,
@@ -821,6 +822,7 @@ impl DifferenceReader {
     }
 
     /// Goes to the start of the next part of the block.
+    #[inline(always)]
     fn start_part<'a>(
         &mut self,
         bytes: BytesToRead<'a>,
@@ -1582,6 +1584,30 @@ fn count_groups(part: &[u8], width: u32, first_group: usize, most: usize) -> (co
     groups - first_group
 }
 
+/// Adding the differences of a group first, and the last number before it later, leads to the same
+/// number. `added` are the differences before the one at `i`, which is `smallest + number`.
+proof fn add_to_group(
+    first_number: int,
+    all: Seq<int>,
+    start: nat,
+    i: nat,
+    last: u64,
+    added: u64,
+    smallest: i64,
+    number: u64,
+)
+    requires
+        start + i < all.len(),
+        all[(start + i) as int] == smallest + number,
+        last.wrapping_add(added) == number_after(first_number, all, start + i),
+    ensures
+        last.wrapping_add(
+            added.wrapping_add(bits_of(smallest as int).wrapping_add(number)),
+        ) == number_after(first_number, all, start + i + 1),
+{
+    add_difference(first_number, all, start + i, smallest, number);
+}
+
 /// The next numbers after `last`, for the differences that are `smallest` larger than `numbers`.
 #[inline(always)]
 fn add_up(
@@ -1607,32 +1633,64 @@ fn add_up(
                 (start@ + i + 1) as nat,
             ),
 {
+    // The differences are added up without `last`, so that the processor can start with a group
+    // before it has the last number of the one before.
+    let first = smallest.wrapping_add(numbers[0]);
+    let second = first.wrapping_add(smallest.wrapping_add(numbers[1]));
+    let third = second.wrapping_add(smallest.wrapping_add(numbers[2]));
+    let fourth = third.wrapping_add(smallest.wrapping_add(numbers[3]));
+    let fifth = fourth.wrapping_add(smallest.wrapping_add(numbers[4]));
+    let sixth = fifth.wrapping_add(smallest.wrapping_add(numbers[5]));
+    let seventh = sixth.wrapping_add(smallest.wrapping_add(numbers[6]));
+    let eighth = seventh.wrapping_add(smallest.wrapping_add(numbers[7]));
+    let sums = [
+        last.wrapping_add(first),
+        last.wrapping_add(second),
+        last.wrapping_add(third),
+        last.wrapping_add(fourth),
+        last.wrapping_add(fifth),
+        last.wrapping_add(sixth),
+        last.wrapping_add(seventh),
+        last.wrapping_add(eighth),
+    ];
     proof {
-        assert forall|i: int| 0 <= i < GROUP_LEN implies number_after(
-            first_number@,
-            all@,
-            (start@ + i + 1) as nat,
-        ) == number_after(first_number@, all@, (start@ + i) as nat).wrapping_add(
-            smallest,
-        ).wrapping_add(#[trigger] numbers[i]) by {
-            add_difference(
+        let number = smallest_number@;
+        let added = [0u64, first, second, third, fourth, fifth, sixth, seventh, eighth];
+        assert(0u64.wrapping_add(first) == first);
+        assert forall|i: int|
+            #![trigger added[i]]
+            0 <= i < GROUP_LEN && last.wrapping_add(added[i]) == number_after(
                 first_number@,
                 all@,
                 (start@ + i) as nat,
-                smallest_number@,
+            ) implies last.wrapping_add(added[i + 1]) == number_after(
+            first_number@,
+            all@,
+            (start@ + i + 1) as nat,
+        ) by {
+            assert(all@[start@ + i] == number + numbers[i]);
+            add_to_group(
+                first_number@,
+                all@,
+                start@,
+                i as nat,
+                last,
+                added[i],
+                number,
                 numbers[i],
             );
         }
+        assert(last.wrapping_add(added[0]) == last);
+        assert(sums[0] == last.wrapping_add(added[1]));
+        assert(sums[1] == last.wrapping_add(added[2]));
+        assert(sums[2] == last.wrapping_add(added[3]));
+        assert(sums[3] == last.wrapping_add(added[4]));
+        assert(sums[4] == last.wrapping_add(added[5]));
+        assert(sums[5] == last.wrapping_add(added[6]));
+        assert(sums[6] == last.wrapping_add(added[7]));
+        assert(sums[7] == last.wrapping_add(added[8]));
     }
-    let first = last.wrapping_add(smallest).wrapping_add(numbers[0]);
-    let second = first.wrapping_add(smallest).wrapping_add(numbers[1]);
-    let third = second.wrapping_add(smallest).wrapping_add(numbers[2]);
-    let fourth = third.wrapping_add(smallest).wrapping_add(numbers[3]);
-    let fifth = fourth.wrapping_add(smallest).wrapping_add(numbers[4]);
-    let sixth = fifth.wrapping_add(smallest).wrapping_add(numbers[5]);
-    let seventh = sixth.wrapping_add(smallest).wrapping_add(numbers[6]);
-    let eighth = seventh.wrapping_add(smallest).wrapping_add(numbers[7]);
-    [first, second, third, fourth, fifth, sixth, seventh, eighth]
+    sums
 }
 
 /// Reads `count` differences one after the other, from the one at `first` on, and adds them up.

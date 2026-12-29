@@ -15,9 +15,16 @@ verus! {
 
 pub struct SplitBytes {
     buffers: Vec<Bytes>,
+    /// How many bytes they have together. `None` if these are more than there can be.
+    len: Option<usize>,
 }
 
 impl SplitBytes {
+    #[verifier::type_invariant]
+    spec fn has_len(self) -> bool {
+        self.len matches Some(len) ==> len == joined(self.buffers@).len()
+    }
+
     /// All of them, one buffer after the other.
     pub closed spec fn bytes(&self) -> Seq<u8> {
         joined(self.buffers@)
@@ -36,7 +43,8 @@ impl SplitBytes {
         proof {
             assert(joined(buffers@) =~= buffer_bytes(buffer));
         }
-        SplitBytes { buffers }
+        let len = Some(buffers[0].len());
+        SplitBytes { buffers, len }
     }
 
     /// Those of all `buffers`, without the first `skipped` ones. This does not copy them.
@@ -89,7 +97,8 @@ impl SplitBytes {
         proof {
             assert(buffers@.take(buffers.len() as int) =~= buffers@);
         }
-        SplitBytes { buffers: kept }
+        let len = count_bytes_of(&kept);
+        SplitBytes { buffers: kept, len }
     }
 
     /// Without the first `count` bytes.
@@ -122,27 +131,13 @@ impl SplitBytes {
         ensures
             result matches Ok(count) ==> count == self.bytes().len(),
     {
-        let mut count: usize = 0;
         proof {
-            nothing_is_joined();
-            assert(self.buffers@.take(0) =~= Seq::empty());
+            use_type_invariant(self);
         }
-        for i in 0..self.buffers.len()
-            invariant
-                count == joined(self.buffers@.take(i as int)).len(),
-        {
-            proof {
-                joined_up_to(self.buffers@, i as int);
-            }
-            let Some(more) = count.checked_add(self.buffers[i].len()) else {
-                return Err(create_error("a page has more bytes than there can be"));
-            };
-            count = more;
+        match self.len {
+            Some(len) => Ok(len),
+            None => Err(create_error("a page has more bytes than there can be")),
         }
-        proof {
-            assert(self.buffers@.take(self.buffers.len() as int) =~= self.buffers@);
-        }
-        Ok(count)
     }
 
     /// The buffer that has the byte at `position`, and where. `None` if there are less bytes.
@@ -237,6 +232,31 @@ impl SplitBytes {
         }
         Ok(Bytes::from(copied))
     }
+}
+
+/// How many bytes `buffers` have together. `None` if these are more than there can be.
+fn count_bytes_of(buffers: &Vec<Bytes>) -> (count: Option<usize>)
+    ensures
+        count matches Some(count) ==> count == joined(buffers@).len(),
+{
+    let mut count: usize = 0;
+    proof {
+        nothing_is_joined();
+        assert(buffers@.take(0) =~= Seq::empty());
+    }
+    for i in 0..buffers.len()
+        invariant
+            count == joined(buffers@.take(i as int)).len(),
+    {
+        proof {
+            joined_up_to(buffers@, i as int);
+        }
+        count = count.checked_add(buffers[i].len())?;
+    }
+    proof {
+        assert(buffers@.take(buffers.len() as int) =~= buffers@);
+    }
+    Some(count)
 }
 
 /// Whether `part` are the bytes from `start` on.
