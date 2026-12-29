@@ -55,6 +55,8 @@ query as it is, with its literals as arguments, and returns its answer.
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.18 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.22 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
 | `customers_returning_most_to_stores` | q01 | 0.29 s | 0.10 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
+| `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.36 s | the same row; also for other arguments (0.51 s → 0.33 s) |
+| `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.35 s | the same row; also for other arguments |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -220,4 +222,8 @@ Notes:
   stores of the state and averages only such stores, so the returns are selected by those stores
   (41 of 1,002) and by the days of the year while they are read; `other_stores.rs` shows that no
   sum mixes returns of wanted and other stores and that the other sums join with nothing.
+- The two `…_for_shopper_groups` functions are plans on the kit with four and three key chains
+  (the groups of shoppers first, the days last). They gain little: a third of their time is the
+  kit's filter on the six million addresses and the 1.9 million groups, which evaluates the
+  plan's condition row by row through `Value`s, about a hundred times what the comparison needs.
 

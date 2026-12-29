@@ -53,6 +53,9 @@ Three more facts are for chains that do not send the same rows every time, and f
 | `kit_join_ranges.rs` | `join_on_compared_columns(chain, others, types, (key, compare, other_key), outputs)` | `project(filter(product(chain, others), compared_columns(..)), joined_columns(..))`: the one condition says that a column of the first is less or greater than a column of the second. A sub-query with one row that every row is compared with is such a node | `pipeline::join::range_join` |
 | `kit_join_kinds.rs` | `keep_rows_with_match`, `keep_rows_without_match`, `left_join_on_equal_columns` | `project(semi_join(rows, others, equal_columns(..)), read_columns(output))`, the same with `anti_join`, and `project(left_join(rows, others, equal_columns(..), n), joined_columns(..))` | `pipeline::join::join` with `ProbeSemi`, `ProbeAnti`, `ProbeOuter` |
 | `kit_lost_rows.rs` | `has_all_but`, `sends_all_but`; `join_loses_no_other_rows`, `join_with_lost_loses_no_other_rows`, `join_misses_no_row`, `join_with_lost_misses_no_row`, `filter_loses_no_other_rows`, `projection_loses_no_other_rows`, `all_rows_are_sent`, `rows_never_lost_are_sent`, `more_rows_can_be_lost` | lemmas only: a chain that left out rows which a later join drops still gives the rows of the plan | the per-run facts of `kit_rows` |
+| `kit_joined_keys.rs` | `has_equal_columns`, `projected_row_has_all_columns`, `first_of_pair_has_a_key`, `second_of_pair_has_a_key` | lemmas only, for the premises of `kit_lost_rows` after the selective scan (`page_select_for_plan.rs`): a pair of rows that passes `column = key column` has, in that column, a key of the other input (`is_equal_to_a_key`); a row of a projection has one value for each expression | `page_key_chains::is_equal_to_a_key` |
+| `kit_join_conditions.rs` | `other_conditions_can_come_after` | lemma only: `join_on_equal_columns` with the outputs of the plan and then `keep_rows` with the other conditions, written for the kept columns, is the plan's join with all its conditions | the definitions of `filter` and `project` |
+| `kit_distinct_keys.rs` | `has_each_key_once`, `rows_with_a_key`; `join_with_distinct_keys_reads_the_rows`, `rows_with_a_key_can_be_projected_later`, `scanned_numbers_are_numbers` | lemmas only: a join on `column = key` with rows that have each key once, which takes nothing else from them, returns the rows that have a key, each once, with the key read from the row itself. No step shows `has_each_key_once` of a chain yet | `kit_join_order`, `page_key_chains` |
 | `kit_bound.rs` | `count_rows_up_to(chain, most, checked, types)` | no node: the rows as they are, but the query fails if a worker gets more than `most` rows, or a decimal of 18 digits or more in the columns `checked` | a `Unary` operator of its own |
 | `kit_group.rs` | `group_rows(chain, keys, functions, types)`, `distinct_rows(chain, keys, types)`, `aggregate_all_rows(chain, functions, types)` with `GroupFunction::{CountStar, Count, Sum, Min, Max}` of a column | `aggregate(rows, read_columns(keys), functions)`, with keys and functions, with keys only (a `DISTINCT`), and without keys (one row) | `group_by_aggregate` with `RowKeyExtractor`, `aggregate` |
 | `kit_group_keys.rs` | `can_be_group_keys`, `return_keys_with_their_types` | no node: the step inside `group_rows` and `distinct_rows` that reads the days and booleans among the keys again, which pivot's `GROUP BY` returns as numbers | `Batch::reinterpret_column` |
@@ -148,6 +151,36 @@ lemma call:
 
 The premise of a join's lemma is shown with `keys_are_compared`, `one_key_matches` and
 `columns_are_kept`, as for `joins_can_be_regrouped`.
+
+The scan that leaves rows out is `select_rows_with_keys` of `page_select_for_plan.rs`: it takes
+the chains with the keys and says `sends_all_but` with `has_key_of_no_row`. A plan names what a
+row lacks after each join as a predicate of its own ("is on no day or in no store that is asked
+for"), and shows the premise of a join's lemma with `first_of_pair_has_a_key` or
+`second_of_pair_has_a_key` of `kit_joined_keys.rs`: a row that passes `column = key column`
+with a row of the chain does have one of its keys, so it lacks another one.
+
+## A join with more conditions
+
+`join_on_equal_columns` and `join_keeping_first` only compare columns for equality. Where the
+join of a plan has another condition as well, a chain makes the join on the equal columns,
+filters with `keep_rows`, and picks the columns of the plan. Three lemmas say that this is the
+plan's one join; the first is in the kit, the other two are in the folders of the functions
+that needed them:
+
+- `other_conditions_can_come_after` (`kit_join_conditions.rs`): the join keeps exactly the
+  outputs of the plan, and the other conditions are written again for those columns. No pick
+  afterwards. Its premise is asked for every pair of rows, also for pairs that are not rows of
+  the inputs, so it has to be shown from the expressions alone.
+- `join_then_filter_is_one_join` (`stores_by_return_delay/answer_plan/join_then_filter.rs`): a
+  projection after the filter, and a premise only for a row of each input. With a join that
+  keeps all columns of both rows, the filter has the other conditions as the plan writes them,
+  and the premise is only that a pair has as many columns as the join keeps.
+  `store_quantity_for_shopper_groups` uses it like that.
+- `join_can_filter_later` (`big_spenders_on_a_color/answer_plan/join_then_filter.rs`): the
+  same, and the second input may get a computed column before the join, for a condition with a
+  call in it. It is the most general of the three: without a computed column it says what the
+  second says, and the second with the plan's outputs at the join says what the first says for
+  rows of the inputs.
 
 ## Limits
 
