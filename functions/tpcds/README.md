@@ -33,6 +33,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
+| `weekly_remote_sales_growth` | q02 | 7.98 s | 0.238 s | the same 2,513 rows in the same order; also for another year (7.98 s → 0.238 s) |
 | `best_and_worst_items` | q44 | 2.24 s | 2.31 s | the same 10 rows in the same order; also for another store. Not faster, see the notes |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
@@ -76,3 +77,8 @@ Notes:
   would do. The ending (rank, join on rank, join with the items, sort) runs on pivot's own
   operators; `answer_plan/inner_join.rs`, `ranked_rows.rs` and `pair_maps.rs` are not specific to
   this query.
+- `weekly_remote_sales_growth` is the first function whose ending is written with the files in
+  `kit/`: the sums per week come from the operators of `weekly_remote_sales`, and the rest of the
+  plan (two filtered scans of the dates, three joins, the ratios, the sort) is mirrored node by
+  node on pivot's own operators, each step with a proved promise in the words of the definition.
+  The ending costs under 15 ms. `kit/README.md` says what each file guarantees.
