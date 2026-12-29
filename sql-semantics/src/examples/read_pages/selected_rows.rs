@@ -27,49 +27,6 @@ const FEWEST_IN_BLOCK: usize = 16;
 /// So many rows that follow each other are read without a block.
 const LONG_STRETCH: usize = 64;
 
-/// Whether the positions are ascending, so that no row is there twice.
-pub fn have_row_order(positions: &[u32]) -> (are_in_order: bool)
-    ensures
-        are_in_order ==> is_ascending(positions@),
-{
-    if positions.is_empty() {
-        return true;
-    }
-    let mut are_in_order = true;
-    for i in 1..positions.len()
-        invariant
-            0 < positions.len(),
-            are_in_order ==> is_ascending(positions@.take(i as int)),
-    {
-        let is_next = positions[i - 1] < positions[i];
-        proof {
-            let earlier = positions@.take(i as int);
-            let all = positions@.take(i + 1);
-            if are_in_order && is_next {
-                assert forall|a: int, b: int| 0 <= a < b < all.len() implies all[a] < all[b] by {
-                    assert(all[a] == positions[a] && all[b] == positions[b]);
-                    assert(earlier[i - 1] == positions[i - 1]);
-                    if b < i {
-                        assert(earlier[a] < earlier[b]);
-                    } else if a < i - 1 {
-                        assert(earlier[a] < earlier[i - 1]);
-                    }
-                }
-            }
-        }
-        // The compiler does this for several positions at once, as there is no branch.
-        are_in_order = if is_next {
-            are_in_order
-        } else {
-            false
-        };
-    }
-    proof {
-        assert(positions@.take(positions.len() as int) =~= positions@);
-    }
-    are_in_order
-}
-
 pub proof fn positions_are_apart(positions: Seq<u32>, i: int, j: int)
     requires
         is_ascending(positions),
