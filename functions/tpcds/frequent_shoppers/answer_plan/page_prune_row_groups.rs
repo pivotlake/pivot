@@ -1,14 +1,16 @@
 //! Row groups that a selective scan does not have to decode: those in which no row can hold an
-//! allowed key of its first filter, as far as the smallest and the largest value of the column
-//! in the row group tell.
+//! allowed key of one of its filters, as far as the smallest and the largest value of the
+//! filter's column in the row group tell.
 //!
-//! The plan creates a `KeyRange`, two slots for the smallest and the largest allowed key, and
-//! the filter of row groups that reads them (`leave_out_row_groups_without_keys`). The keys are
-//! only known while the query runs: whoever makes the `AllowedKeys` publishes their range with
-//! `KeyRange::publish` before it creates the operator that scans.
+//! The plan creates a `KeyRange` for a filter, two slots for the smallest and the largest
+//! allowed key, and the filter of row groups that reads them: `leave_out_row_groups_without_keys`
+//! for one filter, `leave_out_row_groups_without_a_key` for all filters of a selection. The keys
+//! are only known while the query runs: whoever makes the `AllowedKeys` publishes their range
+//! with `KeyRange::publish` before it creates the operator that scans.
 
 use super::page_select_rows::{
-    AllowedKeys, KeySet, MOST_WORDS_WITH_KEYS, is_allowed_key, leaves_out_only_without_keys,
+    AllowedKeys, KeySet, MOST_WORDS_WITH_KEYS, Selection, is_allowed_key,
+    leaves_out_only_without_keys,
 };
 use dispatch::{BoundarySlot, UnaryError};
 use parquet_engine::{ParquetTable, RowGroupFilter};
@@ -198,6 +200,182 @@ pub fn leave_out_row_groups_without_keys(
                     }
                     assert(false);
                 }
+            }
+        }
+    }
+    filter
+}
+
+/// Whether `predicates` compare the column of each of the first `low_count` filters with the
+/// slot of its smallest key, and after those that of each of the first `high_count` filters
+/// with the slot of its largest key.
+spec fn compare_with_ranges(
+    predicates: Seq<DynamicScanPredicate>,
+    columns: Seq<usize>,
+    ranges: Seq<KeyRange>,
+    low_count: int,
+    high_count: int,
+) -> bool {
+    &&& predicates.len() == low_count + high_count
+    &&& forall|p: int|
+        0 <= p < low_count ==> {
+            &&& (#[trigger] predicates[p]).column_idx == columns[p]
+            &&& predicates[p].compare_type == planner::expression::CompareType::GreaterEqual
+            &&& predicates[p].slot == ranges[p].lowest
+        }
+    &&& forall|p: int|
+        low_count <= p < low_count + high_count ==> {
+            &&& (#[trigger] predicates[p]).column_idx == columns[p - low_count]
+            &&& predicates[p].compare_type == planner::expression::CompareType::LessEqual
+            &&& predicates[p].slot == ranges[p - low_count].highest
+        }
+}
+
+/// A row group that such a predicate rules out holds no allowed key of the predicate's filter.
+proof fn ruled_out_row_group_holds_no_key(
+    selection: Selection,
+    predicate: DynamicScanPredicate,
+    range: KeyRange,
+    row_group: int,
+    f: int,
+    is_low: bool,
+)
+    requires
+        0 <= f < selection.key_sets.len(),
+        0 <= row_group < selection.table.rows_by_row_group().len(),
+        range.is_of(selection.key_sets[f]),
+        predicate.column_idx == selection.columns[selection.filter_columns[f] as int],
+        is_low ==> predicate.compare_type == planner::expression::CompareType::GreaterEqual
+            && predicate.slot == range.lowest,
+        !is_low ==> predicate.compare_type == planner::expression::CompareType::LessEqual
+            && predicate.slot == range.highest,
+        can_rule_out(predicate, selection.table.rows_by_row_group()[row_group]),
+    ensures
+        selection.holds_no_key_of(row_group, f),
+{
+    let rows = selection.table.rows_by_row_group()[row_group];
+    let keys = selection.key_sets[f];
+    let column = predicate.column_idx as int;
+    let value = choose|value: Value|
+        {
+            &&& value != Value::Null
+            &&& #[trigger] predicate.slot.allows(value)
+            &&& forall|i: int|
+                0 <= i < rows.len() ==> evaluate(condition_with(predicate, value), #[trigger] rows[i])
+                    != Value::Boolean(true)
+        };
+    assert forall|i: int| 0 <= i < rows.len() implies !is_allowed_key(
+        keys,
+        (#[trigger] rows[i])[column],
+    ) by {
+        let row = rows[i];
+        reveal_with_fuel(evaluate, 2);
+        assert(evaluate(condition_with(predicate, value), row) == compare(
+            row[column],
+            name_comparison(predicate.compare_type),
+            value,
+        ));
+        if is_allowed_key(keys, row[column]) {
+            let key = row[column]->Integer_0;
+            assert(keys(key as i32 as int));
+            if is_low {
+                assert(is_at_most_keys(keys)(value));
+            } else {
+                assert(is_at_least_keys(keys)(value));
+            }
+            assert(false);
+        }
+    }
+}
+
+/// A filter that leaves out a row group of `table` if, for one of the filters of `selection`,
+/// its values in the column of that filter are all below the smallest or all above the largest
+/// key that is published in the range of the filter. Filter `f` has the column `columns[f]` of
+/// the table and the range `ranges[f]`. None if pivot makes no filter.
+pub fn leave_out_row_groups_without_a_key(
+    table: &ParquetTable,
+    columns: &Vec<usize>,
+    ranges: &Vec<KeyRange>,
+    selection: Ghost<Selection>,
+) -> (filter: Option<RowGroupFilter>)
+    requires
+        selection@.table == *table,
+        columns.len() == ranges.len() == selection@.key_sets.len(),
+        forall|f: int|
+            0 <= f < columns.len() ==> {
+                &&& (#[trigger] columns[f]) == selection@.columns[selection@.filter_columns[f] as int]
+                &&& columns[f] < table.column_types().len()
+                &&& table.column_types()[columns[f] as int] == Type::Int32
+                &&& (#[trigger] ranges[f]).is_of(selection@.key_sets[f])
+            },
+    ensures
+        selection@.can_prune_with(filter),
+{
+    let ghost selection = selection@;
+    let count = columns.len();
+    let mut predicates: Vec<DynamicScanPredicate> = Vec::new();
+    for f in 0..count
+        invariant
+            count == columns.len() == ranges.len(),
+            compare_with_ranges(predicates@, columns@, ranges@, f as int, 0),
+    {
+        predicates.push(
+            DynamicScanPredicate {
+                column_idx: columns[f],
+                compare_type: planner::expression::CompareType::GreaterEqual,
+                slot: ranges[f].lowest.clone(),
+            },
+        );
+    }
+    for f in 0..count
+        invariant
+            count == columns.len() == ranges.len(),
+            compare_with_ranges(predicates@, columns@, ranges@, count as int, f as int),
+    {
+        predicates.push(
+            DynamicScanPredicate {
+                column_idx: columns[f],
+                compare_type: planner::expression::CompareType::LessEqual,
+                slot: ranges[f].highest.clone(),
+            },
+        );
+    }
+    let ghost given = predicates@;
+    proof {
+        assert forall|p: int| 0 <= p < given.len() implies {
+            let DynamicScanPredicate { column_idx, slot, .. } = #[trigger] given[p];
+            &&& column_idx < table.column_types().len()
+            &&& slot.value_type() == table.column_types()[column_idx as int]
+            &&& slot.value_type() == Type::Int32
+        } by {
+            let f = if p < count { p } else { p - count };
+            assert(ranges[f].is_of(selection.key_sets[f]));
+            assert(given[p].column_idx == columns[f]);
+        }
+    }
+    let filter = table.build_row_group_filter(predicates);
+    proof {
+        if filter is Some {
+            let filter = filter->Some_0;
+            let row_groups = table.rows_by_row_group();
+            assert forall|row_group: int|
+                0 <= row_group < row_groups.len() && #[trigger] filter.can_leave_out(
+                    table.row_group(row_group),
+                ) implies selection.holds_no_key_of_a_filter(row_group) by {
+                let p = choose|p: int|
+                    0 <= p < given.len() && can_rule_out(#[trigger] given[p], row_groups[row_group]);
+                let f = if p < count { p } else { p - count };
+                assert(ranges[f].is_of(selection.key_sets[f]));
+                assert(given[p].column_idx == columns[f]);
+                ruled_out_row_group_holds_no_key(
+                    selection,
+                    given[p],
+                    ranges[f],
+                    row_group,
+                    f,
+                    p < count,
+                );
+                assert(selection.holds_no_key_of(row_group, f));
             }
         }
     }

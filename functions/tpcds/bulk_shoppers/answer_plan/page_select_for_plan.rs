@@ -20,17 +20,39 @@
 //! plan, and `equal_values_have_a_key` shows what they ask for. A plan that does not need a
 //! filter column after the scan leaves it out at the join.
 //!
-//! The first filter also leaves out whole row groups: those whose smallest and largest value in
-//! its column are outside the range of its keys are not read at all. So it should be the filter
-//! of the column that the table is stored by.
+//! The order of the filters is the order in which they are looked at. The first one is looked
+//! at for every row of the row groups that are read, each later one only for the rows that
+//! passed those before it: so the first filter should be the one that the fewest rows pass.
+//!
+//! Every filter also leaves out whole row groups, whichever place it has: a row group whose
+//! smallest and largest value in the filter's column are outside the range of its keys is not
+//! read at all. A filter of the column that the table is stored by does that well, and does
+//! not have to come first for it.
+//!
+//! What a column costs depends on its place and on how the file stores it. A page is what one
+//! column has for one row group.
+//! - The first filter: a page with a dictionary costs a look at each run of its positions, and
+//!   a page that stores the differences between its values is decoded whole.
+//! - A later filter or a column that is only sent: a page without a row that is left is not
+//!   opened. In a page with one, everything before the last such row is still passed, because
+//!   runs have no index: one step for each run of levels and for each run of positions,
+//!   however few rows are read. A column whose values repeat over neighbouring rows has many
+//!   short runs and costs the most to pass; NULLs that are spread over the rows make as many
+//!   runs of levels.
+//! - A page that stores differences is decoded whole when its first row is read, as a value is
+//!   the sum of all differences before it: one row of it costs as much as all. The file
+//!   stores a column so that has too many distinct values for a dictionary.
+//! - This holds for columns of 32-bit integers and of decimals of at most 18 digits that the
+//!   file stores as 32-bit integers. Any other column is read by the reader of the spec
+//!   library, which first marks every row of the page that has a value.
 
 use super::kit_lost_rows::{has_all_but, sends_all_but};
 use super::kit_rows::sends_exactly;
 use super::page_key_chains::{
-    KeyBatch, are_batches_of_chains, are_equal, is_equal_to_a_key, keys_in_column,
-    list_keys_of_chain, unite_key_chains,
+    KeyBatch, are_batches_of_chains, are_equal, ends_after, has_run_to_its_end, is_equal_to_a_key,
+    keys_in_column, list_keys_of_chain, unite_key_chains,
 };
-use super::page_prune_row_groups::{KeyRange, leave_out_row_groups_without_keys};
+use super::page_prune_row_groups::{KeyRange, leave_out_row_groups_without_a_key};
 use super::page_requested_ranges::{ReadRange, plan_late_requests, read_requested_ranges};
 use super::page_select_requested::{
     RowGroupShare, SelectRequestedRows, select_requested_rows_after, selecting_definitions,
@@ -284,8 +306,8 @@ struct SelectorParts {
     key_columns: Vec<usize>,
     filter_columns: Vec<usize>,
     column_types: Vec<Type>,
-    /// Where the range of the keys of the first filter is published, for `pruning` to read.
-    range: KeyRange,
+    /// Where the range of the keys of each filter is published, for `pruning` to read.
+    ranges: Vec<KeyRange>,
     pruning: Option<RowGroupFilter>,
     share: RowGroupShare,
 }
@@ -300,7 +322,9 @@ impl SelectorParts {
         &&& selection.is_valid()
         &&& selection.can_prune_with(self.pruning)
         &&& self.share.is_for(selection)
-        &&& self.range.is_of(selection.key_sets[0])
+        &&& self.ranges.len() == selection.key_sets.len()
+        &&& forall|f: int|
+            0 <= f < self.ranges.len() ==> (#[trigger] self.ranges[f]).is_of(selection.key_sets[f])
         &&& self.filter_columns@ == selection.filter_columns
         &&& self.column_types@ == selection.column_types
         &&& selection.sent_columns == all_columns(self.column_types.len() as nat)
@@ -313,9 +337,9 @@ impl SelectorParts {
             }
     }
 
-    /// The operator of one worker: it makes the flags of the keys of each chain, publishes the
-    /// range of the first, and asks for the row groups of the worker that can hold a key of
-    /// that range. If it cannot make the flags, the operator fails when it gets rows to read.
+    /// The operator of one worker: it makes the flags of the keys of each chain, publishes
+    /// their ranges, and asks for the row groups of the worker that can hold a key of each
+    /// range. If it cannot make the flags, the operator fails when it gets rows to read.
     fn create_operator(
         self,
         keys: AllSent<KeyBatch>,
@@ -351,6 +375,16 @@ impl SelectorParts {
             );
             match listed {
                 Ok(allowed) => {
+                    match self.ranges[f].publish(&allowed, Ghost(selection.key_sets[f as int])) {
+                        Ok(_) => {},
+                        Err(_) => {
+                            return SelectRequestedRows::create_failing(
+                                "the range of the keys could not be published",
+                                self.share,
+                                Ghost(selection),
+                            );
+                        },
+                    }
                     filters.push(allowed);
                 },
                 Err(message) => {
@@ -362,16 +396,6 @@ impl SelectorParts {
                 },
             }
             f += 1;
-        }
-        match self.range.publish(&filters[0], Ghost(selection.key_sets[0])) {
-            Ok(_) => {},
-            Err(_) => {
-                return SelectRequestedRows::create_failing(
-                    "the range of the keys could not be published",
-                    self.share,
-                    Ghost(selection),
-                );
-            },
         }
         let mut sent_columns: Vec<usize> = Vec::with_capacity(self.column_types.len());
         for column in 0..self.column_types.len()
@@ -427,7 +451,9 @@ fn create_with_keys(
 /// small chains: the rows that have a key of every chain. Chain `f` sends `key_rows[f]`, with
 /// its keys in column `key_columns[f]`; a row is sent if, for every `f`, its column
 /// `filter_columns[f]` (a place in `columns`) is equal to the key of one of them. The chains run
-/// to their end before the table is read.
+/// to their end before the table is read, so the returned chain can only be finished if each of
+/// them can be: what a step of such a chain makes sure of before it finishes is true whenever
+/// the returned chain has finished.
 pub fn select_rows_with_keys(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -474,8 +500,10 @@ pub fn select_rows_with_keys(
             ),
             types@,
         ),
+        forall|f: int| 0 <= f < key_chains.len() ==> ends_after(chain, #[trigger] key_chains[f]),
 {
     let ghost read = columns@;
+    let ghost all_key_chains = key_chains@;
     let ghost selection = selection_with_keys(
         &**table,
         read,
@@ -500,7 +528,29 @@ pub fn select_rows_with_keys(
         assert(selection.is_valid());
     }
     let keys = unite_key_chains(key_chains, Ghost(key_rows), Ghost(key_types));
-    let first_column = columns[filter_columns[0]];
+    // The column of each filter in the table.
+    let mut filtered: Vec<usize> = Vec::with_capacity(filter_columns.len());
+    for f in 0..filter_columns.len()
+        invariant
+            filtered.len() == f,
+            selection.is_valid(),
+            selection.filter_columns == filter_columns@,
+            selection.columns == columns@,
+            selection.column_types == types@,
+            selection.table == **table,
+            has_readable_columns(table.column_types(), columns@),
+            types@ == pick_columns(table.column_types(), columns@),
+            forall|g: int|
+                0 <= g < f ==> {
+                    &&& (#[trigger] filtered[g]) == columns[filter_columns[g] as int]
+                    &&& filtered[g] < table.column_types().len()
+                    &&& table.column_types()[filtered[g] as int] == Type::Int32
+                },
+    {
+        assert(selection.filter_columns[f as int] < selection.columns.len());
+        assert(types[filter_columns[f as int] as int] == Type::Int32);
+        filtered.push(columns[filter_columns[f]]);
+    }
     let worker_count = dispatcher.worker_count();
     let (ranges, senders, Ghost(requests)) = read_requested_ranges(
         dispatcher,
@@ -528,9 +578,13 @@ pub fn select_rows_with_keys(
             columns.len() > 0,
             has_readable_columns(table.column_types(), read),
             types@ == selection.column_types,
-            first_column == columns[filter_columns[0] as int],
-            first_column < table.column_types().len(),
-            table.column_types()[first_column as int] == Type::Int32,
+            filtered.len() == filter_columns.len() == selection.key_sets.len(),
+            forall|g: int|
+                0 <= g < filtered.len() ==> {
+                    &&& (#[trigger] filtered[g]) == columns[filter_columns[g] as int]
+                    &&& filtered[g] < table.column_types().len()
+                    &&& table.column_types()[filtered[g] as int] == Type::Int32
+                },
             key_columns.len() == key_rows.len() == key_types.len(),
             forall|f: int|
                 0 <= f < key_columns.len() ==> {
@@ -550,12 +604,20 @@ pub fn select_rows_with_keys(
                     ==> #[trigger] creates_after(create[w], all_keys, definitions[w]),
     {
         let worker = create.len();
-        let range = KeyRange::create(Ghost(selection.key_sets[0]));
-        let pruning = leave_out_row_groups_without_keys(
+        let mut ranges: Vec<KeyRange> = Vec::with_capacity(filtered.len());
+        for f in 0..filtered.len()
+            invariant
+                ranges.len() == f,
+                filtered.len() == selection.key_sets.len(),
+                forall|g: int| 0 <= g < f ==> (#[trigger] ranges[g]).is_of(selection.key_sets[g]),
+        {
+            ranges.push(KeyRange::create(Ghost(selection.key_sets[f as int])));
+        }
+        let pruning = leave_out_row_groups_without_a_key(
             table,
-            first_column,
-            &range,
-            Ghost(selection.key_sets[0]),
+            &filtered,
+            &ranges,
+            Ghost(selection),
         );
         let share = RowGroupShare {
             sender,
@@ -568,7 +630,7 @@ pub fn select_rows_with_keys(
             key_columns: copy_numbers(&key_columns),
             filter_columns: copy_numbers(&filter_columns),
             column_types: copy_types(types),
-            range,
+            ranges,
             pruning,
             share,
         };
@@ -596,6 +658,17 @@ pub fn select_rows_with_keys(
             chain.can_send(sent, true) implies rows_of_workers(sent) == selection.selected_of(all) by {
             assert(rows.can_send(sent, true));
             rows_of_workers_are_rows_of_batches(sent);
+        }
+        assert forall|f: int| 0 <= f < all_key_chains.len() implies ends_after(
+            chain,
+            #[trigger] all_key_chains[f],
+        ) by {
+            assert(ends_after(keys, all_key_chains[f]));
+            assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+                chain.can_send(sent, true) implies has_run_to_its_end(all_key_chains[f]) by {
+                assert(rows.can_send(sent, true));
+                let taken = choose|taken: Seq<Seq<KeyBatch>>| #[trigger] keys.can_send(taken, true);
+            }
         }
     }
     chain

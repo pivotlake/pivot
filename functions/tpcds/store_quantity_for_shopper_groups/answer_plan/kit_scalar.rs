@@ -78,7 +78,9 @@ pub fn int64_numbers() -> (numbers: ExecNumberType)
     ExecNumberType::Integer { smallest: i64::MIN as i128, largest: i64::MAX as i128 }
 }
 
-fn check_comparison(compare_type: CompareType, is_less: bool, is_equal: bool) -> (is_true: bool)
+/// Whether a comparison of `compare_type` holds for two values of which the first is less than
+/// the second, or equal to it, or neither.
+pub fn check_comparison(compare_type: CompareType, is_less: bool, is_equal: bool) -> (is_true: bool)
     ensures
         is_true == is_comparison_true(compare_type, is_less, is_equal),
 {
@@ -106,7 +108,7 @@ fn find_place(value: f64) -> (place: i128)
 }
 
 /// Whether `left` sorts before `right` byte by byte, and whether both are the same.
-fn compare_bytes(left: &[u8], right: &[u8]) -> (order: (bool, bool))
+pub fn compare_bytes(left: &[u8], right: &[u8]) -> (order: (bool, bool))
     ensures
         order.0 == are_bytes_before(left@, right@),
         order.1 == (left@ == right@),

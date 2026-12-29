@@ -98,6 +98,18 @@ pub open spec fn are_batches_of_chain(
             )
 }
 
+/// Whether `chain` can only be finished if `source` can be: whenever the one has run to its end,
+/// the other one has too.
+pub open spec fn ends_after<T, C: Chain<T>>(chain: C, source: RecordBatchOperatorSpec) -> bool {
+    forall|sent: Seq<Seq<T>>| #[trigger]
+        chain.can_send(sent, true) ==> has_run_to_its_end(source)
+}
+
+/// Whether `chain` can have run to its end.
+pub open spec fn has_run_to_its_end(chain: RecordBatchOperatorSpec) -> bool {
+    exists|taken: Seq<Seq<RecordBatch>>| #[trigger] chain.can_send(taken, true)
+}
+
 /// Whether `chain`, once it is finished, has sent the batches of chain number `number`.
 pub open spec fn sends_batches_of_chain<C: Chain<KeyBatch>>(
     chain: C,
@@ -205,6 +217,7 @@ proof fn named_batches_are_of_the_chain<
     ensures
         named.worker_count() == batches.worker_count(),
         sends_batches_of_chain(named, chain, rows, types),
+        ends_after(named, batches),
 {
     let functions = choose|functions: Seq<F>|
         {
@@ -230,6 +243,7 @@ proof fn named_batches_are_of_the_chain<
                 &&& #[trigger] can_bring(batches, sent, received, true)
                 &&& operators_can_send(definitions, received, named_sent, true)
             };
+        assert(has_run_to_its_end(batches));
         assert(arrives_at_any_worker(sent, received, true));
         assert(have_types(sent, types));
         rows_of_workers_are_rows_of_batches(sent);
@@ -304,6 +318,7 @@ fn name_chain_of_batches(
     ensures
         named.worker_count() == batches.worker_count(),
         sends_batches_of_chain(named, chain, rows, types),
+        ends_after(named, batches),
 {
     let ghost no_function = None;
     let builder = move || -> (function: _)
@@ -343,8 +358,10 @@ pub fn unite_key_chains(
         keys.worker_count() == chains[0].worker_count(),
         forall|items: Seq<KeyBatch>| #[trigger]
             can_be_all_sent(keys, items) ==> are_batches_of_chains(items, key_rows, key_types),
+        forall|f: int| 0 <= f < chains.len() ==> ends_after(keys, #[trigger] chains[f]),
 {
     let ghost count = chains.len() as int;
+    let ghost all_chains = chains@;
     let ghost worker_count = chains[0].worker_count();
     let mut chains = chains;
     // The chains with their numbers, the last chain first.
@@ -357,9 +374,11 @@ pub fn unite_key_chains(
                     &&& (#[trigger] chains[f]).worker_count() == worker_count
                     &&& sends_exactly(chains[f], key_rows[f], key_types[f])
                 },
+            forall|f: int| 0 <= f < chains.len() ==> #[trigger] chains[f] == all_chains[f],
             forall|i: int|
                 0 <= i < named.len() ==> {
                     &&& (#[trigger] named[i]).worker_count() == worker_count
+                    &&& ends_after(named[i], all_chains[count - 1 - i])
                     &&& sends_batches_of_chain(
                         named[i],
                         (count - 1 - i) as usize,
@@ -397,6 +416,29 @@ pub fn unite_key_chains(
                 assert(all[c] == all_named[count - 1]);
             } else {
                 assert(all[c] == all_named[c - 1]);
+            }
+        }
+        assert forall|f: int| 0 <= f < count implies ends_after(keys, #[trigger] all_chains[f]) by {
+            let c = if f == 0 { 0 } else { count - f };
+            assert(number_of(c) == f);
+            assert(ends_after(all[c], all_chains[f])) by {
+                if c == 0 {
+                    assert(all[c] == all_named[count - 1]);
+                } else {
+                    assert(all[c] == all_named[c - 1]);
+                }
+            }
+            assert forall|sent: Seq<Seq<KeyBatch>>| #[trigger]
+                keys.can_send(sent, true) implies has_run_to_its_end(all_chains[f]) by {
+                let sent_by_chain = choose|sent_by_chain: Seq<Seq<Seq<KeyBatch>>>|
+                    {
+                        let from_chains = sent_by_chain.flatten_alt().flatten_alt().to_multiset();
+                        let sent_on = sent.flatten_alt().to_multiset();
+                        &&& #[trigger] can_send_each(all, sent_by_chain, true)
+                        &&& sent_on.subset_of(from_chains)
+                        &&& sent_on == from_chains
+                    };
+                assert(all[c].can_send(sent_by_chain[c], true));
             }
         }
         assert forall|items: Seq<KeyBatch>| #[trigger]

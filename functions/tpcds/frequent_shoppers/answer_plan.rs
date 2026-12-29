@@ -7,6 +7,7 @@
 //! sales with the three, counts the sales of each ticket and adds the names of the customers.
 
 mod kit_bound;
+mod kit_conditions;
 mod kit_expression;
 mod kit_fail;
 mod kit_filter;
@@ -25,12 +26,17 @@ mod kit_scan;
 mod kit_value;
 mod page_column_rows;
 mod page_key_chains;
+mod page_key_rows;
+mod page_level_counts;
+mod page_levels;
 mod page_prune_row_groups;
 mod page_ranges;
 mod page_requested_ranges;
+mod page_runs;
 mod page_select_for_plan;
 mod page_select_requested;
 mod page_select_rows;
+mod page_sparse_keys;
 mod plan_parts;
 
 use self::kit_expression::{

@@ -792,13 +792,68 @@ pub fn group_rows(
                 group_types(types@, keys@, functions@),
             ),
 {
+    if check_only_add_up(&functions) {
+        group_rows_keeping::<true>(chain, keys, functions, types)
+    } else {
+        group_rows_keeping::<false>(chain, keys, functions, types)
+    }
+}
+
+/// Whether each of `functions` counts or adds up: none is a `Min` or a `Max`.
+pub open spec fn only_add_up(functions: Seq<GroupFunction>) -> bool {
+    forall|i: int|
+        0 <= i < functions.len() ==> !((#[trigger] functions[i]) is Min || functions[i] is Max)
+}
+
+fn check_only_add_up(functions: &Vec<GroupFunction>) -> (only_adds: bool)
+    ensures
+        only_adds == only_add_up(functions@),
+{
+    for i in 0..functions.len()
+        invariant
+            forall|j: int| 0 <= j < i ==> !((#[trigger] functions[j]) is Min || functions[j] is Max),
+    {
+        match functions[i] {
+            GroupFunction::Min(_) | GroupFunction::Max(_) => {
+                return false;
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+/// `group_rows`, with what pivot keeps for each group: if `ONLY_ADDS_UP`, only what counts and
+/// sums need, which is less to do for each row.
+fn group_rows_keeping<const ONLY_ADDS_UP: bool>(
+    chain: RecordBatchOperatorSpec,
+    keys: Vec<usize>,
+    functions: Vec<GroupFunction>,
+    types: &Vec<Type>,
+) -> (groups: RecordBatchOperatorSpec)
+    requires
+        sends_types(chain, types@),
+        can_be_group_keys(types@, keys@),
+        0 < functions.len() <= 64,
+        forall|i: int| 0 <= i < functions.len() ==> (#[trigger] functions[i]).can_be_computed(types@),
+        ONLY_ADDS_UP ==> only_add_up(functions@),
+    ensures
+        groups.worker_count() == chain.worker_count(),
+        sends_types(groups, group_types(types@, keys@, functions@)),
+        forall|rows: Rows| #[trigger]
+            sends_exactly(chain, rows, types@) ==> sends_exactly(
+                groups,
+                aggregate(rows, read_columns(keys@), group_functions(functions@, types@)),
+                group_types(types@, keys@, functions@),
+            ),
+{
     let ghost input = chain;
     let ghost row_types = types@;
     let ghost key_columns = keys@;
     let counted = make_room_for_sums(chain, &functions, types);
     let slots = create_slots(&functions, types);
     let schema = create_key_schema(&keys, types);
-    let ghost grouping = grouping_of::<RowKeyExtractor, Dynamic<i128, false, u8>>(
+    let ghost grouping = grouping_of::<RowKeyExtractor, Dynamic<i128, ONLY_ADDS_UP, u8>>(
         keys@,
         slots@,
         schema,
@@ -808,6 +863,16 @@ pub fn group_rows(
     );
     proof {
         slots_compute_the_functions(slots@, functions@, row_types);
+        assert forall|i: int| 0 <= i < slots.len() implies can_look_up(
+            #[trigger] slots[i],
+            row_types,
+            true,
+            ONLY_ADDS_UP,
+        ) by {
+            assert(functions[i].can_be_computed(row_types));
+            assert(slots[i].kind == functions[i].kind());
+            assert(can_look_up(slots[i], row_types, true, false));
+        }
         assert(grouping.returned_key_types() =~= written_types(pick_columns(row_types, keys@)));
         assert(grouping.output_types() =~= written_types(pick_columns(row_types, keys@))
             + result_types);
@@ -838,7 +903,7 @@ pub fn group_rows(
         assert(can_be_grouped(counted, row_types, grouping, None));
     }
     let key_list = copy_columns(&keys);
-    let groups = counted.group_by_aggregate::<RowKeyExtractor, Dynamic<i128, false, u8>>(
+    let groups = counted.group_by_aggregate::<RowKeyExtractor, Dynamic<i128, ONLY_ADDS_UP, u8>>(
         keys,
         slots,
         None,

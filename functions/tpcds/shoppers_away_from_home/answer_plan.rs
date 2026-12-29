@@ -8,6 +8,7 @@
 //! city, and keeps the tickets that were bought in another city.
 
 mod kit_bound;
+mod kit_conditions;
 mod kit_expression;
 mod kit_fail;
 mod kit_filter;
@@ -27,12 +28,17 @@ mod kit_scan;
 mod kit_value;
 mod page_column_rows;
 mod page_key_chains;
+mod page_key_rows;
+mod page_level_counts;
+mod page_levels;
 mod page_prune_row_groups;
 mod page_ranges;
 mod page_requested_ranges;
+mod page_runs;
 mod page_select_for_plan;
 mod page_select_requested;
 mod page_select_rows;
+mod page_sparse_keys;
 mod plan_parts;
 
 use self::kit_expression::{
@@ -329,12 +335,12 @@ spec fn types_of_sale() -> Seq<Type> {
 spec fn is_left_out(tables: Seq<Rows>, constants: Row) -> spec_fn(Row) -> bool {
     has_key_of_no_row(
         seq![
-            wanted_days(tables, constants),
             wanted_stores(tables, constants),
+            wanted_days(tables, constants),
             wanted_households(tables, constants),
         ],
         seq![0usize, 0usize, 0usize],
-        seq![0usize, 1usize, 2usize],
+        seq![1usize, 0usize, 2usize],
     )
 }
 
@@ -356,9 +362,9 @@ spec fn has_no_household(tables: Seq<Rows>, constants: Row) -> spec_fn(Row) -> b
 }
 
 /// The sales that have the key of one of the days, one of the stores and one of the households:
-/// day, store, household, address, ticket, customer, coupon amount and profit. The days come
-/// first: the sales are stored by their day, so the row groups without a day that is asked for
-/// are left out as a whole.
+/// day, store, household, address, ticket, customer, coupon amount and profit. The stores come
+/// first: the fewest sales have the key of one of them. The sales are stored by their day, so
+/// the row groups without a day that is asked for are still left out as a whole.
 fn scan_wanted_sales(
     dispatcher: &DataFlowDispatcher,
     tables: &[Arc<ParquetTable>],
@@ -412,18 +418,18 @@ fn scan_wanted_sales(
         assert(pick_columns(tables[2].column_types(), columns@) =~= types@);
     }
     let ghost key_rows = seq![
-        wanted_days(all_tables, given),
         wanted_stores(all_tables, given),
+        wanted_days(all_tables, given),
         wanted_households(all_tables, given),
     ];
     let ghost key_types = seq![seq![Type::Int32], seq![Type::Int32], seq![Type::Int32]];
-    let ghost key_chains = seq![days, stores, households];
-    let chains_with_keys = vec![days, stores, households];
-    let (key_columns, filter_columns) = (vec![0, 0, 0], vec![0, 1, 2]);
+    let ghost key_chains = seq![stores, days, households];
+    let chains_with_keys = vec![stores, days, households];
+    let (key_columns, filter_columns) = (vec![0, 0, 0], vec![1, 0, 2]);
     proof {
         assert(chains_with_keys@ =~= key_chains);
         assert(key_columns@ =~= seq![0usize, 0usize, 0usize]);
-        assert(filter_columns@ =~= seq![0usize, 1usize, 2usize]);
+        assert(filter_columns@ =~= seq![1usize, 0usize, 2usize]);
     }
     select_rows_with_keys(
         dispatcher,
@@ -455,8 +461,8 @@ proof fn a_sale_left_out_on_a_day_has_no_store_or_household(
         has_no_store_or_household(tables, constants)(evaluate_each(sale_after_day(), sale + day)),
 {
     let key_rows = seq![
-        wanted_days(tables, constants),
         wanted_stores(tables, constants),
+        wanted_days(tables, constants),
         wanted_households(tables, constants),
     ];
     projected_row_has_all_columns(tables[2], keys_and_amounts_of_sale(), sale);
@@ -468,7 +474,7 @@ proof fn a_sale_left_out_on_a_day_has_no_store_or_household(
     first_of_pair_has_a_key(sale, day, is_day_of_sale(), 0, 0, wanted_days(tables, constants));
     let f = choose|f: int|
         0 <= f < key_rows.len() && !is_equal_to_a_key(
-            sale[seq![0usize, 1usize, 2usize][f] as int],
+            sale[seq![1usize, 0usize, 2usize][f] as int],
             #[trigger] key_rows[f],
             seq![0usize, 0usize, 0usize][f] as int,
         );

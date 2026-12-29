@@ -445,8 +445,8 @@ impl ExecExpression {
                 value.evaluate(columns, row, Ghost(rows))
             },
             ExecExpression::Compare { left, compare_type, right } => {
-                let left = left.evaluate(columns, row, Ghost(rows))?;
-                let right = right.evaluate(columns, row, Ghost(rows))?;
+                let left = left.evaluate_operand(columns, row, Ghost(rows))?;
+                let right = right.evaluate_operand(columns, row, Ghost(rows))?;
                 compare_values(left, *compare_type, right)
             },
             ExecExpression::Not(condition) => {
@@ -458,18 +458,48 @@ impl ExecExpression {
                 Ok(ExecValue::Boolean(input.is_null()))
             },
             ExecExpression::Arithmetic { left, operator, right, result } => {
-                let left = left.evaluate(columns, row, Ghost(rows))?;
-                let right = right.evaluate(columns, row, Ghost(rows))?;
+                let left = left.evaluate_operand(columns, row, Ghost(rows))?;
+                let right = right.evaluate_operand(columns, row, Ghost(rows))?;
                 calculate_values(left, operator, right, *result)
             },
             ExecExpression::Cast { input, target } => {
-                let input = input.evaluate(columns, row, Ghost(rows))?;
+                let input = input.evaluate_operand(columns, row, Ghost(rows))?;
                 cast_value(input, *target)
             },
             ExecExpression::Round { input, places, result } => {
                 let input = input.evaluate(columns, row, Ghost(rows))?;
                 round_value(input, *places, *result)
             },
+        }
+    }
+
+    /// The value of an operand of a comparison or a cast: what `evaluate` returns, but a column
+    /// or a constant is read here, without another call.
+    #[inline]
+    fn evaluate_operand<'a>(
+        &'a self,
+        columns: &'a Vec<ReadColumn<'a>>,
+        row: u32,
+        Ghost(rows): Ghost<Seq<Row>>,
+    ) -> (result: Result<ExecValue<'a>, UnaryError>)
+        requires
+            hold_rows(columns@, rows),
+            row < rows.len(),
+        ensures
+            result matches Ok(value) ==> value@ == evaluate(self@, rows[row as int]),
+        decreases self, 2nat,
+    {
+        match self {
+            ExecExpression::Column(column) => {
+                if *column >= columns.len() {
+                    return Err(create_error("a row does not have the column of an expression"));
+                }
+                assert(columns@[*column as int].holds(rows, *column as int));
+                columns[*column].read(row)
+            },
+            ExecExpression::Constant(value) => Ok(*value),
+            ExecExpression::Text(bytes) => Ok(ExecValue::Text(bytes.as_slice())),
+            _ => self.evaluate(columns, row, Ghost(rows)),
         }
     }
 

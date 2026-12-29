@@ -44,19 +44,19 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 1.04 s | the same 100 rows in the same order; also for another reason (1.44 s → 1.03 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.56 s | the same 100 rows in the same order; also for another month (3.05 s → 0.76 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
-| `frequent_shoppers` | q73 | 0.52 s | 0.175 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 1.01 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `bulk_shoppers` | q34 | 0.55 s | 0.28 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_away_from_home` | q46 | 0.91 s | 0.49 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.25 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `frequent_shoppers` | q73 | 0.52 s | 0.16 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_by_coupon_and_profit` | q79 | 1.52 s | 0.99 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `bulk_shoppers` | q34 | 0.55 s | 0.26 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_away_from_home` | q46 | 0.91 s | 0.38 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.245 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 1.20 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.79 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.74 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.255 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.31 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.19 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
 | `customers_returning_most_to_stores` | q01 | 0.29 s | 0.094 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
-| `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.36 s | the same row; also for other arguments (0.51 s → 0.33 s) |
-| `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.35 s | the same row; also for other arguments |
+| `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.35 s | the same row; also for other arguments (0.51 s → 0.33 s) |
+| `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.28 s | the same row; also for other arguments |
 | `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.37 s | 0.26 s | the same 100 rows in the same order; also for another maker and month (0.44 s → 0.31 s) |
@@ -261,4 +261,14 @@ Notes:
   without a day of the month has no row left for the items and the price, and that is eleven in
   twelve. With the items first the function is no faster than pivot's plan (0.34 s to 0.37 s),
   because the item column, stored as differences, is then decoded in every row group.
+- The order of the selective scan's filters was measured for each of the five plans of shoppers
+  by ticket. The stores go first where the query names a few cities or counties (`bulk_shoppers`
+  0.28 s to 0.26 s, `shoppers_away_from_home` 0.49 s to 0.38 s), the days first in the others,
+  and the households never first (twice the time where it was tried).
+- `keep_rows` of the kit compiles a list of comparisons of a column with a constant, joined by
+  AND and OR, once (`kit_conditions.rs`), and checks a row in the column's own type; any other
+  list is evaluated as before. That is the nine or more comparisons on six million addresses and
+  1.9 million shopper groups of `store_quantity_for_shopper_groups` (0.35 s to 0.28 s).
+- `group_rows` of the kit takes pivot's form of GROUP BY for functions that only add up when
+  none of them is a smallest or a largest value, as pivot's planner does.
 
