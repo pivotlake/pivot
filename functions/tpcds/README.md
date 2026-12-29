@@ -57,6 +57,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_returning_most_to_stores` | q01 | 0.29 s | 0.10 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
 | `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.36 s | the same row; also for other arguments (0.51 s → 0.33 s) |
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.35 s | the same row; also for other arguments |
+| `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -231,4 +232,11 @@ Notes:
   items, with the constant put in its place). It took 0.72 s with pivot's scan of all sales. The
   filter itself is now cheap; the time is in the three sent columns, which are stored as
   differences and decoded a page at a time, and every page has a sale of the store.
+- `catalog_sales_by_zip` is a plan on the kit in two parts that share no row, joined by a union:
+  the sales to customers at an address that the query lists by zip or state (3.3 million of the
+  quarter's 41 million), selected by customer and day while they are read; and the sales with a
+  price over 500 to other customers, of which this table has none, though the split is right for
+  any prices. pivot's plan joins every sale of the quarter with all customers and addresses
+  because of that second condition. Half of the function's time is the kit's row-by-row
+  evaluation of the conditions on six million addresses and of the price on 41 million sales.
 
