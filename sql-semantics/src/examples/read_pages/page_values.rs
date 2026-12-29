@@ -479,8 +479,9 @@ fn read_numbers<T: HeldNumber>(
             &&& do_all_fit(final(places)@, *stored_as.column_type)
         },
 {
-    read_next_numbers(place, values, stored_as, first, places)?;
-    if !T::do_fit(places, stored_as.column_type) {
+    let column_type = stored_as.column_type;
+    let size = read_next_numbers(place, values, stored_as, first, places)?;
+    if !T::do_sizes_fit(size, column_type) && !T::do_fit(places, column_type) {
         return Err(create_error("a decimal has more digits than its column can have"));
     }
     Ok(())
@@ -506,20 +507,26 @@ pub open spec fn are_numbers_of<T: HeldNumber>(
         )
 }
 
-/// The same as `read_numbers`, but does not check whether the numbers fit.
+pub open spec fn are_all_within<T: HeldNumber>(numbers: Seq<T>, size: u64) -> bool {
+    forall|i: int| 0 <= i < numbers.len() ==> (#[trigger] numbers[i]).is_within(size)
+}
+
+/// The same as `read_numbers`, but does not check whether the numbers fit. Returns a size that all
+/// of them are within.
 fn read_next_numbers<T: HeldNumber>(
     place: &mut ValuePlace,
     values: &[u8],
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
-) -> (result: Result<(), UnaryError>)
+) -> (result: Result<u64, UnaryError>)
     requires
         old(place).is_at(values@, stored_as.physical_type, first as nat),
     ensures
         final(places).len() == old(places).len(),
         final(place).encoding() == old(place).encoding(),
-        result is Ok ==> {
+        result matches Ok(size) ==> {
+            &&& are_all_within(final(places)@, size)
             &&& final(place).is_at(
                 values@,
                 stored_as.physical_type,
@@ -540,10 +547,15 @@ fn read_next_numbers<T: HeldNumber>(
     let is_long = T::is_long(physical_type, column_type);
     match place {
         ValuePlace::SameLength => {
-            if is_short {
-                read_short_numbers(values, stored_as, first, places)
+            let has_limit = matches!(column_type, Type::Decimal { .. });
+            if is_short && has_limit {
+                read_short_numbers::<T, true>(values, stored_as, first, places)
+            } else if is_short {
+                read_short_numbers::<T, false>(values, stored_as, first, places)
+            } else if is_long && has_limit {
+                read_long_numbers::<T, true>(values, stored_as, first, places)
             } else if is_long {
-                read_long_numbers(values, stored_as, first, places)
+                read_long_numbers::<T, false>(values, stored_as, first, places)
             } else if let PhysicalType::FixedLenByteArray(len) = physical_type {
                 read_digits_of_len(values, len, stored_as, first, places)
             } else {
@@ -598,7 +610,13 @@ fn read_next_numbers<T: HeldNumber>(
             } else {
                 return Err(create_error("a column has integers but another type"));
             }
-            Ok(())
+            proof {
+                assert forall|i: int| 0 <= i < places.len() implies (
+                #[trigger] places[i]).is_within(u64::MAX) by {
+                    places[i].all_are_within_the_largest();
+                }
+            }
+            Ok(u64::MAX)
         },
         _ => Err(create_error("a column of numbers has other values")),
     }
@@ -655,21 +673,29 @@ fn find_bytes(values: &[u8], len: usize, first: usize, count: usize) -> (result:
     Ok(slice_subrange(values, first * len, (first + count) * len))
 }
 
-fn read_short_numbers<T: HeldNumber>(
+fn read_short_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
     values: &[u8],
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
-) -> (result: Result<(), UnaryError>)
+) -> (result: Result<u64, UnaryError>)
     requires
         T::is_short_in(stored_as.physical_type, *stored_as.column_type),
     ensures
         final(places).len() == old(places).len(),
-        result is Ok ==> are_plain_numbers(final(places)@, values@, stored_as, first as int),
+        result matches Ok(size) ==> {
+            &&& are_plain_numbers(final(places)@, values@, stored_as, first as int)
+            &&& are_all_within(final(places)@, size)
+        },
 {
     let StoredAs { physical_type, column_type } = stored_as;
     let len = places.len();
     let bytes = find_bytes(values, 4, first, len)?;
+    let mut size = if HAS_LIMIT {
+        0
+    } else {
+        u64::MAX
+    };
     for i in 0..len
         invariant
             len == places.len() == old(places).len(),
@@ -680,10 +706,17 @@ fn read_short_numbers<T: HeldNumber>(
             column_type == stored_as.column_type,
             T::is_short_in(physical_type, *column_type),
             are_plain_numbers(places@.take(i as int), values@, stored_as, first as int),
+            are_all_within(places@.take(i as int), size),
+            HAS_LIMIT || size == u64::MAX,
     {
         let ghost before = places@;
         let bits = read_u32(bytes, 4 * i);
-        places[i] = T::of_short(bits, Ghost((physical_type, *column_type)));
+        let number = T::of_short(bits, Ghost((physical_type, *column_type)));
+        let ghost earlier_size = size;
+        if HAS_LIMIT {
+            size = number.add_to_size(size);
+        }
+        places[i] = number;
         proof {
             let start = 4 * (first + i);
             assert(bytes@.subrange(4 * i, 4 * i + 4) =~= values@.subrange(start, start + 4));
@@ -696,29 +729,46 @@ fn read_short_numbers<T: HeldNumber>(
                     assert(before.take(i as int)[j] == places@.take(i + 1)[j]);
                 }
             }
+            assert forall|j: int| 0 <= j < i + 1 implies (#[trigger] places@.take(
+                i + 1,
+            )[j]).is_within(size) by {
+                if j < i {
+                    assert(before.take(i as int)[j].is_within(earlier_size));
+                } else {
+                    number.all_are_within_the_largest();
+                }
+            }
         }
     }
     proof {
         assert(places@.take(len as int) =~= places@);
     }
-    Ok(())
+    Ok(size)
 }
 
-fn read_long_numbers<T: HeldNumber>(
+fn read_long_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
     values: &[u8],
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
-) -> (result: Result<(), UnaryError>)
+) -> (result: Result<u64, UnaryError>)
     requires
         T::is_long_in(stored_as.physical_type, *stored_as.column_type),
     ensures
         final(places).len() == old(places).len(),
-        result is Ok ==> are_plain_numbers(final(places)@, values@, stored_as, first as int),
+        result matches Ok(size) ==> {
+            &&& are_plain_numbers(final(places)@, values@, stored_as, first as int)
+            &&& are_all_within(final(places)@, size)
+        },
 {
     let StoredAs { physical_type, column_type } = stored_as;
     let len = places.len();
     let bytes = find_bytes(values, 8, first, len)?;
+    let mut size = if HAS_LIMIT {
+        0
+    } else {
+        u64::MAX
+    };
     for i in 0..len
         invariant
             len == places.len() == old(places).len(),
@@ -729,10 +779,17 @@ fn read_long_numbers<T: HeldNumber>(
             column_type == stored_as.column_type,
             T::is_long_in(physical_type, *column_type),
             are_plain_numbers(places@.take(i as int), values@, stored_as, first as int),
+            are_all_within(places@.take(i as int), size),
+            HAS_LIMIT || size == u64::MAX,
     {
         let ghost before = places@;
         let bits = read_u64(bytes, 8 * i);
-        places[i] = T::of_long(bits, Ghost((physical_type, *column_type)));
+        let number = T::of_long(bits, Ghost((physical_type, *column_type)));
+        let ghost earlier_size = size;
+        if HAS_LIMIT {
+            size = number.add_to_size(size);
+        }
+        places[i] = number;
         proof {
             let start = 8 * (first + i);
             assert(bytes@.subrange(8 * i, 8 * i + 8) =~= values@.subrange(start, start + 8));
@@ -745,12 +802,21 @@ fn read_long_numbers<T: HeldNumber>(
                     assert(before.take(i as int)[j] == places@.take(i + 1)[j]);
                 }
             }
+            assert forall|j: int| 0 <= j < i + 1 implies (#[trigger] places@.take(
+                i + 1,
+            )[j]).is_within(size) by {
+                if j < i {
+                    assert(before.take(i as int)[j].is_within(earlier_size));
+                } else {
+                    number.all_are_within_the_largest();
+                }
+            }
         }
     }
     proof {
         assert(places@.take(len as int) =~= places@);
     }
-    Ok(())
+    Ok(size)
 }
 
 /// Reads decimals that have `LEN` bytes each, where the first one is the most significant. The
@@ -760,18 +826,22 @@ fn read_digits<T: HeldNumber, const LEN: usize>(
     stored_as: StoredAs<'_>,
     first: usize,
     places: &mut [T],
-) -> (result: Result<(), UnaryError>)
+) -> (result: Result<u64, UnaryError>)
     requires
         stored_as.physical_type == PhysicalType::FixedLenByteArray(LEN),
         T::are_digits_in(*stored_as.column_type),
         0 < LEN <= 16,
     ensures
         final(places).len() == old(places).len(),
-        result is Ok ==> are_plain_numbers(final(places)@, values@, stored_as, first as int),
+        result matches Ok(size) ==> {
+            &&& are_plain_numbers(final(places)@, values@, stored_as, first as int)
+            &&& are_all_within(final(places)@, size)
+        },
 {
     let ghost column_type = *stored_as.column_type;
     let len = places.len();
     let bytes = find_bytes(values, LEN, first, len)?;
+    let mut size = 0;
     for i in 0..len
         invariant
             len == places.len() == old(places).len(),
@@ -783,6 +853,7 @@ fn read_digits<T: HeldNumber, const LEN: usize>(
             column_type == stored_as.column_type,
             T::are_digits_in(column_type),
             are_plain_numbers(places@.take(i as int), values@, stored_as, first as int),
+            are_all_within(places@.take(i as int), size),
     {
         let ghost before = places@;
         proof {
@@ -798,6 +869,8 @@ fn read_digits<T: HeldNumber, const LEN: usize>(
         let Some(value) = T::of_digits(digits, Ghost(column_type)) else {
             return Err(create_error("a decimal has more digits than its column can have"));
         };
+        let ghost earlier_size = size;
+        size = value.add_to_size(size);
         places[i] = value;
         proof {
             let at = (first + i) * LEN;
@@ -811,12 +884,19 @@ fn read_digits<T: HeldNumber, const LEN: usize>(
                     assert(before.take(i as int)[j] == places@.take(i + 1)[j]);
                 }
             }
+            assert forall|j: int| 0 <= j < i + 1 implies (#[trigger] places@.take(
+                i + 1,
+            )[j]).is_within(size) by {
+                if j < i {
+                    assert(before.take(i as int)[j].is_within(earlier_size));
+                }
+            }
         }
     }
     proof {
         assert(places@.take(len as int) =~= places@);
     }
-    Ok(())
+    Ok(size)
 }
 
 impl ValueInColumn for u128 {
@@ -921,17 +1001,15 @@ macro_rules! read_digits_with_constant_len {
             stored_as: StoredAs<'_>,
             first: usize,
             places: &mut [T],
-        ) -> (result: Result<(), UnaryError>)
+        ) -> (result: Result<u64, UnaryError>)
             requires
                 stored_as.physical_type == PhysicalType::FixedLenByteArray(digits_len),
             ensures
                 final(places).len() == old(places).len(),
-                result is Ok ==> are_plain_numbers(
-                    final(places)@,
-                    values@,
-                    stored_as,
-                    first as int,
-                ),
+                result matches Ok(size) ==> {
+                    &&& are_plain_numbers(final(places)@, values@, stored_as, first as int)
+                    &&& are_all_within(final(places)@, size)
+                },
         {
             if !T::are_digits(stored_as.column_type) {
                 return Err(create_error("a column has values of another type than its own"));
