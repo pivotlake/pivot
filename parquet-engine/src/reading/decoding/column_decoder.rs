@@ -251,6 +251,11 @@ impl ColumnDecoder {
         }
     }
 
+    /// The decoded leaves that this column is read from.
+    pub(super) fn leaf_positions(&self) -> &[usize] {
+        &self.leaf_positions
+    }
+
     /// What this column reads out of a variant, or `None` for any other column.
     pub(super) fn variant_read(&self) -> Option<VariantRead<'_>> {
         let (field, path): (_, &[String]) = match &self.transform {

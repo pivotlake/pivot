@@ -91,7 +91,7 @@ impl LeafDecoder for AbsentLeafDecoder {
 /// lengths (a zero offset is an empty string, a zero view an empty inline
 /// one), so the array is a zeroed bitmap plus zeroed buffers of the layout's
 /// shape.
-fn null_array_on_slabs(
+pub fn null_array_on_slabs(
     allocator: &mut SlabAllocator,
     data_type: &DataType,
     len: usize,
