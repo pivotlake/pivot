@@ -479,10 +479,15 @@ impl DifferenceReader {
                 self.is_in(bytes@, (first@ + done) as nat),
             decreases count - done,
         {
-            let next = if count - done < NUMBERS_LEFT_OUT_AT_ONCE {
-                count - done
+            let most = if self.kept_start < self.kept_end {
+                self.kept_end - self.kept_start
             } else {
                 NUMBERS_LEFT_OUT_AT_ONCE
+            };
+            let next = if count - done < most {
+                count - done
+            } else {
+                most
             };
             let (places, _) = unused.split_at_mut(next);
             self.read(bytes, places, |number: u64| number, Ghost(first@ + done as nat))?;
