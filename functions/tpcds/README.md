@@ -292,4 +292,8 @@ Notes:
   the price only. The plan's join also makes the mark of the address and its state, and the
   plan then filters by them; a sale to a listed address passes that filter whatever its price
   is, which is proved, so neither is made (0.17 s to 0.12 s).
+- The selective scan decodes the page of a later filter or of a sent column whole when one row
+  in four or more of a range is asked for, and row by row below that: a row that is asked for
+  costs about 11 ns the sparse way, a row of a whole page about 3 ns. That is for a plan whose
+  first filter passes most rows of the row groups that are read, as the days do.
 
