@@ -332,13 +332,27 @@ pub open spec fn has_values_of(
 }
 
 /// The pages of `column`, if its values are stored one by one. `DecodeRange::stored_variant` has
-/// those of a variant. It takes pivot's own decoder to read a column that the file does not have.
+/// those of a variant.
 pub assume_specification[ DecodeRange::stored_column ](range: &DecodeRange, column: usize) -> (stored:
     Option<StoredColumn<'_>>)
     requires
         column < range.request().columns.len(),
     ensures
         stored matches Some(stored) ==> has_values_of(stored, *range, column as int),
+;
+
+/// Whether the file does not have `column`, which a table can get after the file was written.
+pub assume_specification[ DecodeRange::is_column_absent ](range: &DecodeRange, column: usize) -> (
+    is_absent: bool)
+    requires
+        column < range.request().columns.len(),
+    ensures
+        is_absent ==> forall|position: int|
+            0 <= position < range.request().row_group_rows().len() ==> #[trigger] value_in_table(
+                *range,
+                column as int,
+                position,
+            ) == Value::Null,
 ;
 
 /// The rows that the range is for are those of the table that were asked for.

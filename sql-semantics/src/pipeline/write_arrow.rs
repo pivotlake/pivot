@@ -15,15 +15,16 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeBinaryArray, GenericByteViewArray,
-    PrimitiveArray,
+    PrimitiveArray, StructArray, new_null_array,
 };
 use arrow_buffer::{BooleanBuffer, Buffer, IntervalMonthDayNano, NullBuffer, ScalarBuffer};
-use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION};
+use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType};
 use dispatch::UnaryError;
 use dispatch::arrays::{
     ArrayBuilder, BitmapBuilder, PrimitiveBuilder, SlabColumn, ValidityBuilder, ViewBuilder,
 };
 use dispatch::memory::BUFFER_SIZE;
+use parquet_engine::null_array_on_slabs;
 use std::sync::Arc;
 
 /// The widest values are the views of texts, and decimals.
@@ -366,6 +367,27 @@ pub fn create_booleans(values: BitmapBuilder, marks: Option<BitmapBuilder>) -> A
     let len = values.len();
     let values = BooleanBuffer::new(values.into_buffer(), 0, len);
     Arc::new(BooleanArray::new(values, create_nulls(marks)))
+}
+
+pub fn create_nulls_of_type(
+    allocator: &mut SlabAllocator,
+    data_type: &DataType,
+    row_count: usize,
+) -> ArrayRef {
+    match data_type {
+        DataType::Struct(fields) => {
+            let columns = fields
+                .iter()
+                .map(|field| create_nulls_of_type(allocator, field.data_type(), row_count));
+            let columns = columns.collect();
+            let nulls = Some(NullBuffer::new_null(row_count));
+            Arc::new(StructArray::new(fields.clone(), columns, nulls))
+        }
+        DataType::List(_) | DataType::Map(..) | DataType::FixedSizeBinary(_) => {
+            new_null_array(data_type, row_count)
+        }
+        _ => null_array_on_slabs(allocator, data_type, row_count),
+    }
 }
 
 /// A column of texts or of bytes that takes over the memory of `views`.
