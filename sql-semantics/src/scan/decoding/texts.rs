@@ -28,7 +28,15 @@ verus! {
 
 /// How far ahead of the next text its page is loaded. The place of a text is only known once the
 /// one before it was read, so the processor cannot do this itself.
-const PREFETCHED_BYTES: usize = 2048;
+const PREFETCHED_BYTES: usize = 4096;
+
+/// Whether that also loads the 64 bytes after these. A processor that can wait for more places of
+/// its memory at the same time gains from this.
+const PREFETCHES_MORE: bool = cfg!(target_arch = "x86_64");
+
+/// If the lengths of all texts are known, this is the number of texts that are left out between the
+/// next one and the one to load. Only processors that gain from `PREFETCHES_MORE` do this.
+const TEXTS_AHEAD: usize = 32;
 
 /// Whether `bytes` are the buffer with this number, or can become it as the next one.
 pub open spec fn can_be_buffer(buffers: Seq<Seq<u8>>, number: int, bytes: Seq<u8>) -> bool {
@@ -363,6 +371,9 @@ fn read_texts_in_buffer(
         }
         if bytes.len() - next > PREFETCHED_BYTES {
             prefetch(bytes, next + PREFETCHED_BYTES);
+            if PREFETCHES_MORE {
+                prefetch(bytes, next + PREFETCHED_BYTES + 64);
+            }
         }
         let len = read_u32(bytes, next);
         let start = next + 4;
@@ -745,8 +756,19 @@ fn create_views_after_lengths(
     let mut next = start;
     let mut needs_buffer = false;
     let ghost all_buffers = with_buffer(buffers@, buffer as int, bytes@, true);
+    let lengths_here = slice_subrange(lengths, first, first + places.len());
+    let mut loaded = start;
+    if PREFETCHES_MORE && TEXTS_AHEAD < places.len() {
+        for i in 0..TEXTS_AHEAD
+            invariant
+                TEXTS_AHEAD < lengths_here.len(),
+        {
+            loaded = loaded.wrapping_add(lengths_here[i] as u32 as usize);
+        }
+    }
     for i in 0..places.len()
         invariant
+            lengths_here@ == lengths@.subrange(first as int, first + places.len()),
             places.len() == old(places).len(),
             first + places.len() <= lengths.len(),
             bytes.len() <= u32::MAX,
@@ -763,7 +785,11 @@ fn create_views_after_lengths(
                     &&& needs_buffer || is_view_of(places[earlier], text, buffers@)
                 },
     {
-        let len = lengths[first + i] as u32;
+        if PREFETCHES_MORE && TEXTS_AHEAD < places.len() - i {
+            prefetch(bytes, loaded);
+            loaded = loaded.wrapping_add(lengths_here[i + TEXTS_AHEAD] as u32 as usize);
+        }
+        let len = lengths_here[i] as u32;
         if bytes.len() - next < len as usize {
             return Ok(TextsRead { count: i, end: next, needs_buffer });
         }
