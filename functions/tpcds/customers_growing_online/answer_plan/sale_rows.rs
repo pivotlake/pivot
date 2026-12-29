@@ -8,6 +8,7 @@ use super::conditions::{
     column_is_compared_with_constant, column_is_compared_with_next_year, columns_are_compared,
     equals, is_true, next_year, operands_are_evaluated, or_of_conditions, year_after,
 };
+use super::date_bounds::is_on_one_of;
 use super::row_facts::find_rows_of_pair;
 use super::year_totals::are_sales;
 use sql_semantics::facts::joined_rows::{
@@ -430,6 +431,41 @@ pub proof fn sales_of_two_years_are_sales(sales: Rows, dates: Rows, first_year: 
         first_year,
         year_after(first_year, one),
     );
+}
+
+/// Sales on none of the dates can be left out.
+pub proof fn sales_on_other_dates_do_not_matter(read: Rows, all: Rows, dates: Rows)
+    requires
+        are_sale_rows(all),
+        are_date_rows(dates),
+        read.subset_of(all),
+        all.filter(is_on_one_of(dates, 1)).subset_of(read),
+    ensures
+        sales_in_years(read, dates) == sales_in_years(all, dates),
+{
+    let others = all.sub(read);
+    let nothing = Multiset::<Row>::empty();
+    assert(all =~= read.add(others));
+    more_sales_add_theirs(read, others, dates);
+    assert(!have_a_match(others, dates, has_same_date())) by {
+        assert forall|sale: Row, date: Row|
+            #![trigger others.count(sale), dates.count(date)]
+            others.count(sale) > 0 && dates.count(date) > 0 implies !passes_all(
+            has_same_date(),
+            sale + date,
+        ) by {
+            assert(all.count(sale) > 0);
+            same_date_is_the_same_key(sale, date);
+            if sale[1] != Value::Null && sale[1] == date[0] {
+                assert(is_on_one_of(dates, 1)(sale));
+                assert(all.filter(is_on_one_of(dates, 1)).count(sale) == all.count(sale));
+            }
+        }
+    }
+    nothing_matches(others, dates, has_same_date());
+    assert(project(nothing, sale_in_year_columns()) =~= nothing);
+    let found = sales_in_years(read, dates);
+    assert(found.add(nothing) =~= found);
 }
 
 } // verus!

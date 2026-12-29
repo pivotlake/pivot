@@ -1,9 +1,11 @@
 //! What the workers checked of all customers, put together: each customer has its own key and
 //! the code of that key. It also holds for the same customers read with more columns.
 
-use super::known_customers::{are_checked_customers, is_checked_customer};
+use super::known_customers::{KnownCustomers, are_checked_customers, is_checked_customer};
 use super::row_facts::{filter_projected_rows, projected_rows_are_as_many, rows_with_key};
 use super::year_totals::{has_code_of_key, has_customer, have_own_keys, key_count};
+use super::worker_keys::is_key_of;
+use sql_semantics::facts::projected_rows::projected_row_has_a_source;
 use sql_semantics::facts::properties::project_adds_a_row;
 use sql_semantics::sql::expression::Expression;
 use sql_semantics::sql::operator::{evaluate_each, project};
@@ -52,6 +54,57 @@ pub proof fn checked_customers_have_own_keys(customers: Rows, worker_count: int)
 /// The key and the code of a customer.
 pub open spec fn key_and_code() -> Seq<Expression> {
     seq![Expression::Column(0), Expression::Column(1)]
+}
+
+/// Customers of which only the key and the code are read are checked if they are with all their
+/// columns, and a worker knows the same of them.
+pub proof fn customers_without_names_are_checked(
+    known: KnownCustomers,
+    customers: Rows,
+    worker: int,
+    worker_count: int,
+)
+    requires
+        are_checked_customers(customers, worker, worker_count),
+        known.is_right(customers, worker, worker_count),
+    ensures
+        are_checked_customers(project(customers, key_and_code()), worker, worker_count),
+        known.is_right(project(customers, key_and_code()), worker, worker_count),
+{
+    let short = project(customers, key_and_code());
+    assert forall|row: Row| #[trigger] short.count(row) > 0 implies is_checked_customer(
+        row,
+        worker,
+        worker_count,
+    ) by {
+        projected_row_has_a_source(customers, key_and_code(), row);
+        let source = choose|source: Row| #[trigger]
+            customers.count(source) > 0 && evaluate_each(key_and_code(), source) == row;
+        assert(is_checked_customer(source, worker, worker_count));
+        assert(row.len() == 2 && row[0] == source[0] && row[1] == source[1]);
+    }
+    assert forall|key: int| is_key_of(key, worker, worker_count) implies (#[trigger] rows_with_key(
+        short,
+        0,
+    )(key)).len() == rows_with_key(customers, 0)(key).len() by {
+        let has_key = |row: Row| row[0] == Value::Integer(key);
+        assert forall|row: Row| #[trigger] customers.count(row) > 0 implies has_key(
+            evaluate_each(key_and_code(), row),
+        ) == has_key(row) by {
+            assert(is_checked_customer(row, worker, worker_count));
+            assert(evaluate_each(key_and_code(), row)[0] == row[0]);
+        }
+        filter_projected_rows(customers, key_and_code(), has_key, has_key);
+        projected_rows_are_as_many(customers.filter(has_key), key_and_code());
+        assert(rows_with_key(short, 0)(key) =~= short.filter(has_key));
+        assert(rows_with_key(customers, 0)(key) =~= customers.filter(has_key));
+    }
+    assert forall|key: int| is_key_of(key, worker, worker_count) implies super::known_customers::has_count(
+        rows_with_key(short, 0)(key),
+        #[trigger] known.knows(key, worker_count),
+    ) by {
+        assert(rows_with_key(short, 0)(key).len() == rows_with_key(customers, 0)(key).len());
+    }
 }
 
 /// What a row becomes is among what all rows become.

@@ -1,13 +1,15 @@
 //! What one kind of sale comes to for each customer of a worker, in each of the two years.
 
-use super::sales_chunks::{PaidEntry, are_entries_for, entry_row, entry_rows, is_entry_for};
+use super::sales_chunks::{
+    PaidEntry, are_entries_for, entry_rows, is_entry_for, is_entry_of, rows_of_entries,
+    sales_add_up,
+};
 use super::worker_keys::{MAX_PLACE_COUNT, find_place, is_key_of, keys_of_a_worker_differ};
-use super::row_facts::values_with_a_row;
 use super::year_totals::sales_of;
-use sql_semantics::facts::aggregated_values::sum_adds_a_row;
+use sql_semantics::facts::aggregated_values::sums_add_up;
 use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::sql::aggregate::{has_values, sum};
-use sql_semantics::sql::expression::Expression;
+use sql_semantics::sql::expression::{Expression, evaluate};
 use sql_semantics::sql::value::{Row, Rows, Value};
 use dispatch::UnaryError;
 use vstd::multiset::Multiset;
@@ -42,6 +44,32 @@ pub open spec fn is_sum_of(year_sum: YearSum, sales: Rows) -> bool {
 /// The sums of one worker, by the place of the customer and the year.
 pub struct YearSums {
     sums: Vec<YearSum>,
+}
+
+/// Two groups have a value if one of them has.
+proof fn values_of_both(argument: Expression, first: Rows, second: Rows)
+    ensures
+        has_values(argument, first.add(second)) == (has_values(argument, first) || has_values(
+            argument,
+            second,
+        )),
+{
+    let both = first.add(second);
+    if has_values(argument, first) {
+        let row = choose|row: Row| #[trigger]
+            first.count(row) > 0 && evaluate(argument, row) != Value::Null;
+        assert(both.count(row) > 0);
+    }
+    if has_values(argument, second) {
+        let row = choose|row: Row| #[trigger]
+            second.count(row) > 0 && evaluate(argument, row) != Value::Null;
+        assert(both.count(row) > 0);
+    }
+    if has_values(argument, both) {
+        let row = choose|row: Row| #[trigger]
+            both.count(row) > 0 && evaluate(argument, row) != Value::Null;
+        assert(first.count(row) > 0 || second.count(row) > 0);
+    }
 }
 
 impl YearSums {
@@ -95,10 +123,12 @@ impl YearSums {
         sums
     }
 
-    /// Adds one sale. Fails if the customer has no place, or the sum is too large.
+    /// Adds what some sales to one customer in one year come to. Fails if the customer has no
+    /// place, or the sum is too large.
     pub fn add(
         &mut self,
         entry: PaidEntry,
+        Ghost(paid): Ghost<Seq<Option<i64>>>,
         worker_count: usize,
         sales: Ghost<Rows>,
         years: Ghost<Seq<Value>>,
@@ -108,11 +138,12 @@ impl YearSums {
             worker_count > 0,
             old(self).is_right(sales@, years@, worker@, worker_count as int),
             is_entry_for(entry, worker@, worker_count as int),
+            is_entry_of(entry, paid),
             years@.len() == 2,
             years@[0] != years@[1],
         ensures
             result is Ok ==> final(self).is_right(
-                sales@.insert(entry_row(entry, years@)),
+                sales@.add(entry_rows(entry, paid, years@)),
                 years@,
                 worker@,
                 worker_count as int,
@@ -134,15 +165,8 @@ impl YearSums {
             self.sums.push(YearSum { has_sales: false, has_value: false, digits: 0 });
         }
         let earlier = self.sums[i];
-        let digits = if entry.has_value {
-            match earlier.digits.checked_add(entry.digits) {
-                Some(digits) => digits,
-                None => {
-                    return Err(create_error("what a customer paid in a year is too large"));
-                },
-            }
-        } else {
-            earlier.digits
+        let Some(digits) = earlier.digits.checked_add(entry.digits) else {
+            return Err(create_error("what a customer paid in a year is too large"));
         };
         let ghost grown = *self;
         self.sums[i] = YearSum {
@@ -151,9 +175,11 @@ impl YearSums {
             digits,
         };
         proof {
-            let row = entry_row(entry, years@);
-            let more = sales@.insert(row);
+            let argument = Expression::Column(1);
             let customer = entry.customer as int;
+            let added = entry_rows(entry, paid, years@);
+            let more = sales@.add(added);
+            sales_add_up(customer, years@[entry.year as int], paid);
             assert forall|key: int, year: int|
                 is_key_of(key, worker@, worker_count as int) && 0 <= year < 2 implies is_sum_of(
                 #[trigger] self.sum_of(key, year, worker_count as int),
@@ -166,9 +192,9 @@ impl YearSums {
                     year,
                 ));
                 if key == customer && year == entry.year {
-                    assert(sales_of(more, key, years@[year]) =~= of_key.insert(row));
-                    values_with_a_row(Expression::Column(1), of_key, row);
-                    sum_adds_a_row(Expression::Column(1), of_key, row);
+                    assert(sales_of(more, key, years@[year]) =~= of_key.add(added));
+                    sums_add_up(argument, of_key, added);
+                    values_of_both(argument, of_key, added);
                 } else {
                     if key != customer {
                         if key / worker_count as int == place {
@@ -182,10 +208,11 @@ impl YearSums {
         Ok(())
     }
 
-    /// Adds sales. Fails as `add` does.
+    /// Adds entries. Fails as `add` does.
     pub fn add_all(
         &mut self,
         entries: &Vec<PaidEntry>,
+        Ghost(paid): Ghost<Seq<Seq<Option<i64>>>>,
         worker_count: usize,
         sales: Ghost<Rows>,
         years: Ghost<Seq<Value>>,
@@ -194,45 +221,58 @@ impl YearSums {
         requires
             worker_count > 0,
             old(self).is_right(sales@, years@, worker@, worker_count as int),
-            are_entries_for(entries@, worker@, worker_count as int),
+            are_entries_for(entries@, paid, worker@, worker_count as int),
             years@.len() == 2,
             years@[0] != years@[1],
         ensures
             result is Ok ==> final(self).is_right(
-                sales@.add(entry_rows(entries@, years@).to_multiset()),
+                sales@.add(rows_of_entries(entries@, paid, years@)),
                 years@,
                 worker@,
                 worker_count as int,
             ),
     {
-        let ghost rows = entry_rows(entries@, years@);
+        let ghost nothing = Multiset::<Row>::empty();
         proof {
-            assert(rows.take(0) =~= Seq::empty());
-            assert(sales@.add(rows.take(0).to_multiset()) =~= sales@);
+            assert(rows_of_entries(entries@.take(0), paid.take(0), years@) =~= nothing);
+            assert(sales@.add(nothing) =~= sales@);
         }
         for i in 0..entries.len()
             invariant
                 worker_count > 0,
-                are_entries_for(entries@, worker@, worker_count as int),
+                are_entries_for(entries@, paid, worker@, worker_count as int),
                 years@.len() == 2,
                 years@[0] != years@[1],
-                rows == entry_rows(entries@, years@),
                 self.is_right(
-                    sales@.add(rows.take(i as int).to_multiset()),
+                    sales@.add(
+                        rows_of_entries(entries@.take(i as int), paid.take(i as int), years@),
+                    ),
                     years@,
                     worker@,
                     worker_count as int,
                 ),
         {
-            let ghost added = sales@.add(rows.take(i as int).to_multiset());
+            let ghost earlier = rows_of_entries(entries@.take(i as int), paid.take(i as int), years@);
+            let ghost one = entry_rows(entries@[i as int], paid[i as int], years@);
             proof {
-                assert(rows.take(i + 1) =~= rows.take(i as int).push(rows[i as int]));
-                assert(sales@.add(rows.take(i + 1).to_multiset()) =~= added.insert(rows[i as int]));
+                assert(entries@.take(i + 1).drop_last() =~= entries@.take(i as int));
+                assert(paid.take(i + 1).drop_last() =~= paid.take(i as int));
+                assert(rows_of_entries(entries@.take(i + 1), paid.take(i + 1), years@)
+                    == earlier.add(one));
+                assert(sales@.add(earlier.add(one)) =~= sales@.add(earlier).add(one));
             }
-            self.add(entries[i], worker_count, Ghost(added), years, worker)?;
+            self.add(
+                entries[i],
+                Ghost(paid[i as int]),
+                worker_count,
+                Ghost(sales@.add(earlier)),
+                years,
+                worker,
+            )?;
         }
         proof {
-            assert(rows.take(rows.len() as int) =~= rows);
+            assert(entries@.take(entries@.len() as int) =~= entries@);
+            assert(paid.take(entries@.len() as int) =~= paid);
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Which of the two years each date is in, found by the key of the date without searching.
 
 use super::conditions::year_after;
+use super::date_bounds::{is_at_least_all, is_at_most_all};
 use super::sale_rows::{
     are_date_rows, date_is_in_years, date_types, dates_in_years, in_years, is_date_row,
     is_only_date_with,
@@ -134,6 +135,11 @@ impl YearLookup {
         forall|date: int| #[trigger] self.knows(date, dates, years)
     }
 
+    /// Whether the key of every entry is one that a date can have.
+    pub closed spec fn has_keys_of_dates(&self) -> bool {
+        self.first_date + self.entries.len() <= i32::MAX + 1
+    }
+
     /// Adding a date without a key changes nothing.
     proof fn date_without_key_is_not_found(&self, dates: Rows, years: Seq<Value>, row: Row)
         requires
@@ -177,10 +183,13 @@ impl YearLookup {
             are_dates_of(batches@, all_dates@),
             are_years_of(years, first_year@, step@),
         ensures
-            lookup matches Ok(lookup) ==> lookup.is_right(
-                dates_in_years(all_dates@, first_year@, step@),
-                seq![first_year@, year_after(first_year@, step@)],
-            ),
+            lookup matches Ok(lookup) ==> {
+                &&& lookup.is_right(
+                    dates_in_years(all_dates@, first_year@, step@),
+                    seq![first_year@, year_after(first_year@, step@)],
+                )
+                &&& lookup.has_keys_of_dates()
+            },
     {
         let ghost year_values = seq![first_year@, year_after(first_year@, step@)];
         let ghost conditions = in_years(first_year@, step@);
@@ -193,6 +202,7 @@ impl YearLookup {
             return Err(create_error("the keys of the dates are too far apart for a lookup"));
         }
         let date_count = date_count as usize;
+        assert(first_date + date_count <= i32::MAX + 1);
         let mut entries: Vec<u8> = Vec::with_capacity(date_count);
         for i in 0..date_count
             invariant
@@ -217,6 +227,7 @@ impl YearLookup {
                 conditions == in_years(first_year@, step@),
                 lookup.entries.len() == date_count,
                 lookup.first_date == first_date,
+                first_date + date_count <= i32::MAX + 1,
                 lookup.is_right(
                     dates_in_years(
                         rows_of_items(batches@.take(b as int), rows_in()),
@@ -257,6 +268,7 @@ impl YearLookup {
                         },
                     lookup.entries.len() == date_count,
                     lookup.first_date == first_date,
+                    first_date + date_count <= i32::MAX + 1,
                     lookup.is_right(
                         dates_in_years(
                             earlier.add(rows.take(i as int).to_multiset()),
@@ -367,7 +379,72 @@ impl YearLookup {
         proof {
             assert(batches@.take(batches.len() as int) =~= batches@);
         }
+        assert(lookup.has_keys_of_dates());
         Ok(lookup)
+    }
+
+    /// A number that no key of a date of the two years is below, and one that none is above. The
+    /// first is above the second if there is no such date.
+    pub fn find_key_range(&self, Ghost(dates): Ghost<Rows>, Ghost(years): Ghost<Seq<Value>>) -> (range: (
+        i32,
+        i32,
+    ))
+        requires
+            self.is_right(dates, years),
+            self.has_keys_of_dates(),
+        ensures
+            is_at_most_all(dates)(Value::Integer(range.0 as int)),
+            is_at_least_all(dates)(Value::Integer(range.1 as int)),
+    {
+        let entry_count = self.entries.len();
+        let mut first_place = 0;
+        while first_place < entry_count && self.entries[first_place] == 0
+            invariant
+                entry_count == self.entries.len(),
+                first_place <= entry_count,
+                forall|i: int| 0 <= i < first_place ==> #[trigger] self.entries[i] == 0,
+            decreases entry_count - first_place,
+        {
+            first_place += 1;
+        }
+        if first_place == entry_count {
+            proof {
+                assert forall|date: Row| #[trigger] dates.count(date) > 0 implies !(date[0] is Integer) by {
+                    if date[0] is Integer {
+                        let key = date[0]->Integer_0;
+                        assert(self.knows(key, dates, years));
+                        assert(self.entry_of(key) is None);
+                        assert(date[0] == Value::Integer(key));
+                    }
+                }
+            }
+            return (i32::MAX, i32::MIN);
+        }
+        let mut last_place = entry_count - 1;
+        while self.entries[last_place] == 0
+            invariant
+                entry_count == self.entries.len(),
+                first_place <= last_place < entry_count,
+                self.entries[first_place as int] != 0,
+                forall|i: int| last_place < i < entry_count ==> #[trigger] self.entries[i] == 0,
+            decreases last_place,
+        {
+            last_place -= 1;
+        }
+        let first_key = (self.first_date as i64 + first_place as i64) as i32;
+        let last_key = (self.first_date as i64 + last_place as i64) as i32;
+        proof {
+            assert forall|date: Row| #[trigger] dates.count(date) > 0 && date[0] is Integer implies first_key
+                <= date[0]->Integer_0 <= last_key by {
+                let key = date[0]->Integer_0;
+                assert(self.knows(key, dates, years));
+                assert(date[0] == Value::Integer(key));
+                assert(self.entry_of(key) is Some);
+                let place = key - self.first_date;
+                assert(self.entries[place] != 0);
+            }
+        }
+        (first_key, last_key)
     }
 
     /// Which year the date with this key is in, or `None` if it is in neither.

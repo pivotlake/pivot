@@ -1,6 +1,8 @@
 //! The sales to a customer all arrive at the worker that has the customer.
 
-use super::sales_chunks::{SalesChunk, entry_rows, rows_if_kind, rows_of_kind};
+use super::sales_chunks::{
+    SalesChunk, rows_if_kind, rows_of_kind, sales_of_entries_are_for_their_worker,
+};
 use super::worker_keys::is_key_of;
 use super::year_totals::sales_of;
 use sql_semantics::facts::arrivals::received_items_are_for_the_worker;
@@ -50,19 +52,17 @@ proof fn other_chunk_has_no_sales(
     ensures
         sales_of(rows_if_kind(chunk, kind, years), key, year) == Multiset::<Row>::empty(),
 {
-    let rows = entry_rows(chunk.entries@, years);
     let found = sales_of(rows_if_kind(chunk, kind, years), key, year);
+    sales_of_entries_are_for_their_worker(
+        chunk.entries@,
+        chunk.paid@,
+        years,
+        chunk.owner as int,
+        worker_count,
+    );
     assert forall|row: Row| found.count(row) == 0 by {
         if found.count(row) > 0 {
-            assert(rows.to_multiset().count(row) > 0);
-            let i = rows.index_of(row);
-            assert(rows[i] == row);
-            assert(row[0] == Value::Integer(chunk.entries[i].customer as int));
-            assert(super::sales_chunks::is_entry_for(
-                chunk.entries[i],
-                chunk.owner as int,
-                worker_count,
-            ));
+            assert(rows_if_kind(chunk, kind, years).count(row) > 0);
         }
     }
     assert(found =~= Multiset::empty());

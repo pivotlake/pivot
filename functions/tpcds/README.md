@@ -30,12 +30,13 @@ query as it is, with its literals as arguments, and returns its answer.
 | Function | Query | Before | With the function | Answers |
 | --- | --- | --- | --- | --- |
 | `evening_store_visits` | q96 | 0.85 s | 0.66 s | the same row; also for other arguments (0.78 s → 0.69 s) |
+| `evening_store_visits_by_selection` | q96 | 0.85 s | 0.54 s | the same row; the same function on the selective scan |
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 7.98 s | 0.238 s | the same 2,513 rows in the same order; also for another year (7.98 s → 0.238 s) |
 | `weekly_store_sales_growth` | q59 | 12.16 s | 1.02 s | the same 100 rows in the same order; also for another month (12.17 s → 1.02 s) |
-| `customers_growing_online` | q74 | 7.52 s | 1.88 s | the same 100 rows in the same order; also for another year (7.56 s → 1.90 s) |
+| `customers_growing_online` | q74 | 7.65 s | 0.65 s | the same 100 rows in the same order; also for another year (7.66 s → 0.65 s) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.82 s | the same 100 rows in the same order; also for another month (3.31 s → 0.78 s) |
 | `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
 
@@ -98,10 +99,12 @@ Notes:
   modulo the number of workers). Each worker adds the amounts into dense arrays by customer and
   year, then picks its own customers by the query's conditions; pivot's operator sorts and
   limits. The proof shows that the query's join of the four parts of its sub-query has one
-  optional row for each customer key. About 44% of its samples are in the function's code and 56%
-  in pivot's scan. Not done yet: both scans of the sales read every row group although the files
-  are sorted by date and only two years are wanted, and every worker checks the customers twice
-  because the query names the table twice.
+  optional row for each customer key. The scans of the sales leave out the row groups of other
+  years. Sales arrive order by order, about twelve rows in a row for one customer, so the
+  sending worker adds up consecutive sales of one customer and year into one entry before it
+  sends it; that is right for any order of the rows and took the time from 1.55 s to 0.68 s. The
+  query names the customers and the dates twice; the definition says each is one table, and they
+  are read once.
 - `items_selling_below_average` reads the dates first and publishes the first and last date key
   of the twelve months, so that the scans of the sales skip the other row groups. The scanning
   workers split the rows by store into chunks of (item, price) entries of 8 bytes and send them to
@@ -115,3 +118,8 @@ Notes:
   It returns the same 100 rows, in 0.73 s where pivot's plan takes 0.05 s, because pivot's plan
   leaves out the row groups of other months and the plain scan does not. It is what a selective
   scan is to be put under.
+- `evening_store_visits_by_selection` is `evening_store_visits` with its scan replaced by the
+  kit's selective scan (`answer_plan/page_select_rows.rs`): the time column is read for every
+  row, the two other key columns only at the rows whose time passes. About a third of its
+  samples are the read of the time column, a fifth the test of the keys, and a quarter the marks
+  of NULLs and the skipping in the two columns that are read at few rows.

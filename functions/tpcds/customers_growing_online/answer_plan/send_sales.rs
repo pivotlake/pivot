@@ -1,7 +1,11 @@
-//! The operator that reads the sales a worker gets, once all dates are there: it looks up the year
-//! of each sale, and sends those of the two years to the workers that have their customers.
+//! The operator that reads the sales a worker gets, once all dates are there. When it starts, it
+//! publishes the first and the last key of the dates of the two years. It looks up the year of
+//! each sale, adds up sales to one customer in one year that come one after the other, and sends
+//! what they come to to the worker that has the customer. Entries for one worker wait together
+//! until there are enough for a chunk.
 
 use super::conditions::year_after;
+use super::date_bounds::DateBounds;
 use super::row_facts::has_key_below;
 use super::sale_rows::{
     are_date_rows, dates_in_years, digits_are_what_was_paid, is_sale_row, one_more_sale_is_read,
@@ -9,24 +13,26 @@ use super::sale_rows::{
     sales_in_years,
 };
 use super::sales_chunks::{
-    PaidEntry, SalesChunk, are_entries_for, entry_row, entry_rows, is_entry_for, rows_in_chunk,
+    PaidEntry, SalesChunk, are_entries_for, entry_rows, is_any_paid, is_entry_for, is_entry_of,
+    one_more_entry_adds_its_rows, one_more_sale_adds_its_row, rows_in_chunk, rows_of_entries,
+    sale_row, sale_rows, sum_paid,
 };
 use super::year_lookup::{YearLookup, are_dates_of, are_years_of};
 use super::year_totals::key_count;
-use sql_semantics::facts::arrivals::{rows_in, taking_in_and_sending_goes_on};
+use sql_semantics::facts::arrivals::{rows_in, sending_goes_on, taking_in_and_sending_goes_on};
 use sql_semantics::facts::row_bags::{one_item_gets_more, rows_of_both, rows_of_items};
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::chain_after::AllSent;
 use sql_semantics::pipeline::column_value::{ColumnValue, value_or_null};
 use sql_semantics::pipeline::operator;
 use sql_semantics::pipeline::operator::{
-    OperatorDefinition, SenderSpec, Taken, UnarySpec, is_proved, items_sent, items_taken,
-    sent_between,
+    OperatorDefinition, SenderSpec, Taken, UnarySpec, continue_history, create_error, is_proved,
+    items_sent, items_taken, nothing_was_sent, sent_between,
 };
 use sql_semantics::pipeline::stored_integer::reinterpret;
 use sql_semantics::sql::value::{Row, Rows, Value};
 use arrow_array::RecordBatch;
-use dispatch::{OperatorIO, Sender, Unary, UnaryError, UnaryResult};
+use dispatch::{OperatorIO, Sender, Unary, UnaryError, UnaryResult, WorkStatus};
 use planner::types::Type;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -34,6 +40,9 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+
+/// How many entries for one worker wait before they are sent.
+pub const CHUNK_SIZE: usize = 4096;
 
 /// Whether a sale has the key of a customer. No customer has another key.
 pub open spec fn is_for_a_customer() -> spec_fn(Row) -> bool {
@@ -45,22 +54,16 @@ pub open spec fn customer_sales_in(dates: Rows) -> spec_fn(RecordBatch) -> Rows 
     |batch: RecordBatch| sales_in_years(rows_in()(batch), dates).filter(is_for_a_customer())
 }
 
-/// Whether `chunks` have the sales `rows`, each in a chunk for the worker of its customer.
-pub open spec fn are_chunks_of(
-    chunks: Seq<SalesChunk>,
-    rows: Rows,
-    years: Seq<Value>,
-    kind: int,
-    worker_count: int,
-) -> bool {
-    &&& forall|i: int|
+/// Whether each chunk is for one of the workers, and has sales of `kind`.
+pub open spec fn are_chunks(chunks: Seq<SalesChunk>, kind: int, worker_count: int) -> bool {
+    forall|i: int|
         0 <= i < chunks.len() ==> (#[trigger] chunks[i]).is_right(worker_count) && chunks[i].kind
             == kind
-    &&& rows_of_items(chunks, rows_in_chunk(years)) == rows
 }
 
-/// Sends every sale on one of `dates` that has the key of a customer once. `years` are the two
-/// years that the dates are in.
+/// Sends every sale it took in that is on one of `dates` and has the key of a customer once, in
+/// a chunk for the worker of the customer. When it is not finished, some of them can still
+/// wait. `years` are the two years that the dates are in.
 pub open spec fn sends_sales(dates: Rows, years: Seq<Value>, kind: int, worker_count: int) -> OperatorDefinition<
     RecordBatch,
     SalesChunk,
@@ -72,74 +75,373 @@ pub open spec fn sends_sales(dates: Rows, years: Seq<Value>, kind: int, worker_c
                 &&& forall|i: int| 0 <= i < item.rows().len() ==> is_sale_row(#[trigger] item.rows()[i])
             },
         allows: |history: Seq<Taken<RecordBatch, SalesChunk>>, is_finished: bool|
-            are_chunks_of(
-                items_sent(history),
-                rows_of_items(items_taken(history), customer_sales_in(dates)),
-                years,
-                kind,
-                worker_count,
-            ),
+            {
+                let sent = items_sent(history);
+                &&& are_chunks(sent, kind, worker_count)
+                &&& is_finished ==> rows_of_items(sent, rows_in_chunk(years)) == rows_of_items(
+                    items_taken(history),
+                    customer_sales_in(dates),
+                )
+            },
     }
 }
 
-spec fn rows_in_part(years: Seq<Value>) -> spec_fn(Vec<PaidEntry>) -> Rows {
-    |part: Vec<PaidEntry>| entry_rows(part@, years).to_multiset()
+/// The entries that wait to be sent to one worker.
+pub struct EntryBuffer {
+    pub entries: Vec<PaidEntry>,
+    /// What was paid for the sales of each entry, in hundredths, where `None` is NULL.
+    pub paid: Ghost<Seq<Seq<Option<i64>>>>,
 }
 
-/// Whether part `w` has only sales to customers of worker `w`.
-spec fn are_parts(parts: Seq<Vec<PaidEntry>>, worker_count: int) -> bool {
-    forall|w: int| 0 <= w < parts.len() ==> are_entries_for((#[trigger] parts[w])@, w, worker_count)
+impl EntryBuffer {
+    /// Adds an entry, and returns how many there are.
+    #[inline(always)]
+    fn add(&mut self, entry: PaidEntry, Ghost(paid): Ghost<Seq<Option<i64>>>) -> (count: usize)
+        ensures
+            final(self).entries@ == old(self).entries@.push(entry),
+            final(self).paid@ == old(self).paid@.push(paid),
+            count == final(self).entries@.len(),
+    {
+        self.entries.push(entry);
+        self.paid = Ghost(self.paid@.push(paid));
+        self.entries.len()
+    }
 }
 
-/// Splits the sales of a batch that are in the two years into a part for each worker.
+/// The sales of a buffer, as the plan has them.
+pub open spec fn rows_in_buffer(years: Seq<Value>) -> spec_fn(EntryBuffer) -> Rows {
+    |buffer: EntryBuffer| rows_of_entries(buffer.entries@, buffer.paid@, years)
+}
+
+/// Whether there is a buffer for each worker, with entries for customers of that worker.
+pub open spec fn are_buffers(buffers: Seq<EntryBuffer>, worker_count: int) -> bool {
+    &&& buffers.len() == worker_count
+    &&& forall|w: int|
+        0 <= w < buffers.len() ==> are_entries_for(
+            (#[trigger] buffers[w]).entries@,
+            buffers[w].paid@,
+            w,
+            worker_count,
+        )
+}
+
+/// Buffers without entries have no sales.
+proof fn empty_buffers_have_no_rows(buffers: Seq<EntryBuffer>, years: Seq<Value>)
+    requires
+        forall|w: int| 0 <= w < buffers.len() ==> (#[trigger] buffers[w]).entries@.len() == 0,
+    ensures
+        rows_of_items(buffers, rows_in_buffer(years)) == Multiset::<Row>::empty(),
+    decreases buffers.len(),
+{
+    if buffers.len() > 0 {
+        let earlier = buffers.drop_last();
+        assert forall|w: int| 0 <= w < earlier.len() implies (#[trigger] earlier[w]).entries@.len()
+            == 0 by {
+            assert(earlier[w] == buffers[w]);
+        }
+        empty_buffers_have_no_rows(earlier, years);
+        assert(buffers.last() == buffers[buffers.len() - 1]);
+        assert(rows_in_buffer(years)(buffers.last()) =~= Multiset::<Row>::empty());
+    }
+}
+
+/// A buffer for each worker, without entries.
+fn create_buffers(worker_count: usize, Ghost(years): Ghost<Seq<Value>>) -> (buffers: Vec<EntryBuffer>)
+    ensures
+        are_buffers(buffers@, worker_count as int),
+        rows_of_items(buffers@, rows_in_buffer(years)) == Multiset::<Row>::empty(),
+{
+    let mut buffers = Vec::with_capacity(worker_count);
+    for worker in 0..worker_count
+        invariant
+            buffers@.len() == worker,
+            forall|w: int|
+                0 <= w < buffers@.len() ==> (#[trigger] buffers@[w]).entries@.len() == 0
+                    && buffers@[w].paid@.len() == 0,
+    {
+        buffers.push(EntryBuffer { entries: Vec::new(), paid: Ghost(Seq::empty()) });
+    }
+    proof {
+        empty_buffers_have_no_rows(buffers@, years);
+    }
+    buffers
+}
+
+/// One more chunk that was sent.
+proof fn rows_of_one_more_chunk(sent: Seq<SalesChunk>, chunk: SalesChunk, years: Seq<Value>)
+    ensures
+        rows_of_items(sent.push(chunk), rows_in_chunk(years)) == rows_of_items(
+            sent,
+            rows_in_chunk(years),
+        ).add(rows_in_chunk(years)(chunk)),
+{
+    assert(sent.push(chunk).drop_last() =~= sent);
+}
+
+/// All chunks of two lists are right if those of each are.
+proof fn chunks_of_both_are_right(
+    first: Seq<SalesChunk>,
+    second: Seq<SalesChunk>,
+    kind: int,
+    worker_count: int,
+)
+    requires
+        are_chunks(first, kind, worker_count),
+        are_chunks(second, kind, worker_count),
+    ensures
+        are_chunks(first + second, kind, worker_count),
+{
+    let both = first + second;
+    assert forall|i: int| 0 <= i < both.len() implies (#[trigger] both[i]).is_right(worker_count)
+        && both[i].kind == kind by {
+        if i < first.len() {
+            assert(both[i] == first[i]);
+        } else {
+            assert(both[i] == second[i - first.len()]);
+        }
+    }
+}
+
+/// Adds an entry to the buffer of its worker, and returns how many entries wait there.
+#[inline(always)]
+fn add_entry(
+    buffers: &mut Vec<EntryBuffer>,
+    owner: usize,
+    entry: PaidEntry,
+    Ghost(paid): Ghost<Seq<Option<i64>>>,
+    Ghost(worker_count): Ghost<int>,
+    Ghost(years): Ghost<Seq<Value>>,
+) -> (count: usize)
+    requires
+        are_buffers(old(buffers)@, worker_count),
+        owner < worker_count,
+        is_entry_for(entry, owner as int, worker_count),
+        is_entry_of(entry, paid),
+    ensures
+        are_buffers(final(buffers)@, worker_count),
+        count == final(buffers)[owner as int].entries@.len(),
+        rows_of_items(final(buffers)@, rows_in_buffer(years)) == rows_of_items(
+            old(buffers)@,
+            rows_in_buffer(years),
+        ).add(entry_rows(entry, paid, years)),
+{
+    let ghost before = buffers@;
+    let count = buffers[owner].add(entry, Ghost(paid));
+    proof {
+        let after = buffers@;
+        let more = entry_rows(entry, paid, years);
+        let given = before[owner as int];
+        assert(after =~= before.update(owner as int, after[owner as int]));
+        assert(are_entries_for(given.entries@, given.paid@, owner as int, worker_count));
+        one_more_entry_adds_its_rows(given.entries@, given.paid@, years, entry, paid);
+        one_item_gets_more(before, after, owner as int, rows_in_buffer(years), more);
+        assert forall|w: int| 0 <= w < after.len() implies are_entries_for(
+            (#[trigger] after[w]).entries@,
+            after[w].paid@,
+            w,
+            worker_count,
+        ) by {
+            if w != owner {
+                assert(after[w] == before[w]);
+            } else {
+                assert forall|i: int| 0 <= i < after[w].entries@.len() implies is_entry_for(
+                    #[trigger] after[w].entries@[i],
+                    w,
+                    worker_count,
+                ) && is_entry_of(after[w].entries@[i], after[w].paid@[i]) by {
+                    if i < given.entries@.len() {
+                        assert(is_entry_for(given.entries@[i], w, worker_count));
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Sends the entries that wait for one worker as a chunk. The buffer then has room for
+/// `capacity` entries.
+fn send_chunk(
+    buffers: &mut Vec<EntryBuffer>,
+    owner: usize,
+    kind: usize,
+    capacity: usize,
+    sender: &mut dyn Sender<SalesChunk>,
+    Ghost(years): Ghost<Seq<Value>>,
+) -> (result: UnaryResult<Ghost<SalesChunk>>)
+    requires
+        are_buffers(old(buffers)@, old(buffers)@.len() as int),
+        owner < old(buffers).len(),
+    ensures
+        result matches Ok(chunk) ==> {
+            &&& final(sender).sent() == old(sender).sent().push(chunk@)
+            &&& chunk@.is_right(old(buffers)@.len() as int)
+            &&& chunk@.kind == kind
+            &&& are_buffers(final(buffers)@, old(buffers)@.len() as int)
+            &&& final(buffers)@ == old(buffers)@.update(
+                owner as int,
+                final(buffers)@[owner as int],
+            )
+            &&& final(buffers)@[owner as int].entries@.len() == 0
+            &&& rows_of_items(final(buffers)@, rows_in_buffer(years)).add(
+                rows_in_chunk(years)(chunk@),
+            ) == rows_of_items(old(buffers)@, rows_in_buffer(years))
+        },
+{
+    let ghost before = buffers@;
+    let ghost worker_count = before.len() as int;
+    let mut buffer = EntryBuffer { entries: Vec::with_capacity(capacity), paid: Ghost(Seq::empty()) };
+    core::mem::swap(&mut buffers[owner], &mut buffer);
+    let chunk = SalesChunk { owner, kind, entries: buffer.entries, paid: buffer.paid };
+    let ghost sent_chunk = chunk;
+    proof {
+        let after = buffers@;
+        let more = rows_in_chunk(years)(chunk);
+        assert(after =~= before.update(owner as int, after[owner as int]));
+        assert(before =~= after.update(owner as int, before[owner as int]));
+        assert(rows_in_buffer(years)(after[owner as int]) =~= Multiset::<Row>::empty());
+        assert(rows_in_buffer(years)(before[owner as int]) =~= rows_in_buffer(years)(
+            after[owner as int],
+        ).add(more));
+        one_item_gets_more(after, before, owner as int, rows_in_buffer(years), more);
+        assert(are_entries_for(
+            before[owner as int].entries@,
+            before[owner as int].paid@,
+            owner as int,
+            worker_count,
+        ));
+        assert forall|w: int| 0 <= w < after.len() implies are_entries_for(
+            (#[trigger] after[w]).entries@,
+            after[w].paid@,
+            w,
+            worker_count,
+        ) by {
+            if w != owner {
+                assert(after[w] == before[w]);
+            }
+        }
+    }
+    sender.send(chunk)?;
+    Ok(Ghost(sent_chunk))
+}
+
+/// Puts what some sales to one customer in one year come to in the buffer of the worker that
+/// has the customer, and sends the entries of that buffer if they are enough for a chunk.
+#[inline(always)]
+fn add_sum(
+    buffers: &mut Vec<EntryBuffer>,
+    entry: PaidEntry,
+    Ghost(paid): Ghost<Seq<Option<i64>>>,
+    kind: usize,
+    worker_count: usize,
+    sender: &mut dyn Sender<SalesChunk>,
+    Ghost(years): Ghost<Seq<Value>>,
+) -> (result: UnaryResult<Ghost<Seq<SalesChunk>>>)
+    requires
+        worker_count > 0,
+        are_buffers(old(buffers)@, worker_count as int),
+        entry.year < 2,
+        entry.customer < key_count(),
+        is_entry_of(entry, paid),
+    ensures
+        result matches Ok(sent) ==> {
+            &&& final(sender).sent() == old(sender).sent() + sent@
+            &&& are_chunks(sent@, kind as int, worker_count as int)
+            &&& are_buffers(final(buffers)@, worker_count as int)
+            &&& rows_of_items(sent@, rows_in_chunk(years)).add(
+                rows_of_items(final(buffers)@, rows_in_buffer(years)),
+            ) == rows_of_items(old(buffers)@, rows_in_buffer(years)).add(
+                entry_rows(entry, paid, years),
+            )
+        },
+{
+    let ghost nothing = Multiset::<Row>::empty();
+    let ghost sent_before = sender.sent();
+    let owner = (entry.customer as u64 % worker_count as u64) as usize;
+    let count = add_entry(
+        buffers,
+        owner,
+        entry,
+        Ghost(paid),
+        Ghost(worker_count as int),
+        Ghost(years),
+    );
+    let ghost waiting = rows_of_items(buffers@, rows_in_buffer(years));
+    if count < CHUNK_SIZE {
+        proof {
+            assert(sent_before + Seq::<SalesChunk>::empty() =~= sent_before);
+            assert(nothing.add(waiting) =~= waiting);
+        }
+        return Ok(Ghost(Seq::empty()));
+    }
+    let chunk = send_chunk(buffers, owner, kind, CHUNK_SIZE, sender, Ghost(years))?;
+    let ghost sent = seq![chunk@];
+    proof {
+        let chunk_rows = rows_in_chunk(years)(chunk@);
+        let waiting_after = rows_of_items(buffers@, rows_in_buffer(years));
+        assert(sent_before + sent =~= sent_before.push(chunk@));
+        rows_of_one_more_chunk(Seq::empty(), chunk@, years);
+        assert(Seq::<SalesChunk>::empty().push(chunk@) =~= sent);
+        assert(nothing.add(chunk_rows).add(waiting_after) =~= waiting_after.add(chunk_rows));
+    }
+    Ok(Ghost(sent))
+}
+
+/// Adds the sales of a batch that are in the two years and have the key of a customer to the
+/// buffers, and sends the entries of each buffer that has enough for a chunk.
 fn split_sales(
     batch: &RecordBatch,
     lookup: &YearLookup,
+    buffers: &mut Vec<EntryBuffer>,
+    kind: usize,
     worker_count: usize,
+    sender: &mut dyn Sender<SalesChunk>,
     dates: Ghost<Rows>,
     years: Ghost<Seq<Value>>,
-) -> (parts: Result<Vec<Vec<PaidEntry>>, UnaryError>)
+) -> (result: UnaryResult<Ghost<Seq<SalesChunk>>>)
     requires
         worker_count > 0,
         batch.column_types() == sale_types(),
         forall|i: int| 0 <= i < batch.rows().len() ==> is_sale_row(#[trigger] batch.rows()[i]),
         are_date_rows(dates@),
         lookup.is_right(dates@, years@),
+        are_buffers(old(buffers)@, worker_count as int),
     ensures
-        parts matches Ok(parts) ==> {
-            &&& parts.len() == worker_count
-            &&& are_parts(parts@, worker_count as int)
-            &&& rows_of_items(parts@, rows_in_part(years@)) == customer_sales_in(dates@)(*batch)
+        result matches Ok(sent) ==> {
+            &&& final(sender).sent() == old(sender).sent() + sent@
+            &&& are_chunks(sent@, kind as int, worker_count as int)
+            &&& are_buffers(final(buffers)@, worker_count as int)
+            &&& rows_of_items(sent@, rows_in_chunk(years@)).add(
+                rows_of_items(final(buffers)@, rows_in_buffer(years@)),
+            ) == rows_of_items(old(buffers)@, rows_in_buffer(years@)).add(
+                customer_sales_in(dates@)(*batch),
+            )
         },
 {
     let ghost rows = batch.rows();
-    let ghost rows_of = rows_in_part(years@);
     let ghost nothing = Multiset::<Row>::empty();
-    let mut parts: Vec<Vec<PaidEntry>> = Vec::with_capacity(worker_count);
-    for worker in 0..worker_count
-        invariant
-            parts.len() == worker,
-            rows_of == rows_in_part(years@),
-            rows_of_items(parts@, rows_of) == Multiset::<Row>::empty(),
-            are_parts(parts@, worker_count as int),
-    {
-        let ghost before = parts@;
-        let part: Vec<PaidEntry> = Vec::new();
-        assert(entry_rows(part@, years@) =~= Seq::empty());
-        parts.push(part);
-        assert(parts@.drop_last() =~= before);
-        assert(rows_of_items(parts@, rows_of) =~= Multiset::empty());
-    }
+    let ghost pending = rows_of_items(buffers@, rows_in_buffer(years@));
+    let ghost sent_before = sender.sent();
+    let ghost chunk_rows = rows_in_chunk(years@);
+    let ghost buffer_rows = rows_in_buffer(years@);
     let with_digits = batch.reinterpret_column(2, Type::Int64)?;
     let customers = batch.read_column::<i32>(0);
     let date_keys = batch.read_column::<i32>(1);
     let paid = with_digits.read_column::<i64>(2);
     let row_count = batch.count_rows();
+    let ghost mut sent = Seq::<SalesChunk>::empty();
+    // The sales that are being added up, if `is_adding_up`.
+    let mut run = PaidEntry { customer: 0, year: 0, has_value: false, digits: 0 };
+    let mut is_adding_up = false;
+    let ghost mut run_paid = Seq::<Option<i64>>::empty();
     proof {
         assert(rows.take(0) =~= Seq::empty());
         assert(rows.take(0).to_multiset() =~= nothing);
         super::sale_rows::no_sales_are_in_no_years(dates@);
         assert(nothing.filter(is_for_a_customer()) =~= nothing);
+        assert(sent_before + sent =~= sent_before);
+        assert(entry_rows(run, run_paid, years@) =~= nothing);
+        assert(nothing.add(pending).add(nothing) =~= pending.add(nothing));
         assert forall|i: int| 0 <= i < rows.len() implies (#[trigger] rows[i])[2] == paid_value(
             paid@[i],
         ) by {
@@ -169,18 +471,29 @@ fn split_sales(
                 },
             are_date_rows(dates@),
             lookup.is_right(dates@, years@),
-            rows_of == rows_in_part(years@),
             nothing == Multiset::<Row>::empty(),
-            parts.len() == worker_count,
-            are_parts(parts@, worker_count as int),
-            rows_of_items(parts@, rows_of) == sales_in_years(
-                rows.take(i as int).to_multiset(),
-                dates@,
-            ).filter(is_for_a_customer()),
+            chunk_rows == rows_in_chunk(years@),
+            buffer_rows == rows_in_buffer(years@),
+            are_buffers(buffers@, worker_count as int),
+            sender.sent() == sent_before + sent,
+            are_chunks(sent, kind as int, worker_count as int),
+            is_adding_up ==> is_entry_of(run, run_paid) && run.year < 2 && run.customer
+                < key_count(),
+            !is_adding_up ==> run_paid.len() == 0,
+            rows_of_items(sent, chunk_rows).add(rows_of_items(buffers@, buffer_rows)).add(
+                entry_rows(run, run_paid, years@),
+            ) == pending.add(
+                sales_in_years(rows.take(i as int).to_multiset(), dates@).filter(
+                    is_for_a_customer(),
+                ),
+            ),
     {
         let ghost sale = rows[i as int];
         let ghost earlier = sales_in_years(rows.take(i as int).to_multiset(), dates@);
         let ghost one = sales_in_years(Multiset::singleton(sale), dates@);
+        let ghost sent_rows = rows_of_items(sent, chunk_rows);
+        let ghost waiting = rows_of_items(buffers@, buffer_rows);
+        let ghost run_rows = entry_rows(run, run_paid, years@);
         proof {
             one_more_sale_is_read(dates@, rows, i as int);
             assert(earlier.add(one).filter(is_for_a_customer()) =~= earlier.filter(
@@ -226,44 +539,221 @@ fn split_sales(
                 continue ;
             },
         };
-        let entry = match paid.read(i) {
-            Some(digits) => PaidEntry { customer, year, has_value: true, digits },
-            None => PaidEntry { customer, year, has_value: false, digits: 0 },
-        };
-        let worker = (customer as u64 % worker_count as u64) as usize;
-        let ghost before = parts@;
-        let ghost part = parts@[worker as int]@;
-        parts[worker].push(entry);
+        let paid_now = paid.read(i);
         proof {
-            assert(entry_row(entry, years@) =~= found);
+            assert(found =~= sale_row(customer as int, paid_now, years@[year as int]));
             assert(is_for_a_customer()(found));
             assert(one.filter(is_for_a_customer()) =~= one);
-            assert(entry_rows(part.push(entry), years@) =~= entry_rows(part, years@).push(found));
-            assert(rows_of(parts@[worker as int]) =~= rows_of(before[worker as int]).add(one));
-            one_item_gets_more(before, parts@, worker as int, rows_of, one);
-            assert(is_entry_for(entry, worker as int, worker_count as int));
-            assert forall|w: int| 0 <= w < parts.len() implies are_entries_for(
-                (#[trigger] parts[w])@,
-                w,
-                worker_count as int,
-            ) by {
-                assert(are_entries_for(before[w]@, w, worker_count as int));
+        }
+        let all_paid = if is_adding_up && run.customer == customer && run.year == year {
+            match paid_now {
+                Some(digits) => run.digits.checked_add(digits),
+                None => Some(run.digits),
+            }
+        } else {
+            None
+        };
+        match all_paid {
+            Some(digits) => {
+                let ghost before = run;
+                run.digits = digits;
+                run.has_value = run.has_value || paid_now.is_some();
+                proof {
+                    one_more_sale_adds_its_row(
+                        customer as int,
+                        years@[year as int],
+                        run_paid,
+                        paid_now,
+                    );
+                    run_paid = run_paid.push(paid_now);
+                    assert(entry_rows(run, run_paid, years@) =~= run_rows.insert(found));
+                    assert(sent_rows.add(waiting).add(run_rows.insert(found)) =~= sent_rows.add(
+                        waiting,
+                    ).add(run_rows).add(one));
+                    assert(pending.add(
+                        earlier.filter(is_for_a_customer()).add(one),
+                    ) =~= pending.add(earlier.filter(is_for_a_customer())).add(one));
+                }
+            },
+            None => {
+                if is_adding_up {
+                    let more = add_sum(
+                        buffers,
+                        run,
+                        Ghost(run_paid),
+                        kind,
+                        worker_count,
+                        sender,
+                        years,
+                    )?;
+                    proof {
+                        let more_rows = rows_of_items(more@, chunk_rows);
+                        let waiting_after = rows_of_items(buffers@, buffer_rows);
+                        rows_of_both(sent, more@, chunk_rows);
+                        chunks_of_both_are_right(sent, more@, kind as int, worker_count as int);
+                        assert(sent_before + (sent + more@) =~= sent_before + sent + more@);
+                        assert(sent_rows.add(more_rows).add(waiting_after) =~= sent_rows.add(
+                            more_rows.add(waiting_after),
+                        ));
+                        assert(sent_rows.add(waiting.add(run_rows)) =~= sent_rows.add(waiting).add(
+                            run_rows,
+                        ));
+                        sent = sent + more@;
+                    }
+                }
+                let ghost sent_rows_now = rows_of_items(sent, chunk_rows);
+                let ghost waiting_now = rows_of_items(buffers@, buffer_rows);
+                proof {
+                    if !is_adding_up {
+                        assert(run_rows =~= nothing);
+                        assert(sent_rows.add(waiting).add(nothing) =~= sent_rows.add(waiting));
+                    }
+                }
+                assert(sent_rows_now.add(waiting_now) == sent_rows.add(waiting).add(run_rows));
+                run = PaidEntry {
+                    customer,
+                    year,
+                    has_value: paid_now.is_some(),
+                    digits: match paid_now {
+                        Some(digits) => digits,
+                        None => 0,
+                    },
+                };
+                is_adding_up = true;
+                proof {
+                    let no_paid = Seq::<Option<i64>>::empty();
+                    one_more_sale_adds_its_row(
+                        customer as int,
+                        years@[year as int],
+                        no_paid,
+                        paid_now,
+                    );
+                    assert(!is_any_paid(no_paid));
+                    assert(sale_rows(customer as int, years@[year as int], no_paid).to_multiset()
+                        =~= nothing);
+                    run_paid = no_paid.push(paid_now);
+                    assert(entry_rows(run, run_paid, years@) =~= nothing.insert(found));
+                    assert(sent_rows_now.add(waiting_now).add(nothing.insert(found))
+                        =~= sent_rows.add(waiting).add(run_rows).add(one));
+                    assert(pending.add(
+                        earlier.filter(is_for_a_customer()).add(one),
+                    ) =~= pending.add(earlier.filter(is_for_a_customer())).add(one));
+                }
+            },
+        }
+    }
+    proof {
+        assert(rows.take(rows.len() as int) =~= rows);
+    }
+    if is_adding_up {
+        let ghost sent_rows = rows_of_items(sent, chunk_rows);
+        let ghost waiting = rows_of_items(buffers@, buffer_rows);
+        let ghost run_rows = entry_rows(run, run_paid, years@);
+        let more = add_sum(buffers, run, Ghost(run_paid), kind, worker_count, sender, years)?;
+        proof {
+            let more_rows = rows_of_items(more@, chunk_rows);
+            let waiting_after = rows_of_items(buffers@, buffer_rows);
+            rows_of_both(sent, more@, chunk_rows);
+            chunks_of_both_are_right(sent, more@, kind as int, worker_count as int);
+            assert(sent_before + (sent + more@) =~= sent_before + sent + more@);
+            assert(sent_rows.add(more_rows).add(waiting_after) =~= sent_rows.add(
+                more_rows.add(waiting_after),
+            ));
+            assert(sent_rows.add(waiting.add(run_rows)) =~= sent_rows.add(waiting).add(run_rows));
+            sent = sent + more@;
+        }
+    } else {
+        proof {
+            let sent_rows = rows_of_items(sent, chunk_rows);
+            let waiting = rows_of_items(buffers@, buffer_rows);
+            assert(entry_rows(run, run_paid, years@) =~= nothing);
+            assert(sent_rows.add(waiting).add(nothing) =~= sent_rows.add(waiting));
+        }
+    }
+    Ok(Ghost(sent))
+}
+
+/// Sends all entries that wait.
+fn send_all_chunks(
+    buffers: &mut Vec<EntryBuffer>,
+    kind: usize,
+    worker_count: usize,
+    sender: &mut dyn Sender<SalesChunk>,
+    Ghost(years): Ghost<Seq<Value>>,
+) -> (result: UnaryResult<Ghost<Seq<SalesChunk>>>)
+    requires
+        are_buffers(old(buffers)@, worker_count as int),
+    ensures
+        result matches Ok(sent) ==> {
+            &&& final(sender).sent() == old(sender).sent() + sent@
+            &&& are_chunks(sent@, kind as int, worker_count as int)
+            &&& are_buffers(final(buffers)@, worker_count as int)
+            &&& rows_of_items(sent@, rows_in_chunk(years)) == rows_of_items(
+                old(buffers)@,
+                rows_in_buffer(years),
+            )
+            &&& rows_of_items(final(buffers)@, rows_in_buffer(years)) == Multiset::<Row>::empty()
+        },
+{
+    let ghost pending = rows_of_items(buffers@, rows_in_buffer(years));
+    let ghost sent_before = sender.sent();
+    let ghost mut sent = Seq::<SalesChunk>::empty();
+    let buffer_count = buffers.len();
+    proof {
+        assert(sent_before + sent =~= sent_before);
+        assert(Multiset::<Row>::empty().add(pending) =~= pending);
+    }
+    for owner in 0..buffer_count
+        invariant
+            buffer_count == buffers.len(),
+            buffer_count == worker_count,
+            are_buffers(buffers@, worker_count as int),
+            sender.sent() == sent_before + sent,
+            are_chunks(sent, kind as int, worker_count as int),
+            rows_of_items(sent, rows_in_chunk(years)).add(
+                rows_of_items(buffers@, rows_in_buffer(years)),
+            ) == pending,
+            forall|w: int| 0 <= w < owner ==> (#[trigger] buffers[w]).entries@.len() == 0,
+    {
+        let ghost before = buffers@;
+        if buffers[owner].entries.len() > 0 {
+            let chunk = send_chunk(buffers, owner, kind, 0, sender, Ghost(years))?;
+            proof {
+                let sent_rows = rows_of_items(sent, rows_in_chunk(years));
+                let chunk_rows = rows_in_chunk(years)(chunk@);
+                let waiting_after = rows_of_items(buffers@, rows_in_buffer(years));
+                rows_of_one_more_chunk(sent, chunk@, years);
+                assert(sent_rows.add(chunk_rows).add(waiting_after) =~= sent_rows.add(
+                    waiting_after.add(chunk_rows),
+                ));
+                assert(sent_before + sent.push(chunk@) =~= (sent_before + sent).push(chunk@));
+                sent = sent.push(chunk@);
+            }
+        }
+        assert forall|w: int| 0 <= w < owner + 1 implies (#[trigger] buffers[w]).entries@.len()
+            == 0 by {
+            if w < owner {
+                assert(buffers[w] == before[w]);
             }
         }
     }
-    assert(rows.take(rows.len() as int) =~= rows);
-    Ok(parts)
+    proof {
+        empty_buffers_have_no_rows(buffers@, years);
+        let sent_rows = rows_of_items(sent, rows_in_chunk(years));
+        assert(sent_rows.add(Multiset::<Row>::empty()) =~= sent_rows);
+    }
+    Ok(Ghost(sent))
 }
 
 pub struct SendSales {
-    /// The batches with all dates.
-    date_batches: AllSent<RecordBatch>,
-    /// The two years, or `None` if the first one is NULL.
-    years: Option<(i32, i32)>,
     kind: usize,
     worker_count: usize,
-    /// `None` until the first batch.
+    /// `None` if the dates could not be read.
     lookup: Option<YearLookup>,
+    /// Why the dates could not be read, until the first batch fails with it.
+    failure: Option<UnaryError>,
+    buffers: Vec<EntryBuffer>,
+    has_unsent_sales: bool,
     all_dates: Ghost<Rows>,
     first_year: Ghost<Value>,
     step: Ghost<Value>,
@@ -276,11 +766,14 @@ pub open spec fn year_values(first_year: Value, step: Value) -> Seq<Value> {
 }
 
 impl SendSales {
+    /// Reads the dates, publishes the first and the last key of those in `years`, and starts
+    /// without sales. `years` are the two years, or `None` if the first one is NULL.
     pub fn create(
         date_batches: AllSent<RecordBatch>,
         years: Option<(i32, i32)>,
         kind: usize,
         worker_count: usize,
+        bounds: DateBounds,
         all_dates: Ghost<Rows>,
         first_year: Ghost<Value>,
         step: Ghost<Value>,
@@ -289,6 +782,7 @@ impl SendSales {
             worker_count > 0,
             are_dates_of(date_batches@, all_dates@),
             are_years_of(years, first_year@, step@),
+            bounds.are_of(dates_in_years(all_dates@, first_year@, step@)),
         ensures
             operator.invariant(),
             operator.definition() == sends_sales(
@@ -299,12 +793,35 @@ impl SendSales {
             ),
             operator.history() == Seq::<Taken<RecordBatch, SalesChunk>>::empty(),
     {
-        let operator = SendSales {
-            date_batches,
+        let ghost dates = dates_in_years(all_dates@, first_year@, step@);
+        let ghost year_values = year_values(first_year@, step@);
+        let built = match YearLookup::create(
+            date_batches.as_slice(),
             years,
+            all_dates,
+            first_year,
+            step,
+        ) {
+            Ok(lookup) => {
+                let (first_key, last_key) = lookup.find_key_range(Ghost(dates), Ghost(year_values));
+                match bounds.publish(first_key, last_key, Ghost(dates)) {
+                    Ok(()) => Ok(lookup),
+                    Err(error) => Err(error),
+                }
+            },
+            Err(error) => Err(error),
+        };
+        let (lookup, failure) = match built {
+            Ok(lookup) => (Some(lookup), None),
+            Err(error) => (None, Some(error)),
+        };
+        let operator = SendSales {
             kind,
             worker_count,
-            lookup: None,
+            lookup,
+            failure,
+            buffers: create_buffers(worker_count, Ghost(year_values)),
+            has_unsent_sales: false,
             all_dates,
             first_year,
             step,
@@ -313,6 +830,8 @@ impl SendSales {
         proof {
             assert(items_sent(operator.history@) =~= Seq::empty());
             assert(items_taken(operator.history@) =~= Seq::empty());
+            let nothing = Multiset::<Row>::empty();
+            assert(nothing.add(nothing) =~= nothing);
         }
         operator
     }
@@ -321,13 +840,25 @@ impl SendSales {
         dates_in_years(self.all_dates@, self.first_year@, self.step@)
     }
 
+    spec fn years(&self) -> Seq<Value> {
+        year_values(self.first_year@, self.step@)
+    }
+
     spec fn own_definition(&self) -> OperatorDefinition<RecordBatch, SalesChunk> {
-        sends_sales(
-            self.dates(),
-            year_values(self.first_year@, self.step@),
-            self.kind as int,
-            self.worker_count as int,
-        )
+        sends_sales(self.dates(), self.years(), self.kind as int, self.worker_count as int)
+    }
+
+    proof fn sends_what_is_defined(&self)
+        requires
+            self.invariant(),
+        ensures
+            (self.definition().allows)(self.history(), false),
+            !self.has_unsent_sales ==> (self.definition().allows)(self.history(), true),
+    {
+        if !self.has_unsent_sales {
+            let sent = rows_of_items(items_sent(self.history@), rows_in_chunk(self.years()));
+            assert(sent.add(Multiset::empty()) =~= sent);
+        }
     }
 }
 
@@ -337,14 +868,19 @@ impl operator::UnarySpecImpl<RecordBatch, SalesChunk> for SendSales {
     }
 
     closed spec fn invariant(&self) -> bool {
+        let sent = items_sent(self.history@);
+        let waiting = rows_of_items(self.buffers@, rows_in_buffer(self.years()));
         &&& self.worker_count > 0
-        &&& are_dates_of(self.date_batches@, self.all_dates@)
-        &&& are_years_of(self.years, self.first_year@, self.step@)
-        &&& self.lookup matches Some(lookup) ==> lookup.is_right(
-            self.dates(),
-            year_values(self.first_year@, self.step@),
+        &&& are_date_rows(self.all_dates@)
+        &&& are_buffers(self.buffers@, self.worker_count as int)
+        &&& self.lookup matches Some(lookup) ==> lookup.is_right(self.dates(), self.years())
+        &&& are_chunks(sent, self.kind as int, self.worker_count as int)
+        &&& rows_of_items(sent, rows_in_chunk(self.years())).add(waiting) == rows_of_items(
+            items_taken(self.history@),
+            customer_sales_in(self.dates()),
         )
-        &&& (self.own_definition().allows)(self.history@, true)
+        &&& self.has_unsent_sales ==> self.history@.len() > 0
+        &&& !self.has_unsent_sales ==> waiting == Multiset::<Row>::empty()
     }
 
     closed spec fn history(&self) -> Seq<Taken<RecordBatch, SalesChunk>> {
@@ -357,6 +893,10 @@ impl operator::UnarySpecImpl<RecordBatch, SalesChunk> for SendSales {
 }
 
 impl Unary<RecordBatch, SalesChunk> for SendSales {
+    fn ready_for_more_work(&mut self) -> bool {
+        true
+    }
+
     fn consume(
         &mut self,
         batch: RecordBatch,
@@ -364,21 +904,13 @@ impl Unary<RecordBatch, SalesChunk> for SendSales {
         io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let ghost before = *self;
-        let ghost sent_before = sender.sent();
-        let ghost worker_count = self.worker_count as int;
         let ghost dates = self.dates();
-        let ghost years = year_values(self.first_year@, self.step@);
-        let ghost kind = self.kind as int;
-        let ghost rows = customer_sales_in(dates)(batch);
-        let lookup = match self.lookup.take() {
-            Some(lookup) => lookup,
-            None => YearLookup::create(
-                self.date_batches.as_slice(),
-                self.years,
-                self.all_dates,
-                self.first_year,
-                self.step,
-            )?,
+        let ghost years = self.years();
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        let Some(lookup) = &self.lookup else {
+            return Err(create_error("the dates could not be read"));
         };
         assert(are_date_rows(dates)) by {
             assert forall|date: Row| #[trigger] dates.count(date) > 0 implies super::sale_rows::is_date_row(
@@ -387,83 +919,99 @@ impl Unary<RecordBatch, SalesChunk> for SendSales {
                 assert(self.all_dates@.count(date) > 0);
             }
         }
-        let mut parts = split_sales(&batch, &lookup, self.worker_count, Ghost(dates), Ghost(years))?;
-        self.lookup = Some(lookup);
-        let ghost mut sent = Seq::<SalesChunk>::empty();
-        assert(rows_of_items(sent, rows_in_chunk(years)).add(
-            rows_of_items(parts@, rows_in_part(years)),
-        ) =~= rows);
-        while let Some(part) = parts.pop()
-            invariant
-                worker_count == self.worker_count,
-                kind == self.kind,
-                parts.len() <= worker_count,
-                are_parts(parts@, worker_count),
-                sender.sent() == sent_before + sent,
-                are_chunks_of(
-                    sent,
-                    rows_of_items(sent, rows_in_chunk(years)),
-                    years,
-                    kind,
-                    worker_count,
-                ),
-                rows_of_items(sent, rows_in_chunk(years)).add(
-                    rows_of_items(parts@, rows_in_part(years)),
-                ) == rows,
-            ensures
-                parts.len() == 0,
-            decreases parts.len(),
-        {
-            let ghost parts_before = parts@.push(part);
-            assert(parts_before.drop_last() =~= parts@);
-            assert(parts_before.last() == part);
-            assert(are_parts(parts@, worker_count)) by {
-                assert forall|w: int| 0 <= w < parts.len() implies are_entries_for(
-                    (#[trigger] parts[w])@,
-                    w,
-                    worker_count,
-                ) by {
-                    assert(parts[w] == parts_before[w]);
-                }
-            }
-            let ghost part_rows = rows_in_part(years)(part);
-            assert(are_entries_for(part@, parts.len() as int, worker_count));
-            if part.is_empty() {
-                assert(entry_rows(part@, years) =~= Seq::empty());
-                assert(part_rows =~= Multiset::empty());
-                assert(rows_of_items(sent, rows_in_chunk(years)).add(
-                    rows_of_items(parts@, rows_in_part(years)),
-                ) =~= rows);
-                continue ;
-            }
-            let chunk = SalesChunk { owner: parts.len(), kind: self.kind, entries: part };
-            sender.send(chunk)?;
-            proof {
-                let sent_earlier = sent;
-                sent = sent.push(chunk);
-                assert(sent.drop_last() =~= sent_earlier);
-                assert(sender.sent() =~= sent_before + sent);
-                assert(rows_in_chunk(years)(chunk) == part_rows);
-                assert(rows_of_items(sent, rows_in_chunk(years)).add(
-                    rows_of_items(parts@, rows_in_part(years)),
-                ) =~= rows);
-            }
-        }
-        self.history = Ghost(before.history@.push(Taken { item: batch, sent }));
+        let sent = split_sales(
+            &batch,
+            lookup,
+            &mut self.buffers,
+            self.kind,
+            self.worker_count,
+            sender,
+            Ghost(dates),
+            Ghost(years),
+        )?;
+        self.has_unsent_sales = true;
+        self.history = Ghost(before.history@.push(Taken { item: batch, sent: sent@ }));
         proof {
-            assert(rows_of_items(parts@, rows_in_part(years)) == Multiset::<Row>::empty());
-            assert(rows_of_items(sent, rows_in_chunk(years)) =~= rows);
-            assert(sent_between(old(sender).sent(), sender.sent()) =~= sent);
-            taking_in_and_sending_goes_on(before.history@, batch, sent);
             let (taken, sent_earlier) = (items_taken(before.history@), items_sent(before.history@));
-            rows_of_both(sent_earlier, sent, rows_in_chunk(years));
+            let (chunk_rows, buffer_rows) = (rows_in_chunk(years), rows_in_buffer(years));
+            assert(sent_between(old(sender).sent(), sender.sent()) =~= sent@);
+            taking_in_and_sending_goes_on(before.history@, batch, sent@);
+            rows_of_both(sent_earlier, sent@, chunk_rows);
+            chunks_of_both_are_right(
+                sent_earlier,
+                sent@,
+                self.kind as int,
+                self.worker_count as int,
+            );
             assert(taken.push(batch).drop_last() =~= taken);
-            assert(rows_of_items(sent_earlier + sent, rows_in_chunk(years)) =~= rows_of_items(
-                taken.push(batch),
-                customer_sales_in(dates),
+            let earlier_rows = rows_of_items(sent_earlier, chunk_rows);
+            let new_rows = rows_of_items(sent@, chunk_rows);
+            let waiting_before = rows_of_items(before.buffers@, buffer_rows);
+            let waiting = rows_of_items(self.buffers@, buffer_rows);
+            let of_batch = customer_sales_in(dates)(batch);
+            assert(earlier_rows.add(new_rows).add(waiting) =~= earlier_rows.add(
+                new_rows.add(waiting),
+            ));
+            assert(earlier_rows.add(waiting_before).add(of_batch) =~= earlier_rows.add(
+                waiting_before.add(of_batch),
             ));
         }
         Ok(())
+    }
+
+    fn run(
+        &mut self,
+        sender: &mut dyn Sender<SalesChunk>,
+        io: &mut OperatorIO,
+    ) -> UnaryResult<WorkStatus> {
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+        }
+        Ok(WorkStatus::Pending)
+    }
+
+    /// Sends the entries that still wait.
+    fn finish(&mut self, sender: &mut dyn Sender<SalesChunk>) -> (result: UnaryResult<bool>)
+        ensures
+            result == Ok::<bool, UnaryError>(true) ==> (final(self).definition().allows)(
+                final(self).history(),
+                true,
+            ),
+    {
+        let ghost before = *self;
+        let ghost sent_before = sender.sent();
+        let ghost years = self.years();
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+            self.sends_what_is_defined();
+        }
+        if !self.has_unsent_sales {
+            return Ok(true);
+        }
+        let sent = send_all_chunks(
+            &mut self.buffers,
+            self.kind,
+            self.worker_count,
+            sender,
+            Ghost(years),
+        )?;
+        self.has_unsent_sales = false;
+        self.history = Ghost(continue_history(before.history@, sent@));
+        proof {
+            let sent_earlier = items_sent(before.history@);
+            assert(sent_between(sent_before, sender.sent()) =~= sent@);
+            sending_goes_on(before.history@, sent@);
+            rows_of_both(sent_earlier, sent@, rows_in_chunk(years));
+            chunks_of_both_are_right(
+                sent_earlier,
+                sent@,
+                self.kind as int,
+                self.worker_count as int,
+            );
+            let all_sent = rows_of_items(sent_earlier + sent@, rows_in_chunk(years));
+            assert(all_sent.add(Multiset::<Row>::empty()) =~= all_sent);
+        }
+        Ok(true)
     }
 }
 
@@ -471,6 +1019,11 @@ pub proof fn send_sales_is_proved()
     ensures
         is_proved::<RecordBatch, SalesChunk, SendSales>(),
 {
+    assert forall|operator: SendSales|
+        #![trigger operator.definition()]
+        operator.invariant() implies (operator.definition().allows)(operator.history(), false) by {
+        operator.sends_what_is_defined();
+    }
 }
 
 } // verus!

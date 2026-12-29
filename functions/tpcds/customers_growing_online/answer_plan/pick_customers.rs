@@ -3,6 +3,7 @@
 //! more than their sales in stores. Before it starts, it checks that each of its customers has its
 //! own key and the code of that key.
 
+use super::checked_customers::{customers_without_names_are_checked, key_and_code};
 use super::conditions::{exceeds_value, is_true, year_after_is_the_following};
 use super::growing_customers::{
     CustomerTotals, Sources, YearTotal, are_plan_constants, constants_fit, growth_of, is_growing,
@@ -57,11 +58,6 @@ pub open spec fn store_customer_types() -> Seq<Type> {
     seq![Type::Int32, Type::Utf8, Type::Utf8, Type::Utf8]
 }
 
-/// The key and the code of a customer.
-pub open spec fn web_customer_types() -> Seq<Type> {
-    seq![Type::Int32, Type::Utf8]
-}
-
 /// The code and the names of a customer.
 pub open spec fn name_types() -> Seq<Type> {
     seq![Type::Utf8, Type::Utf8, Type::Utf8]
@@ -77,8 +73,8 @@ pub open spec fn plan_years(constants: Row) -> Seq<Value> {
     seq![constants[0], second_year(constants)]
 }
 
-/// Whether these are the batches with the customers of both kinds of sale. Those of the sales in
-/// stores have their names, and the others do not.
+/// Whether these are the batches with the customers, who are the same for both kinds of sale.
+/// The sales in stores have them with their names, and the others without.
 pub open spec fn are_customers_of(
     batches: Seq<RecordBatch>,
     store_customers: Rows,
@@ -86,9 +82,8 @@ pub open spec fn are_customers_of(
 ) -> bool {
     &&& forall|b: int|
         0 <= b < batches.len() ==> (#[trigger] batches[b]).column_types() == store_customer_types()
-            || batches[b].column_types() == web_customer_types()
     &&& rows_of_items(batches, customers_of_width(4)) == store_customers
-    &&& rows_of_items(batches, customers_of_width(2)) == web_customers
+    &&& web_customers == project(store_customers, key_and_code())
 }
 
 /// What a worker knows: all customers, and the sales in the chunks it got.
@@ -635,8 +630,15 @@ impl PickCustomers {
         }
         let batches = self.customer_batches.as_slice();
         assert(are_customer_batches(batches@));
-        KnownCustomers::check(batches, 4, self.worker, self.worker_count)?;
-        let web_known = KnownCustomers::check(batches, 2, self.worker, self.worker_count)?;
+        let web_known = KnownCustomers::check(batches, 4, self.worker, self.worker_count)?;
+        proof {
+            customers_without_names_are_checked(
+                web_known,
+                self.store_customers@,
+                self.worker as int,
+                self.worker_count as int,
+            );
+        }
         let ghost years = plan_years(self.constants@);
         let ghost worker = self.worker as int;
         let ghost worker_count = self.worker_count as int;
@@ -740,6 +742,7 @@ impl Unary<SalesChunk, RecordBatch> for PickCustomers {
         if chunk.kind == 0 {
             sums.store_sums.add_all(
                 &chunk.entries,
+                chunk.paid,
                 self.worker_count,
                 Ghost(sources.store_sales),
                 Ghost(years),
@@ -748,6 +751,7 @@ impl Unary<SalesChunk, RecordBatch> for PickCustomers {
         } else {
             sums.web_sums.add_all(
                 &chunk.entries,
+                chunk.paid,
                 self.worker_count,
                 Ghost(sources.web_sales),
                 Ghost(years),
@@ -864,11 +868,7 @@ impl Unary<SalesChunk, RecordBatch> for PickCustomers {
                 assert(batches.take(b + 1).last() == batches[b as int]);
                 assert(rows_of_items(batches.take(b + 1), rows_of) =~= earlier.add(rows_of(*batch)));
             }
-            if batch.num_columns() != 4 {
-                assert(rows_of(*batch) == Multiset::<Row>::empty());
-                assert(earlier.add(Multiset::empty()) =~= earlier);
-                continue ;
-            }
+            assert(batch.column_types() == store_customer_types());
             let ghost rows = batch.rows();
             if batch.count_rows() == 0 {
                 assert(rows.to_multiset() =~= Multiset::<Row>::empty());
