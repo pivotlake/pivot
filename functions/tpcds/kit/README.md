@@ -33,11 +33,12 @@ to read its input.
 | `kit_scan.rs` | `scan_rows(dispatcher, table, columns)` | `project(table, read_columns(columns))` | the scan of `examples::scan_table` |
 | `kit_pick.rs` | `pick_columns_of(chain, columns, types)` | `project` / `project_in_order` of columns only; keeps the order | `RecordBatch::project` |
 | `kit_filter.rs` | `keep_rows(chain, conditions, types)` | `filter(rows, conditions)` | `pipeline::row_filter::filter` |
-| `kit_compute.rs` | `compute_rows(chain, outputs, types, result_types)` | `project` / `project_in_order` of any expressions; keeps the order | `pipeline::map::project`, `ColumnBuilder` |
-| `kit_join.rs` | `join_on_equal_columns(probe, build, types, keys, outputs)` | `project(filter(product(probe, build), equal_columns(..)), joined_columns(..))` | `pipeline::join::join`, inner |
+| `kit_compute.rs` | `compute_rows(chain, outputs, types, result_types)` | `project` / `project_in_order` of any expressions; keeps the order. An output that is only a column is handed on as it is, whatever its type | `pipeline::map::project`, `ColumnBuilder` |
+| `kit_join.rs` | `join_on_equal_columns(probe, build, types, keys, outputs)`; `keys_are_compared`, `columns_are_kept`, `one_key_matches`, `two_keys_match` | `project(filter(product(probe, build), equal_columns(..)), joined_columns(..))`; what its conditions and outputs are on a row of each input | `pipeline::join::join`, inner |
+| `kit_join_order.rs` | `joins_can_be_regrouped`, `projected_rows_have_all_columns` | `(first JOIN second) JOIN third` returns the rows of `first JOIN (second JOIN third)` if both return the same for every three rows | the definitions of `product`, `filter`, `project` |
 | `kit_order.rs` | `sort_rows`, `sort_and_limit_rows` | `sort(rows, keys)`, `limit(sort(rows, keys), count, offset)` | `order_by`, `order_by_limit_offset` |
 | `kit_share.rs` | `share_rows(source, reader_count)`, `run_with_source(shared, chain)` | a part of the plan that is read more than once | `share_batches`, `SharedBatches::run_with` |
-| `kit_value.rs` | `ExecValue`, `ReadColumn`, `WriteColumn`, `read_int32_constant`, `read_int64_constant` | the values of SQL at run time, read from and written to columns | `Column::read`, `ColumnBuilder` |
+| `kit_value.rs` | `ExecValue`, `ReadColumn`, `WriteColumn`, `read_int32_constant`, `read_int64_constant`, `read_count_constant` (for `LIMIT` and `OFFSET`) | the values of SQL at run time, read from and written to columns | `Column::read`, `ColumnBuilder` |
 | `kit_scalar.rs` | `compare_values`, `calculate_values`, `cast_value`, `round_value`, `negate_condition` | `compare`, `calculate`, `cast`, `round_number`, `not` | `sql::float`, `calculations` |
 | `kit_expression.rs` | `ExecExpression` with `column`, `constant`, `compare`, `not`, `is_null`, `arithmetic`, `cast`, `round` | an `Expression` of the plan, which is its view; `evaluate` returns what the plan's `evaluate` says | `kit_scalar` |
 
@@ -61,6 +62,18 @@ to read its input.
    `run_with_source`. The plan ends with `return_in_order(chain, answers, types)`; for a plan
    without an order, `into_spec` and `is_an_answer` of `sends_exactly`.
 
+## Joins in another order
+
+The order of the joins in a definition is the order pivot chose, and it can pair up far more
+rows than the answer has before a later join drops most of them. A tail does not have to run the
+joins in that order. It runs `first JOIN (second JOIN third)` with two calls of
+`join_on_equal_columns`, and proves with `joins_can_be_regrouped` that these are the rows of the
+definition's `(first JOIN second) JOIN third`. The lemma asks for one thing: that for a row of
+each input, both orders return the same row or none (`rows_of_first_two_joined` and
+`rows_of_last_two_joined`). For joins on equal columns that is shown with `keys_are_compared`
+and `columns_are_kept`, which turn the conditions and outputs into values of the three rows,
+and `projected_rows_have_all_columns`, which says how many columns the rows of an input have.
+
 ## Limits
 
 A step fails the query with an error, and never returns other rows, where the kit cannot do
@@ -68,7 +81,8 @@ what the plan says:
 
 - Values: booleans, whole numbers of up to 64 bits, dates, decimals and floats of 64 bits. No
   text, timestamps, intervals or floats of 32 bits. Columns of those types pass through scans,
-  picks, filters, joins and sorts, but an expression cannot read them.
+  picks, filters, joins, sorts and `compute_rows` (as an output that is only the column), but an
+  expression cannot calculate with them.
 - Comparisons: whole numbers, booleans, dates, decimals of one scale. No floats and no text.
 - Arithmetic: whole numbers of up to 62 bits (add, subtract, multiply, remainder by a positive
   number) and floats of 64 bits. No decimals.
@@ -76,8 +90,8 @@ what the plan says:
 - Rounding: floats of 64 bits.
 - No `AND`, `OR`, `CASE`, `COALESCE`, `IN` or calls of functions in an expression. Several
   conditions of one filter are an `AND`.
-- `compute_rows` fails for a batch of more than 131072 rows, which is the most a new column can
-  have. It is meant for the few rows after an aggregate.
+- `compute_rows` fails for a batch of more than 131072 rows if it has to calculate a column,
+  because that is the most a new column can have. Pivot's joins and scans send smaller batches.
 - Joins: inner, on equal columns, without other conditions. The order of a join's rows is not
   known, so a sort comes after it.
 - No `union_all`, aggregate, window or `DISTINCT`.

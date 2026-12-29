@@ -5,7 +5,7 @@ use super::kit_rows::{
     batches_have_the_types, evaluate_all, mapped_rows_are_projected, maps_batches, sends_exactly,
     sends_in_order,
 };
-use super::kit_value::{WriteColumn, copy_types, hold_rows, open_columns};
+use super::kit_value::{ReadColumn, WriteColumn, copy_types, hold_rows, open_columns};
 use arrow_array::{ArrayRef, RecordBatch};
 use dispatch::{RecordBatchOperatorSpec, UnaryResult};
 use planner::types::Type;
@@ -29,8 +29,81 @@ spec fn has_type_of<T>(value: T, other: Option<T>) -> bool {
     true
 }
 
+/// Whether both are the same type, for the types whose columns a step can hand on as they are.
+/// For other types it says no.
+fn is_same_plain_type(first: &Type, second: &Type) -> (is_same: bool)
+    ensures
+        is_same ==> *first == *second,
+{
+    match (first, second) {
+        (Type::Boolean, Type::Boolean) => true,
+        (Type::Int8, Type::Int8) => true,
+        (Type::Int16, Type::Int16) => true,
+        (Type::Int32, Type::Int32) => true,
+        (Type::Int64, Type::Int64) => true,
+        (Type::Float32, Type::Float32) => true,
+        (Type::Float64, Type::Float64) => true,
+        (Type::Utf8, Type::Utf8) => true,
+        (Type::Date, Type::Date) => true,
+        (Type::Timestamp, Type::Timestamp) => true,
+        (
+            Type::Decimal { precision, scale },
+            Type::Decimal { precision: other_precision, scale: other_scale },
+        ) => *precision == *other_precision && *scale == *other_scale,
+        _ => false,
+    }
+}
+
+/// A new column of `result_type` with the value of `output` on each row of the batch, whose
+/// columns are `columns`. Fails for a batch with more rows than a new column can have.
+fn compute_column<'a>(
+    columns: &'a Vec<ReadColumn<'a>>,
+    output: &ExecExpression,
+    row_count: u32,
+    result_type: &Type,
+    allocator: &mut SlabAllocator,
+    Ghost(rows): Ghost<Seq<Row>>,
+) -> (result: UnaryResult<ArrayRef>)
+    requires
+        hold_rows(columns@, rows),
+        row_count == rows.len(),
+    ensures
+        result matches Ok(computed) ==> {
+            &&& computed.values().len() == row_count
+            &&& computed.column_type() == *result_type
+            &&& forall|row: int|
+                0 <= row < row_count ==> (#[trigger] computed.values()[row]) == evaluate(
+                    output@,
+                    rows[row],
+                )
+        },
+{
+    if row_count as usize > MAX_NEW_ROWS {
+        return Err(create_error("a batch has more rows than a new column can have"));
+    }
+    let mut column = WriteColumn::create(allocator, row_count as usize, result_type)?;
+    for row in 0..row_count
+        invariant
+            row_count == rows.len(),
+            hold_rows(columns@, rows),
+            column.capacity() == row_count,
+            column.column_type() == *result_type,
+            column.values().len() == row,
+            forall|earlier: int|
+                0 <= earlier < row ==> (#[trigger] column.values()[earlier]) == evaluate(
+                    output@,
+                    rows[earlier],
+                ),
+    {
+        let value = output.evaluate(columns, row, Ghost(rows))?;
+        column = column.push(allocator, value)?;
+    }
+    Ok(column.finish())
+}
+
 /// A batch with the values of `outputs` on each row of `batch`, in columns of `result_types`.
-/// Fails for a batch with more rows than a new column can have.
+/// An output that is a column of the batch with the type it is to have is that column as it is,
+/// whatever its type. The values of every other output are calculated row by row.
 fn compute_batch(
     batch: &RecordBatch,
     outputs: &Vec<ExecExpression>,
@@ -51,9 +124,6 @@ fn compute_batch(
     let ghost rows = batch.rows();
     let ghost views = expression_views(outputs@);
     let row_count = batch.count_rows();
-    if row_count as usize > MAX_NEW_ROWS {
-        return Err(create_error("a batch has more rows than a new column can have"));
-    }
     let columns = open_columns(batch, types)?;
     let mut allocator = SlabAllocator::new(false);
     let mut created: Vec<ArrayRef> = Vec::with_capacity(outputs.len());
@@ -61,7 +131,7 @@ fn compute_batch(
         invariant
             rows == batch.rows(),
             row_count == rows.len(),
-            row_count <= MAX_NEW_ROWS,
+            batch.column_types() == types@,
             views == expression_views(outputs@),
             outputs.len() == result_types.len(),
             hold_rows(columns@, rows),
@@ -75,33 +145,40 @@ fn compute_batch(
                 0 <= k < output && 0 <= row < row_count ==> (#[trigger] created[k].values()[row])
                     == evaluate(views[k], rows[row]),
     {
-        let mut column = WriteColumn::create(
-            &mut allocator,
-            row_count as usize,
-            &result_types[output],
-        )?;
-        for row in 0..row_count
-            invariant
-                rows == batch.rows(),
-                row_count == rows.len(),
-                views == expression_views(outputs@),
-                output < outputs.len(),
-                hold_rows(columns@, rows),
-                column.capacity() == row_count,
-                column.column_type() == result_types[output as int],
-                column.values().len() == row,
-                forall|earlier: int|
-                    0 <= earlier < row ==> (#[trigger] column.values()[earlier]) == evaluate(
-                        views[output as int],
-                        rows[earlier],
-                    ),
-        {
-            let value = outputs[output].evaluate(&columns, row, Ghost(rows))?;
-            assert(views[output as int] == outputs[output as int]@);
-            column = column.push(&mut allocator, value)?;
-        }
+        assert(views[output as int] == outputs[output as int]@);
+        let kept = match &outputs[output] {
+            ExecExpression::Column(column) => {
+                if *column < types.len() && is_same_plain_type(
+                    &types[*column],
+                    &result_types[output],
+                ) {
+                    Some(*column)
+                } else {
+                    None
+                }
+            },
+            _ => None,
+        };
+        let values = match kept {
+            Some(column) => {
+                let values = batch.column(column).clone();
+                assert forall|row: int| 0 <= row < row_count implies (#[trigger] values.values()[row])
+                    == evaluate(views[output as int], rows[row]) by {
+                    assert(values.values()[row] == rows[row][column as int]);
+                }
+                values
+            },
+            None => compute_column(
+                &columns,
+                &outputs[output],
+                row_count,
+                &result_types[output],
+                &mut allocator,
+                Ghost(rows),
+            )?,
+        };
         let ghost earlier = created@;
-        created.push(column.finish());
+        created.push(values);
         assert forall|k: int, row: int| 0 <= k < output + 1 && 0 <= row < row_count implies (
         #[trigger] created[k].values()[row]) == evaluate(views[k], rows[row]) by {
             if k < output {
@@ -136,7 +213,8 @@ fn compute_batch(
 
 /// `project(chain, outputs)` and `project_in_order(chain, outputs)`: for each row of `chain`,
 /// the values of `outputs` on it, in the order of `chain` if it has one. The columns of `chain`
-/// have `types`, and the new columns get `result_types`.
+/// have `types`, and the new columns get `result_types`. An output that is only a column, with
+/// the type that it has in `chain`, can be of any type.
 pub fn compute_rows(
     chain: RecordBatchOperatorSpec,
     outputs: Vec<ExecExpression>,

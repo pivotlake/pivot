@@ -15,10 +15,10 @@ use sql_semantics::pipeline::join::{
     sends_join,
 };
 use sql_semantics::query::rows_of_workers;
-use sql_semantics::sql::expression::{CompareType, Expression};
+use sql_semantics::sql::expression::{CompareType, Expression, compare, evaluate};
 use sql_semantics::sql::join::product;
-use sql_semantics::sql::operator::{filter, project};
-use sql_semantics::sql::value::Rows;
+use sql_semantics::sql::operator::{evaluate_each, filter, passes_all, project};
+use sql_semantics::sql::value::{Row, Rows, Value};
 use vstd::prelude::*;
 
 verus! {
@@ -230,6 +230,141 @@ pub fn join_on_equal_columns(
         }
     }
     joined
+}
+
+/// Whether a join on equal columns takes the two values as equal: `value = other` is true,
+/// which it is not if one of them is NULL.
+pub open spec fn values_match(value: Value, other: Value) -> bool {
+    compare(value, CompareType::Equal, other) == Value::Boolean(true)
+}
+
+/// Whether `row` has in each of `probe_keys` a value that matches the one that `other` has in
+/// the column of `build_keys` at the same place.
+pub open spec fn keys_match(
+    row: Row,
+    probe_keys: Seq<usize>,
+    other: Row,
+    build_keys: Seq<usize>,
+) -> bool {
+    forall|i: int|
+        0 <= i < probe_keys.len() ==> values_match(
+            row[#[trigger] probe_keys[i] as int],
+            other[build_keys[i] as int],
+        )
+}
+
+/// What the conditions of a join say about a row of each input.
+pub proof fn keys_are_compared(
+    row: Row,
+    other: Row,
+    probe_keys: Seq<usize>,
+    build_keys: Seq<usize>,
+)
+    requires
+        probe_keys.len() == build_keys.len(),
+        has_columns(row, probe_keys),
+        has_columns(other, build_keys),
+    ensures
+        passes_all(equal_columns(probe_keys, row.len() as int, build_keys), row + other)
+            == keys_match(row, probe_keys, other, build_keys),
+{
+    reveal_with_fuel(evaluate, 2);
+    let conditions = equal_columns(probe_keys, row.len() as int, build_keys);
+    let pair = row + other;
+    assert forall|i: int| 0 <= i < probe_keys.len() implies evaluate(#[trigger] conditions[i], pair)
+        == compare(
+        row[probe_keys[i] as int],
+        CompareType::Equal,
+        other[build_keys[i] as int],
+    ) by {
+        assert(probe_keys[i] < row.len());
+        assert(build_keys[i] < other.len());
+        assert(pair[probe_keys[i] as int] == row[probe_keys[i] as int]);
+        assert(pair[row.len() + build_keys[i]] == other[build_keys[i] as int]);
+    }
+    if keys_match(row, probe_keys, other, build_keys) {
+        assert forall|i: int| 0 <= i < conditions.len() implies #[trigger] evaluate(
+            conditions[i],
+            pair,
+        ) == Value::Boolean(true) by {
+            assert(probe_keys[i] < row.len());
+        }
+    }
+    if passes_all(conditions, pair) {
+        assert forall|i: int| 0 <= i < probe_keys.len() implies values_match(
+            row[#[trigger] probe_keys[i] as int],
+            other[build_keys[i] as int],
+        ) by {
+            assert(evaluate(conditions[i], pair) == Value::Boolean(true));
+        }
+    }
+}
+
+/// The columns that a join keeps of a row of each input.
+pub proof fn columns_are_kept(
+    row: Row,
+    other: Row,
+    probe_output: Seq<usize>,
+    build_output: Seq<usize>,
+)
+    requires
+        has_columns(row, probe_output),
+        has_columns(other, build_output),
+    ensures
+        evaluate_each(joined_columns(probe_output, row.len() as int, build_output), row + other)
+            == pick_columns(row, probe_output) + pick_columns(other, build_output),
+{
+    let outputs = joined_columns(probe_output, row.len() as int, build_output);
+    let pair = row + other;
+    let kept = pick_columns(row, probe_output) + pick_columns(other, build_output);
+    assert forall|k: int| 0 <= k < outputs.len() implies evaluate_each(outputs, pair)[k]
+        == #[trigger] kept[k] by {
+        if k < probe_output.len() {
+            assert(probe_output[k] < row.len());
+            assert(outputs[k] == Expression::Column(probe_output[k] as int));
+        } else {
+            let build_column = build_output[k - probe_output.len()];
+            assert(build_column < other.len());
+            assert(outputs[k] == Expression::Column(row.len() + build_column));
+            assert(pair[row.len() + build_column] == other[build_column as int]);
+        }
+    }
+    assert(evaluate_each(outputs, pair) =~= kept);
+}
+
+/// A join on one column matches two rows if the two values are equal.
+pub proof fn one_key_matches(row: Row, probe_key: usize, other: Row, build_key: usize)
+    ensures
+        keys_match(row, seq![probe_key], other, seq![build_key]) == values_match(
+            row[probe_key as int],
+            other[build_key as int],
+        ),
+{
+    let (probe_keys, build_keys) = (seq![probe_key], seq![build_key]);
+    assert(probe_keys[0] == probe_key && build_keys[0] == build_key);
+}
+
+/// A join on two columns matches two rows if both pairs of values are equal.
+pub proof fn two_keys_match(
+    row: Row,
+    probe_keys: (usize, usize),
+    other: Row,
+    build_keys: (usize, usize),
+)
+    ensures
+        keys_match(
+            row,
+            seq![probe_keys.0, probe_keys.1],
+            other,
+            seq![build_keys.0, build_keys.1],
+        ) == {
+            &&& values_match(row[probe_keys.0 as int], other[build_keys.0 as int])
+            &&& values_match(row[probe_keys.1 as int], other[build_keys.1 as int])
+        },
+{
+    let (probe, build) = (seq![probe_keys.0, probe_keys.1], seq![build_keys.0, build_keys.1]);
+    assert(probe[0] == probe_keys.0 && build[0] == build_keys.0);
+    assert(probe[1] == probe_keys.1 && build[1] == build_keys.1);
 }
 
 } // verus!

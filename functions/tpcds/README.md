@@ -34,6 +34,9 @@ query as it is, with its literals as arguments, and returns its answer.
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 7.98 s | 0.238 s | the same 2,513 rows in the same order; also for another year (7.98 s → 0.238 s) |
+| `weekly_store_sales_growth` | q59 | 12.16 s | 1.02 s | the same 100 rows in the same order; also for another month (12.17 s → 1.02 s) |
+| `customers_growing_online` | q74 | 7.52 s | 1.88 s | the same 100 rows in the same order; also for another year (7.56 s → 1.90 s) |
+| `items_selling_below_average` | q65 | 3.22 s | 0.82 s | the same 100 rows in the same order; also for another month (3.31 s → 0.78 s) |
 | `best_and_worst_items` | q44 | 2.24 s | 2.31 s | the same 10 rows in the same order; also for another store. Not faster, see the notes |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
@@ -82,3 +85,27 @@ Notes:
   plan (two filtered scans of the dates, three joins, the ratios, the sort) is mirrored node by
   node on pivot's own operators, each step with a proved promise in the words of the definition.
   The ending costs under 15 ms. `kit/README.md` says what each file guarantees.
+- `weekly_store_sales_growth` takes the sums per week from the operators of `weekly_store_sales`
+  and writes the rest of the plan with the files in `kit/`, but not in the plan's order of joins:
+  the plan pairs the sums of the two years on the week alone before it looks at the store, which
+  is hundreds of millions of pairs. The function joins the first sums with the stores first and
+  then the later sums on week and store id; `kit/kit_join_order.rs` proves that three inputs can
+  be joined in either grouping. The ending costs about 35 ms; nearly all of the time is the sums
+  per week.
+- `customers_growing_online` reads the dates into a dense lookup of years, drops the sales of
+  other years and sends the rest in chunks to the worker that owns the customer (customer key
+  modulo the number of workers). Each worker adds the amounts into dense arrays by customer and
+  year, then picks its own customers by the query's conditions; pivot's operator sorts and
+  limits. The proof shows that the query's join of the four parts of its sub-query has one
+  optional row for each customer key. About 44% of its samples are in the function's code and 56%
+  in pivot's scan. Not done yet: both scans of the sales read every row group although the files
+  are sorted by date and only two years are wanted, and every worker checks the customers twice
+  because the query names the table twice.
+- `items_selling_below_average` reads the dates first and publishes the first and last date key
+  of the twelve months, so that the scans of the sales skip the other row groups. The scanning
+  workers split the rows by store into chunks of (item, price) entries of 8 bytes and send them to
+  the worker that owns the store, which adds them into one dense array of sums per store. A chunk
+  is not added when it arrives: 64 chunks of a store wait and are then added in the order of the
+  array, 4,096 slots at a time, which is what makes the adding fit the processor's cache. The
+  ending (joins with the stores and the items, sort) is written with `kit/`. The query names the
+  sales and the dates twice, so everything up to the sums runs twice.

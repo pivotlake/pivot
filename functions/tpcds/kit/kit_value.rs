@@ -492,4 +492,23 @@ pub fn read_int64_constant(constants: &RecordBatch, column: usize) -> (value: Ex
     }
 }
 
+/// Reads a constant of the query that counts rows, like the one of a `LIMIT` or an `OFFSET`:
+/// a whole number of 64 bits that is not negative.
+pub fn read_count_constant(constants: &RecordBatch, column: usize) -> (count: usize)
+    requires
+        constants.rows().len() == 1,
+        column < constants.column_types().len(),
+        constants.column_types()[column as int] == Type::Int64,
+        constants.rows()[0][column as int] != Value::Null,
+        constants.rows()[0][column as int]->Integer_0 >= 0,
+    ensures
+        Value::Integer(count as int) == constants.rows()[0][column as int],
+        count <= i64::MAX,
+{
+    let values = constants.read_column::<i64>(column);
+    assert(constants.rows()[0][column as int] == value_or_null(values@[0]));
+    let count = values.read(0).unwrap();
+    count as usize
+}
+
 } // verus!
