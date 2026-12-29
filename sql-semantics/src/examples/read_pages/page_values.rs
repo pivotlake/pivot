@@ -1577,8 +1577,8 @@ macro_rules! hold_numbers {
                 picked: &[u32],
             ) -> bool {
                 matches!(place, ValuePlace::SameLength) && can_pick_numbers::<$number>(
-                    physical_type,
-                    column_type,
+                    StoredAs { physical_type, column_type },
+                    picked,
                 )
             }
 

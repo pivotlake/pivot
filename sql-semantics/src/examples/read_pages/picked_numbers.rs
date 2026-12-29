@@ -19,7 +19,9 @@ use super::selected_rows::positions_are_apart;
 #[cfg(verus_only)]
 use crate::facts::row_bags::is_ascending;
 use crate::pipeline::operator::create_error;
+use crate::scan::decoding::picked_texts::are_few_picked;
 use crate::scan::decoding::pieces::{BytesToRead, Piece};
+use crate::scan::decoding::signed_numbers::read_signed_number_at;
 use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
 use crate::scan::decoding::split_bytes::is_part_at;
@@ -33,9 +35,84 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// Whether each number has 4 or 8 bytes, which is what `read_picked_numbers` can read.
-pub fn can_pick_numbers<T: HeldNumber>(physical_type: PhysicalType, column_type: &Type) -> bool {
-    T::is_long(physical_type, column_type) || T::is_short(physical_type, column_type)
+/// How a page has its numbers. Each of them takes the same number of bytes.
+#[derive(Clone, Copy)]
+enum NumberBytes {
+    Long,
+    Short,
+    /// Decimals with so many bytes, where the first one is the most significant.
+    Digits(usize),
+}
+
+impl NumberBytes {
+    spec fn is_of<T: HeldNumber>(self, stored_as: StoredAs<'_>) -> bool {
+        let StoredAs { physical_type, column_type } = stored_as;
+        match self {
+            NumberBytes::Long => T::is_long_in(physical_type, *column_type),
+            NumberBytes::Short => T::is_short_in(physical_type, *column_type),
+            NumberBytes::Digits(len) => {
+                &&& physical_type == PhysicalType::FixedLenByteArray(len)
+                &&& 0 < len <= 16
+                &&& T::are_digits_in(*column_type)
+            },
+        }
+    }
+
+    spec fn len(self) -> nat {
+        match self {
+            NumberBytes::Long => 8,
+            NumberBytes::Short => 4,
+            NumberBytes::Digits(len) => len as nat,
+        }
+    }
+
+    fn count(self) -> (count: usize)
+        ensures
+            count == self.len(),
+    {
+        match self {
+            NumberBytes::Long => 8,
+            NumberBytes::Short => 4,
+            NumberBytes::Digits(len) => len,
+        }
+    }
+}
+
+fn find_number_bytes<T: HeldNumber>(stored_as: StoredAs<'_>) -> (found: Option<NumberBytes>)
+    ensures
+        found matches Some(number_bytes) ==> {
+            &&& number_bytes.is_of::<T>(stored_as)
+            &&& number_bytes.len() == len_of_value(stored_as.physical_type)
+            &&& number_bytes.len() > 0
+        },
+{
+    let StoredAs { physical_type, column_type } = stored_as;
+    if T::is_long(physical_type, column_type) {
+        return Some(NumberBytes::Long);
+    }
+    if T::is_short(physical_type, column_type) {
+        return Some(NumberBytes::Short);
+    }
+    match physical_type {
+        PhysicalType::FixedLenByteArray(len) if 0 < len && len <= 16 && T::are_digits(
+            column_type,
+        ) => Some(NumberBytes::Digits(len)),
+        _ => None,
+    }
+}
+
+/// Whether `read_picked_numbers` can read the numbers of a page, and takes less time for the rows
+/// at `picked` than reading all between them.
+pub fn can_pick_numbers<T: HeldNumber>(stored_as: StoredAs<'_>, picked: &[u32]) -> bool
+    requires
+        0 < picked.len(),
+        is_ascending(picked@),
+{
+    match find_number_bytes::<T>(stored_as) {
+        Some(NumberBytes::Digits(_)) => are_few_picked(picked),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// Reads the numbers for the rows at `picked`, where the first of them has the number at `first` of
@@ -71,16 +148,10 @@ pub fn read_picked_numbers<T: HeldNumber>(
 {
     let StoredAs { physical_type, column_type } = stored_as;
     let ghost all = values.bytes();
-    let is_long = T::is_long(physical_type, column_type);
-    let is_short = T::is_short(physical_type, column_type);
-    if !is_long && !is_short {
+    let Some(number_bytes) = find_number_bytes::<T>(stored_as) else {
         return Err(create_error("the numbers of a page can only be read in their order"));
-    }
-    let len = if is_long {
-        8
-    } else {
-        4
     };
+    let len = number_bytes.count();
     let last = picked.len() - 1;
     proof {
         positions_are_apart(picked@, 0, last as int);
@@ -98,10 +169,8 @@ pub fn read_picked_numbers<T: HeldNumber>(
             piece.is_of(all),
             all == values.bytes(),
             stored_as == (StoredAs { physical_type, column_type }),
-            is_long == T::is_long_in(physical_type, *column_type),
-            is_long || T::is_short_in(physical_type, *column_type),
-            0 < len == len_of_value(physical_type),
-            len == if is_long { 8nat } else { 4 },
+            number_bytes.is_of::<T>(stored_as),
+            0 < len == number_bytes.len() == len_of_value(physical_type),
             0 < picked.len() == places.len() == old(places).len(),
             last == picked.len() - 1,
             is_ascending(picked@),
@@ -159,7 +228,7 @@ pub fn read_picked_numbers<T: HeldNumber>(
                     row_count <= in_part,
             ;
         }
-        pick_numbers_of_piece(part, stored_as, is_long, picked_here, places_here);
+        pick_numbers_of_piece(part, stored_as, number_bytes, picked_here, places_here)?;
         proof {
             assert forall|i: int| 0 <= i < done + here implies is_stored_as(
                 value_of_page(
@@ -225,21 +294,20 @@ proof fn a_part_has_the_same_numbers(
 fn pick_numbers_of_piece<T: HeldNumber>(
     bytes: &[u8],
     stored_as: StoredAs<'_>,
-    is_long: bool,
+    number_bytes: NumberBytes,
     picked: &[u32],
     places: &mut [T],
-)
+) -> (result: Result<(), UnaryError>)
     requires
         0 < picked.len() == old(places).len(),
         is_ascending(picked@),
-        is_long ==> T::is_long_in(stored_as.physical_type, *stored_as.column_type),
-        !is_long ==> T::is_short_in(stored_as.physical_type, *stored_as.column_type),
-        len_of_value(stored_as.physical_type) == if is_long { 8nat } else { 4 },
+        number_bytes.is_of::<T>(stored_as),
+        number_bytes.len() == len_of_value(stored_as.physical_type),
         (picked[picked.len() - 1] - picked[0] + 1) * len_of_value(stored_as.physical_type)
             <= bytes.len(),
     ensures
         final(places).len() == old(places).len(),
-        forall|i: int|
+        result is Ok ==> forall|i: int|
             0 <= i < final(places).len() ==> is_stored_as(
                 value_of_page(
                     bytes@,
@@ -255,11 +323,19 @@ fn pick_numbers_of_piece<T: HeldNumber>(
     let stored = Ghost((physical_type, *column_type));
     proof {
         positions_are_apart(picked@, 0, picked.len() - 1);
+        let row_count = picked[picked.len() - 1] - picked[0] + 1;
+        let len = number_bytes.len();
+        assert(number_bytes is Long ==> len == 8);
+        assert(number_bytes is Short ==> len == 4);
+        assert(len == 8 ==> row_count * len == 8 * row_count) by (nonlinear_arith);
+        assert(len == 4 ==> row_count * len == 4 * row_count) by (nonlinear_arith);
     }
-    if is_long {
-        pick_long_numbers(bytes, picked, places, stored);
-    } else {
-        pick_short_numbers(bytes, picked, places, stored);
+    match number_bytes {
+        NumberBytes::Long => pick_long_numbers(bytes, picked, places, stored),
+        NumberBytes::Short => pick_short_numbers(bytes, picked, places, stored),
+        NumberBytes::Digits(len) => {
+            return pick_digits(bytes, len, stored_as, picked, places);
+        },
     }
     proof {
         assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
@@ -274,6 +350,76 @@ fn pick_numbers_of_piece<T: HeldNumber>(
             assert(row * 8 == 8 * row && row * 4 == 4 * row);
         }
     }
+    Ok(())
+}
+
+/// Reads decimals that have `len` bytes each. Fails if one has too many digits.
+fn pick_digits<T: HeldNumber>(
+    bytes: &[u8],
+    len: usize,
+    stored_as: StoredAs<'_>,
+    picked: &[u32],
+    places: &mut [T],
+) -> (result: Result<(), UnaryError>)
+    requires
+        NumberBytes::Digits(len).is_of::<T>(stored_as),
+        0 < picked.len() == old(places).len(),
+        is_ascending(picked@),
+        (picked[picked.len() - 1] - picked[0] + 1) * len <= bytes.len(),
+    ensures
+        final(places).len() == old(places).len(),
+        result is Ok ==> forall|i: int|
+            0 <= i < final(places).len() ==> is_stored_as(
+                value_of_page(
+                    bytes@,
+                    ValueEncoding::Plain,
+                    stored_as,
+                    picked[i] - picked[0],
+                ),
+                (#[trigger] final(places)[i]).held(),
+                *stored_as.column_type,
+            ),
+{
+    let ghost column_type = *stored_as.column_type;
+    let first = picked[0];
+    let last = picked.len() - 1;
+    for i in 0..picked.len()
+        invariant
+            NumberBytes::Digits(len).is_of::<T>(stored_as),
+            column_type == *stored_as.column_type,
+            picked.len() == places.len() == old(places).len(),
+            last == picked.len() - 1,
+            first == picked[0],
+            is_ascending(picked@),
+            (picked[last as int] - first + 1) * len <= bytes.len(),
+            forall|j: int|
+                0 <= j < i ==> is_stored_as(
+                    value_of_page(bytes@, ValueEncoding::Plain, stored_as, picked[j] - first),
+                    (#[trigger] places[j]).held(),
+                    column_type,
+                ),
+    {
+        proof {
+            positions_are_apart(picked@, 0, i as int);
+            positions_are_apart(picked@, i as int, last as int);
+            let row = picked[i as int] - first;
+            assert(0 <= row * len && row * len + len <= (picked[last as int] - first + 1) * len)
+                by (nonlinear_arith)
+                requires
+                    0 <= row <= picked[last as int] - first,
+            ;
+        }
+        let start = (picked[i] - first) as usize * len;
+        let digits = read_signed_number_at(bytes, start, len);
+        let Some(value) = T::of_digits(digits, Ghost(column_type)) else {
+            return Err(create_error("a decimal has more digits than its column can have"));
+        };
+        proof {
+            reveal(value_of_page);
+        }
+        places[i] = value;
+    }
+    Ok(())
 }
 
 fn pick_long_numbers<T: HeldNumber>(
