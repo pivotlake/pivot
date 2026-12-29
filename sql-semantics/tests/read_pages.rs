@@ -404,3 +404,28 @@ fn reads_pages_that_are_split_over_buffers() {
 
     assert!(SPLIT_PAGES.load(Ordering::Relaxed) > 0);
 }
+
+/// The texts of the column have more bytes than one buffer of the ring, and are all in one page.
+#[test]
+fn reads_pages_that_are_larger_than_a_buffer() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let texts = (0..ROW_COUNT).map(|row| format!("{row} ").repeat(row % 50));
+    let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
+    let (rows, types) = create_batch(vec![(Type::Utf8, texts)], true);
+
+    for has_dictionary in [false, true] {
+        for encoding in [Encoding::PLAIN, Encoding::DELTA_LENGTH_BYTE_ARRAY] {
+            let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+                set_encoding(properties, [1], encoding)
+                    .set_dictionary_enabled(has_dictionary)
+                    .set_dictionary_page_size_limit(64 << 20)
+                    .set_data_page_size_limit(64 << 20)
+                    .set_data_page_row_count_limit(ROW_COUNT)
+                    .set_compression(Compression::UNCOMPRESSED)
+            });
+            assert_reads_table(&dispatch, &table, &types);
+        }
+    }
+
+    dispatch.exit();
+}

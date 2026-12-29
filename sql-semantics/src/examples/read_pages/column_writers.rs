@@ -7,9 +7,9 @@ use super::held_values::ValueInColumn;
 use super::open_page::OpenPage;
 #[cfg(verus_only)]
 use super::open_page::is_row;
+use super::page_values::HeldValue;
 #[cfg(verus_only)]
 use super::page_values::StoredAs;
-use super::page_values::{HeldValue, PageBuffer};
 #[cfg(verus_only)]
 use super::value_reader::is_dictionary_of;
 #[cfg(verus_only)]
@@ -17,7 +17,6 @@ use crate::pipeline::batch::ColumnValues;
 use crate::pipeline::new_column::create_boolean_column;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::{MAX_NEW_ROWS, has_mark};
-use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
@@ -26,9 +25,6 @@ use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::value_tables::ValueTable;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::ValueEncoding;
-#[cfg(verus_only)]
-use crate::scan::stored_pages::buffer_bytes;
-use crate::scan::stored_pages::is_same_buffer;
 use crate::sql::value::Value;
 use arrow_array::ArrayRef;
 use bytes::Bytes;
@@ -128,41 +124,19 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
         let ghost before = *self;
         let ghost buffers_before = bytes_of_buffers(self.buffers@);
         let ghost page_before = *page;
-        let buffer_count = self.buffers.len();
-        let has_buffer = buffer_count > 0 && is_same_buffer(
-            &self.buffers[buffer_count - 1],
-            page.get_value_bytes(),
-        );
-        let number = if has_buffer {
-            buffer_count - 1
-        } else {
-            buffer_count
-        };
-        if number > u32::MAX as usize {
-            return Err(create_error("a column has more buffers than it can have"));
-        }
-        let buffer = PageBuffer { number: number as u32, earlier: Ghost(buffers_before) };
         proof {
             T::can_be_any_bits();
         }
         let places = self.values.spare_mut(count);
-        let is_needed = page.read(self.column_type, self.dictionary, places, buffer)?;
+        page.read(self.column_type, self.dictionary, places, &mut self.buffers)?;
         let ghost read = places@;
-        if is_needed && !has_buffer {
-            self.buffers.push(page.get_value_bytes().clone());
-        }
         if let Some(marks) = &mut self.marks {
             page.append_marks(first, count, marks);
         }
         proof {
             let buffers = bytes_of_buffers(self.buffers@);
-            let more = if is_needed && !has_buffer {
-                seq![page_before.value_bytes()]
-            } else {
-                Seq::empty()
-            };
+            let more = buffers.skip(buffers_before.len() as int);
             assert(buffers =~= buffers_before + more);
-            assert(buffers =~= buffer.buffers(page_before.value_bytes(), is_needed));
             assert(self.values.values() == before.values.values() + read);
             assert forall|i: int, value: Option<Value>|
                 0 <= i < before.row_count() && before.has_row(i, value) implies #[trigger] self.has_row(

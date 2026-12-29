@@ -3,7 +3,8 @@
 //! All of this is proved against `page_encoding` and `variant_encoding`, so an operator can also do
 //! without it, and read the bytes in its own way.
 //!
-//! - `joined_buffers` puts a page together that is split over several buffers.
+//! - `split_bytes` reads a page that is split over several buffers, and `joined_buffers` puts it
+//!   together.
 //! - `page_parts` splits a page into the levels and the values.
 //! - `runs` goes through the runs that levels and positions in a dictionary are stored in.
 //! - `marks` reads the levels as a bit for each row.
@@ -20,6 +21,7 @@ pub mod packed_numbers;
 pub mod page_parts;
 pub mod runs;
 pub mod signed_numbers;
+pub mod split_bytes;
 pub mod texts;
 pub mod value_tables;
 pub mod variants;

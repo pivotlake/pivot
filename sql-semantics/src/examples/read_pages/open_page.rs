@@ -3,7 +3,7 @@
 
 #[cfg(verus_only)]
 use super::held_values::ValueInColumn;
-use super::page_values::{HeldValue, PageBuffer};
+use super::page_values::HeldValue;
 #[cfg(verus_only)]
 use super::page_values::{StoredAs, are_values_of, value_of_page};
 use super::value_reader::ValueReader;
@@ -11,24 +11,30 @@ use super::value_reader::ValueReader;
 use super::value_reader::{encoding_with, is_dictionary_of};
 #[cfg(verus_only)]
 use crate::pipeline::bitmaps::{count_set_bits, is_bit_set};
+use crate::pipeline::bytes::read_u32;
 use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{SlabAllocator, create_slab_column};
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+#[cfg(verus_only)]
+use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::joined_buffers::join_buffers;
 use crate::scan::decoding::marks::read_marks;
 #[cfg(verus_only)]
 use crate::scan::decoding::marks::{marks_count_values, values_of_two_parts, zero_has_no_marks};
-use crate::scan::decoding::page_parts::{count_bits, find_page_parts};
+use crate::scan::decoding::page_parts::count_bits;
 use crate::scan::decoding::runs::{RunReader, fill_places};
+use crate::scan::decoding::split_bytes::SplitBytes;
+#[cfg(verus_only)]
+use crate::scan::decoding::texts::has_buffers_of;
 use crate::scan::decoding::value_tables::ValueTable;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
-    ValueEncoding, count_values, encoded_value, page_levels, split_page, value_in_page,
+    ValueEncoding, after, count_values, encoded_value, page_levels, split_page, value_in_page,
 };
+use crate::scan::stored_pages::is_same_page;
 #[cfg(verus_only)]
 use crate::scan::stored_pages::{buffer_bytes, joined};
-use crate::scan::stored_pages::{is_same_page, skip_in_buffer};
 #[cfg(verus_only)]
 use crate::sql::value::Value;
 use bytes::Bytes;
@@ -51,7 +57,7 @@ pub struct OpenPage {
     levels: Ghost<Seq<nat>>,
     /// If a value can be missing, this has a bit for each row, which is set if the row has one.
     marks: SlabColumn<u8>,
-    value_bytes: Bytes,
+    value_bytes: SplitBytes,
     values: ValueReader,
     /// How many rows were read or left out.
     done: usize,
@@ -80,10 +86,10 @@ impl OpenPage {
         &&& joined_bytes_of(self.page.bytes()) matches Some(bytes) && split_page(bytes, max_level)
             matches Some((level_bytes, value_bytes)) && {
             &&& self.levels@ == page_levels(level_bytes, max_level)
-            &&& buffer_bytes(self.value_bytes) == value_bytes
+            &&& self.value_bytes.bytes() == value_bytes
         }
         &&& self.has_encoding_of(self.page.bytes())
-        &&& self.values.is_in(buffer_bytes(self.value_bytes))
+        &&& self.values.is_in(self.value_bytes.bytes())
         &&& self.values.done() == count_values(self.levels@, max_level, self.done as nat)
         &&& max_level > 0 ==> self.has_marks_of_levels()
     }
@@ -141,9 +147,8 @@ impl OpenPage {
         self.done as nat
     }
 
-    /// The buffer that a column needs for longer texts of the page.
     pub closed spec fn value_bytes(&self) -> Seq<u8> {
-        buffer_bytes(self.value_bytes)
+        self.value_bytes.bytes()
     }
 
     pub closed spec fn has_value(&self, row: int) -> bool {
@@ -203,32 +208,27 @@ impl OpenPage {
                 return Err(create_error("the values of a page cannot be read"));
             },
         };
-        let joined = join_buffers(allocator, buffers)?;
-        let bytes: &[u8] = &joined;
-        let parts = find_page_parts(bytes, max_level)?;
+        let bytes = open_bytes(allocator, encoded, buffers, physical_type)?;
+        let (levels, value_bytes) = split_levels(&bytes, max_level)?;
         let marks = if max_level == 0 {
             create_slab_column(allocator, 0)?
         } else {
-            mark_values(allocator, parts.levels, max_level, row_count)?
+            mark_values(allocator, &levels, max_level, row_count)?
         };
         let values = ValueReader::new(
             allocator,
             encoded,
-            parts.values,
+            &value_bytes,
             physical_type,
             row_count,
             dictionary,
         )?;
-        let value_bytes = skip_in_buffer(&joined, bytes.len() - parts.values.len());
-        proof {
-            assert(bytes@.skip(bytes.len() - parts.values.len()) =~= parts.values@);
-        }
         Ok(
             OpenPage {
                 page: page.clone(),
                 row_count,
                 max_level,
-                levels: Ghost(page_levels(parts.levels@, max_level as nat)),
+                levels: Ghost(page_levels(buffer_bytes(levels), max_level as nat)),
                 marks,
                 value_bytes,
                 values,
@@ -267,13 +267,6 @@ impl OpenPage {
 
     pub fn has_rows_left(&self) -> bool {
         self.done < self.row_count
-    }
-
-    pub fn get_value_bytes(&self) -> (bytes: &Bytes)
-        ensures
-            buffer_bytes(*bytes) == self.value_bytes(),
-    {
-        &self.value_bytes
     }
 
     /// How many of the next `count` rows have a value.
@@ -383,20 +376,19 @@ impl OpenPage {
         Ok(())
     }
 
-    /// Reads the next rows, one for each of `places`, and returns whether the column needs the
-    /// buffer with their values.
+    /// Reads the next rows, one for each of `places`. The column also gets the `buffers` that it
+    /// needs for their values.
     pub fn read<T: HeldValue>(
         &mut self,
         column_type: &Type,
         dictionary: Option<&ValueTable<T>>,
         places: &mut [T],
-        buffer: PageBuffer,
-    ) -> (result: Result<bool, UnaryError>)
+        buffers: &mut Vec<Bytes>,
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_valid(),
             old(self).done() + old(places).len() <= old(self).page().row_count(),
             T::is_for(*column_type),
-            buffer.can_have(old(self).value_bytes()),
             dictionary matches Some(dictionary) ==> {
                 &&& dictionary.is_valid()
                 &&& old(self).encoding() matches ValueEncoding::Dictionary(bytes)
@@ -404,12 +396,14 @@ impl OpenPage {
                     dictionary.values(),
                     bytes,
                     StoredAs { physical_type: old(self).physical_type(), column_type },
-                    buffer.earlier@,
+                    bytes_of_buffers(old(buffers)@),
                 )
             },
         ensures
             final(places).len() == old(places).len(),
-            result matches Ok(is_needed) ==> {
+            result is Ok ==> {
+                let buffers_after = bytes_of_buffers(final(buffers)@);
+                &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
                 &&& final(self).is_valid()
                 &&& final(self).has_same_page(*old(self))
                 &&& final(self).done() == old(self).done() + final(places).len()
@@ -419,7 +413,7 @@ impl OpenPage {
                         old(self).has_value(old(self).done() + i),
                         old(self).value(*column_type, old(self).done() + i),
                         *column_type,
-                        buffer.buffers(old(self).value_bytes(), is_needed),
+                        buffers_after,
                     )
             },
     {
@@ -428,13 +422,7 @@ impl OpenPage {
         let value_count = self.count_next_values(len);
         let ghost first_value = self.values.done() as int;
         let (dense, _) = places.split_at_mut(value_count);
-        let is_needed = self.values.read(
-            &self.value_bytes,
-            column_type,
-            dictionary,
-            dense,
-            buffer,
-        )?;
+        self.values.read(&self.value_bytes, column_type, dictionary, dense, buffers)?;
         let ghost read = places@;
         let zero = T::create_zero();
         if value_count < len {
@@ -442,7 +430,7 @@ impl OpenPage {
         }
         proof {
             let stored_as = StoredAs { physical_type: self.values.physical_type(), column_type };
-            let buffers = buffer.buffers(self.value_bytes(), is_needed);
+            let buffers = bytes_of_buffers(buffers@);
             assert forall|i: int| 0 <= i < len implies is_row(
                 #[trigger] places[i],
                 old(self).has_value(self.done + i),
@@ -474,7 +462,7 @@ impl OpenPage {
             }
         }
         self.done += len;
-        Ok(is_needed)
+        Ok(())
     }
 
     /// Adds the next `count` rows to `booleans`, where one without a value is false.
@@ -571,6 +559,53 @@ impl OpenPage {
             assert(marks.values() =~= expected);
         }
     }
+}
+
+/// The bytes of a page, which has these `buffers`. If it has texts one after the other, these can
+/// be read from several buffers. All others are read from a single one.
+pub fn open_bytes(
+    allocator: &mut SlabAllocator,
+    page: PageBytes<'_>,
+    buffers: &[Bytes],
+    physical_type: PhysicalType,
+) -> (result: Result<SplitBytes, UnaryError>)
+    ensures
+        result matches Ok(bytes) ==> bytes.bytes() == joined(buffers@),
+{
+    if matches!((page, physical_type), (PageBytes::Plain(_), PhysicalType::ByteArray)) {
+        proof {
+            assert(after(joined(buffers@), 0) =~= joined(buffers@));
+        }
+        return Ok(SplitBytes::new(buffers, 0));
+    }
+    Ok(SplitBytes::in_one_buffer(join_buffers(allocator, buffers)?))
+}
+
+/// Splits a page into its levels and its values. Fails if it ends before the values start.
+fn split_levels(page: &SplitBytes, max_level: u16) -> (result: Result<
+    (Bytes, SplitBytes),
+    UnaryError,
+>)
+    ensures
+        result matches Ok((levels, values)) ==> split_page(page.bytes(), max_level as nat) == Some(
+            (buffer_bytes(levels), values.bytes()),
+        ),
+{
+    if max_level == 0 {
+        let levels = page.get(0, 0)?;
+        proof {
+            assert(buffer_bytes(levels) =~= Seq::empty());
+            assert(after(page.bytes(), 0) =~= page.bytes());
+        }
+        return Ok((levels, page.skip(0)));
+    }
+    let header = page.get(0, 4)?;
+    let len = read_u32(&header, 0) as usize;
+    proof {
+        assert(buffer_bytes(header).subrange(0, 4) =~= page.bytes().take(4));
+    }
+    let levels = page.get(4, len)?;
+    Ok((levels, page.skip(4 + len)))
 }
 
 /// Marks each of the first `row_count` rows that has a value. Fails if there are less levels.
