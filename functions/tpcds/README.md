@@ -58,6 +58,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.28 s | the same row; also for other arguments (0.51 s → 0.33 s) |
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.245 s | the same row; also for other arguments |
 | `catalog_sales_by_zip` | q15 | 0.46 s | 0.17 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.17 s) |
+| `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.91 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.11 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.12 s) |
 
@@ -281,4 +282,10 @@ Notes:
   whose values of a filter's column all lie in one wide gap between two neighbouring keys, as
   well as those below the smallest and above the largest key. The two test functions are
   unchanged by it (0.05 s and 0.31 s).
+- `web_sales_by_zip_and_city` is a plan on the kit in two parts that share no row, as
+  `catalog_sales_by_zip`: the sales to a customer at an address with a listed start of the zip
+  (addresses, then customers by address, then sales by customer and day; counted whatever the
+  item is), and the sales of an item with a listed id to any other address (items, then sales
+  by item and day, then customers and addresses by key). A call without rows takes 0.055 s, so
+  what is left is the nine comparisons on six million addresses and the fixed part of a call.
 
