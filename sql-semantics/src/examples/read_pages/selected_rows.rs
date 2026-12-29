@@ -346,13 +346,15 @@ pub fn write_selected_rows<W: ColumnWriter>(
         FEWEST_IN_BLOCK
     };
     let row = (rows.positions[start] - rows.page_start) as usize;
-    if writer.can_pick_rows(open) {
+    let count = count_in_block(rows.positions, start, row_count - row);
+    let picked = slice_subrange(rows.positions, start, start + count);
+    if writer.can_pick_rows(open, picked) {
         go_to_row(open, row)?;
         let ghost first = *open;
         proof {
             assert(first.has_same_page(page));
         }
-        let end = pick_next_rows(open, rows, start, writer)?;
+        let end = pick_next_rows(open, rows, start, picked, writer)?;
         proof {
             assert(page.page() == first.page());
             assert(forall|column_type: Type, row: int| #[trigger]
@@ -501,20 +503,23 @@ fn go_to_row(open: &mut OpenPage, row: usize) -> (result: Result<(), UnaryError>
     Ok(())
 }
 
-/// Writes the selected rows that `open` has from the one at `start` of them on, without reading
-/// those between them. `open` is at the first of them.
+/// Writes the selected rows from the one at `start` of them on that are at `picked`, without
+/// reading those between them. `open` is at the first of them, and has all of them.
 fn pick_next_rows<W: ColumnWriter>(
     open: &mut OpenPage,
     rows: SelectedRows<'_>,
     start: usize,
+    picked: &[u32],
     writer: &mut W,
 ) -> (result: Result<usize, UnaryError>)
     requires
         old(open).is_valid(),
         is_ascending(rows.positions@),
-        start < rows.positions.len(),
+        0 < picked.len(),
+        start + picked.len() <= rows.positions.len(),
+        picked@ == rows.positions@.subrange(start as int, start + picked.len()),
         old(open).done() == rows.row(start as int),
-        old(open).done() < old(open).page().row_count(),
+        rows.row(start + picked.len() - 1) < old(open).page().row_count(),
         old(writer).is_valid(),
         old(writer).can_write(*old(open)),
         old(writer).row_count() + (rows.positions.len() - start) <= old(writer).capacity(),
@@ -534,14 +539,11 @@ fn pick_next_rows<W: ColumnWriter>(
 {
     let ghost page = *open;
     let ghost before = *writer;
-    let rows_left = open.count_rows() - open.count_done();
-    let count = count_in_block(rows.positions, start, rows_left);
-    let picked = slice_subrange(rows.positions, start, start + count);
     writer.pick_rows(open, picked)?;
     proof {
         picked_rows_are_selected(*writer, before, *open, page, rows, start as int, picked@);
     }
-    Ok(start + count)
+    Ok(start + picked.len())
 }
 
 /// If the rows at `picked` were written, those are the next of the selected ones.

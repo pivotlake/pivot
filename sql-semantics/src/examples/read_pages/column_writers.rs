@@ -143,24 +143,26 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
         Ok(())
     }
 
-    fn can_pick_rows(&self, page: &OpenPage) -> bool {
-        page.can_pick::<T>(self.column_type)
+    fn can_pick_rows(&self, page: &OpenPage, picked: &[u32]) -> bool {
+        page.can_pick::<T>(self.column_type, picked)
     }
 
     fn pick_rows(&mut self, page: &mut OpenPage, picked: &[u32]) -> Result<(), UnaryError> {
         let ghost before = *self;
-        let ghost buffers = bytes_of_buffers(self.buffers@);
+        let ghost buffers_before = bytes_of_buffers(self.buffers@);
         let ghost page_before = *page;
         proof {
             T::can_be_any_bits();
         }
         let places = self.values.spare_mut(picked.len());
-        page.read_picked(self.column_type, self.dictionary, picked, places, Ghost(buffers))?;
+        page.read_picked(self.column_type, self.dictionary, picked, places, &mut self.buffers)?;
         let ghost read = places@;
         self.marks.append_with_values(picked.len());
         proof {
-            assert(buffers =~= buffers + Seq::empty());
-            self.has_picked_rows(before, page_before, picked@, read, Seq::empty());
+            let buffers = bytes_of_buffers(self.buffers@);
+            let more = buffers.skip(buffers_before.len() as int);
+            assert(buffers =~= buffers_before + more);
+            self.has_picked_rows(before, page_before, picked@, read, more);
         }
         Ok(())
     }
@@ -527,7 +529,7 @@ impl ColumnWriter for BooleanWriter {
     }
 
     /// The bits of a page are read together.
-    fn can_pick_rows(&self, page: &OpenPage) -> bool {
+    fn can_pick_rows(&self, page: &OpenPage, picked: &[u32]) -> bool {
         false
     }
 

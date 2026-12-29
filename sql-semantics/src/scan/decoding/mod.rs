@@ -21,6 +21,7 @@ pub mod marks;
 pub mod one_bit_levels;
 pub mod packed_numbers;
 pub mod page_parts;
+pub mod picked_texts;
 pub mod pieces;
 pub mod runs;
 pub mod signed_numbers;

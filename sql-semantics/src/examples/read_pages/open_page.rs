@@ -314,12 +314,15 @@ impl OpenPage {
         matches!(self.page.bytes(), PageBytes::DeltaBinaryPacked(_))
     }
 
-    /// Whether `read_picked` can find each row without reading those before it.
-    pub fn can_pick<T: HeldValue>(&self, column_type: &Type) -> bool
+    /// Whether `read_picked` can find each row without reading those before it, and takes less time
+    /// for the rows at `picked` than reading all between them.
+    pub fn can_pick<T: HeldValue>(&self, column_type: &Type, picked: &[u32]) -> bool
         requires
             T::is_for(*column_type),
+            0 < picked.len(),
+            is_ascending(picked@),
     {
-        self.marks.is_none() && self.values.can_pick::<T>(column_type)
+        self.marks.is_none() && self.values.can_pick::<T>(column_type, picked)
     }
 
     /// Whether it is known without looking at each row that all of them have a value.
@@ -528,14 +531,15 @@ impl OpenPage {
 
     /// Reads the rows at `picked`, of which the first one is the next, and leaves out those between
     /// them. If the page has positions, `dictionary` has the values, whose texts are in `buffers`.
-    /// Fails if `can_pick` is false. All rows of the page have a value if not.
+    /// The column also gets the `buffers` that it needs for other texts. Fails if `can_pick` is
+    /// false. All rows of the page have a value if not.
     pub fn read_picked<T: HeldValue>(
         &mut self,
         column_type: &Type,
         dictionary: Option<&ValueTable<T>>,
         picked: &[u32],
         places: &mut [T],
-        buffers: Ghost<Seq<Seq<u8>>>,
+        buffers: &mut Vec<Bytes>,
     ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_valid(),
@@ -552,18 +556,20 @@ impl OpenPage {
                     dictionary.values(),
                     bytes,
                     StoredAs { physical_type: old(self).physical_type(), column_type },
-                    buffers@,
+                    bytes_of_buffers(old(buffers)@),
                 )
             },
         ensures
             final(places).len() == old(places).len(),
             result is Ok ==> {
+                let buffers_after = bytes_of_buffers(final(buffers)@);
+                &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
                 &&& final(self).is_valid()
                 &&& final(self).has_same_page(*old(self))
                 &&& final(self).done() == old(self).done() + (picked[picked.len() - 1] - picked[0])
                     + 1
                 &&& forall|row: int| #[trigger] old(self).has_value(row)
-                &&& old(self).has_picked_rows(final(places)@, *column_type, picked@, buffers@)
+                &&& old(self).has_picked_rows(final(places)@, *column_type, picked@, buffers_after)
             },
     {
         hide(value_in_page);
@@ -594,7 +600,7 @@ impl OpenPage {
                     old(self).has_value(row),
                     old(self).value(*column_type, row),
                     *column_type,
-                    buffers@,
+                    bytes_of_buffers(buffers@),
                 )
             } by {
                 let row = picked[i] - picked[0];
