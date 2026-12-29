@@ -27,7 +27,7 @@ use dispatch::{OperatorIO, Projection, Sender, Unary, UnaryError, UnaryResult, W
 use parquet_engine::{DecodeRange, ParquetTable, QueryRowGroupMetadata, RowSelection};
 use planner::types::Type;
 use sql_semantics::examples::carry_info::WithInfo;
-use sql_semantics::examples::read_pages::column_readers::KeptColumn;
+use sql_semantics::examples::read_pages::column_readers::{DecoderMemory, KeptColumn};
 use sql_semantics::examples::read_pages::has_rows_of_types;
 use sql_semantics::examples::read_pages::ranges::types_of;
 use sql_semantics::examples::read_pages::row_groups::request_row_group;
@@ -595,7 +595,7 @@ fn mark_seen_keys(
     seen: &mut KeyFlags,
     kept: &mut KeptKeys,
     kept_column: &mut KeptColumn,
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     positions: &mut Vec<u32>,
     found: &mut Vec<i32>,
     range: &DecodeRange,
@@ -647,7 +647,7 @@ fn mark_seen_keys(
     found.clear();
     let found_in_pages = find_rows_with_allowed_keys(
         kept,
-        allocator,
+        &mut memory.pages,
         range,
         0,
         allowed,
@@ -722,7 +722,7 @@ fn mark_seen_keys(
             }
             let all = find_rows_of_range(Ghost(*range), first, count)?;
             let key_type = Type::Int32;
-            let values = read_column_rows(allocator, kept_column, range, 0, &key_type, all)?;
+            let values = read_column_rows(memory, kept_column, range, 0, &key_type, all)?;
             let column = Column::<i32>::new(&values);
             proof {
                 assert forall|j: int| 0 <= j < count implies (#[trigger] rows[j])[0] == value_or_null(
@@ -862,7 +862,7 @@ pub struct SeeWantedKeys {
     rounds: ShareRounds,
     kept: KeptKeys,
     kept_column: KeptColumn,
-    allocator: SlabAllocator,
+    memory: DecoderMemory,
     positions: Vec<u32>,
     found: Vec<i32>,
     search: Ghost<KeySearch>,
@@ -976,7 +976,7 @@ impl SeeWantedKeys {
             rounds,
             kept: KeptKeys::create(),
             kept_column: KeptColumn::create(),
-            allocator: SlabAllocator::new(false),
+            memory: DecoderMemory::create(),
             positions: Vec::new(),
             found: Vec::new(),
             search: Ghost(search),
@@ -1087,7 +1087,7 @@ impl Unary<ReadRange, RecordBatch> for SeeWantedKeys {
                 &mut self.seen,
                 &mut self.kept,
                 &mut self.kept_column,
-                &mut self.allocator,
+                &mut self.memory,
                 &mut self.positions,
                 &mut self.found,
                 &range,
@@ -1196,7 +1196,7 @@ impl Unary<ReadRange, RecordBatch> for SeeWantedKeys {
             &self.wanted,
             &self.seen,
             &self.filters[0],
-            &mut self.allocator,
+            &mut self.memory.batches,
         )?;
         let ghost sent_keys = listed@;
         let ghost mut sent = Seq::<RecordBatch>::empty();

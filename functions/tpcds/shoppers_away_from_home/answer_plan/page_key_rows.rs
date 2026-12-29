@@ -12,6 +12,7 @@
 
 use super::page_differences::DifferenceCursor;
 use super::page_select_rows::{AllowedKeys, KeySet, MOST_WORDS_AT_HAND, are_at, is_allowed_key};
+use sql_semantics::facts::differences::a_page_has_each_number;
 use sql_semantics::examples::read_pages::open_page::joined_bytes_of;
 use sql_semantics::facts::row_bags::{add_passing_position, are_passing_positions};
 use sql_semantics::pipeline::bitmaps::{count_set_bits, is_bit_set};
@@ -22,7 +23,7 @@ use sql_semantics::pipeline::ring_memory::{
 };
 use sql_semantics::scan::decoding::joined_buffers::join_buffers;
 use sql_semantics::scan::decoding::marks::{
-    marks_count_values, read_marks, values_of_two_parts, zero_has_no_marks,
+    MarkedLevels, marks_count_values, read_marks, values_of_two_parts, zero_has_no_marks,
 };
 use sql_semantics::scan::decoding::packed_numbers::{MAX_WIDTH, unpack_numbers};
 use sql_semantics::scan::decoding::page_parts::{count_bits, find_page_parts};
@@ -111,6 +112,7 @@ pub proof fn a_number_is_its_key(value_bytes: Seq<u8>, numbers: Seq<u64>, i: nat
             i,
         ) == Some(Value::Integer(number_key(numbers[i as int]))),
 {
+    a_page_has_each_number(value_bytes, i);
 }
 
 /// Whether the bit at `bit` of `marks` is set.
@@ -254,7 +256,8 @@ fn mark_values(
         }
     }
     let mut reader = RunReader::new(level_bytes, count_bits(max_level));
-    read_marks(&mut reader, level_bytes, max_level as u32, marks, 0, row_count)?;
+    let with_value = MarkedLevels::Only(max_level as u32);
+    read_marks(&mut reader, level_bytes, with_value, marks, 0, row_count)?;
     let ghost marked = marks@;
     proof {
         assert(column.values() =~= marked);

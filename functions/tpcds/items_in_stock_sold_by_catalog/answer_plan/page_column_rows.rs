@@ -8,12 +8,11 @@
 //! function has one for each column that it reads.
 
 use super::page_ranges::has_positions_from;
-use sql_semantics::examples::read_pages::column_readers::KeptColumn;
+use sql_semantics::examples::read_pages::column_readers::{DecoderMemory, KeptColumn};
 use sql_semantics::examples::read_pages::columns::RowsToRead;
 use sql_semantics::pipeline::batch::ColumnValues;
 use sql_semantics::pipeline::new_column::MAX_NEW_ROWS;
 use sql_semantics::pipeline::operator::create_error;
-use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::scan::scan_operators::RowsToDecode;
 use sql_semantics::scan::stored_pages::{type_in_range, value_in_table};
 use arrow_array::ArrayRef;
@@ -58,6 +57,7 @@ pub fn find_rows_of_range(range: Ghost<DecodeRange>, first: usize, count: usize)
         result matches Ok(rows) ==> {
             &&& rows.len() == count
             &&& are_in_row_group(range@, rows)
+            &&& rows.are_in_order()
             &&& forall|i: int| 0 <= i < count ==> #[trigger] rows.position(i) == first + i
         },
 {
@@ -70,7 +70,7 @@ pub fn find_rows_of_range(range: Ghost<DecodeRange>, first: usize, count: usize)
 /// Reads what `column` of the request of `range` has in `rows`. Fails if the file does not
 /// store the values of the column one by one, or if the library does not read its type.
 pub fn read_column_rows(
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     kept: &mut KeptColumn,
     range: &DecodeRange,
     column: usize,
@@ -83,6 +83,7 @@ pub fn read_column_rows(
         *column_type == type_in_range(*range, column as int),
         0 < rows.len() <= MAX_NEW_ROWS,
         are_in_row_group(*range, rows),
+        rows.are_in_order(),
     ensures
         result matches Ok(values) ==> {
             &&& final(kept).is_valid()
@@ -92,7 +93,7 @@ pub fn read_column_rows(
     let Some(stored) = range.stored_column(column) else {
         return Err(create_error("the values of a column are not stored one by one"));
     };
-    let values = kept.read(allocator, stored, column_type, rows)?;
+    let values = kept.read(memory, stored, column_type, rows)?;
     proof {
         assert forall|i: int| 0 <= i < rows.len() implies #[trigger] value_in_table(
             *range,

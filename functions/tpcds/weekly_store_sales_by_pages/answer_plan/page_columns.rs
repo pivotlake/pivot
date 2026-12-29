@@ -10,6 +10,7 @@
 use super::page_cursor::{
     PageCursor, PagePlace, as_place, place_at_bit, place_has_the_value, place_in_page, value_bytes_of, value_of_place,
 };
+use sql_semantics::facts::differences::a_page_has_each_number;
 use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::pipeline::bytes::read_u32;
 use sql_semantics::pipeline::column_type::has_digits;
@@ -143,6 +144,9 @@ impl Entries<'_> {
             Entries::Numbers(numbers) => {
                 if place as usize >= numbers.len() {
                     return Err(create_error("a page has fewer values than its rows need"));
+                }
+                proof {
+                    a_page_has_each_number(stored@.value_bytes, place as nat);
                 }
                 Ok(numbers[place as usize] as u32)
             },

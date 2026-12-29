@@ -34,7 +34,7 @@ use super::page_ranges::{
     a_row_has_the_values_of_its_position, are_ranges_of, arrived_ranges_are_ranges_of,
     find_positions, has_positions_from, is_range_of, range_rows, read_ranges,
 };
-use sql_semantics::examples::read_pages::column_readers::KeptColumn;
+use sql_semantics::examples::read_pages::column_readers::{DecoderMemory, KeptColumn};
 use sql_semantics::examples::read_pages::columns::RowsToRead;
 use sql_semantics::examples::read_pages::has_rows_of_types;
 use sql_semantics::examples::read_pages::ranges::types_of;
@@ -1095,7 +1095,7 @@ pub struct SelectorState {
     positions: Vec<u32>,
     /// Where the rows that passed a filter were among those that it read.
     sources: Vec<u32>,
-    allocator: SlabAllocator,
+    memory: DecoderMemory,
 }
 
 impl SelectorState {
@@ -1124,7 +1124,7 @@ pub const DENSE_SHARE: usize = 4;
 /// `DENSE_SHARE` is read; any other one with the reader that keeps `kept`, which decodes whole
 /// pages.
 fn read_values_at_rows(
-    allocator: &mut SlabAllocator,
+    memory: &mut DecoderMemory,
     kept: &mut KeptColumn,
     kept_keys: &mut KeptSparseKeys,
     range: &DecodeRange,
@@ -1156,14 +1156,24 @@ fn read_values_at_rows(
         },
 {
     let at = RowsToRead::At(positions);
+    assert(at.are_in_order());
     let from_pages = if can_read_at_rows(column_type) && positions.len() < count / DENSE_SHARE {
-        read_keys_at_rows(kept_keys, allocator, range, column, column_type, first, count, positions)?
+        read_keys_at_rows(
+            kept_keys,
+            &mut memory.batches,
+            range,
+            column,
+            column_type,
+            first,
+            count,
+            positions,
+        )?
     } else {
         None
     };
     let values = match from_pages {
         Some(values) => values,
-        None => read_column_rows(allocator, kept, range, column, column_type, at)?,
+        None => read_column_rows(memory, kept, range, column, column_type, at)?,
     };
     proof {
         assert(are_values_in_rows(*range, column as int, at, values));
@@ -1275,7 +1285,7 @@ fn select_rows_of_range(
     let mut found: Vec<i32> = Vec::new();
     let found_in_pages = find_rows_with_allowed_keys(
         &mut state.kept_keys,
-        &mut state.allocator,
+        &mut state.memory.pages,
         range,
         column,
         &filters[0],
@@ -1296,7 +1306,7 @@ fn select_rows_of_range(
         None => {
             let all = find_rows_of_range(Ghost(*range), first, count)?;
             let values = read_column_rows(
-                &mut state.allocator,
+                &mut state.memory,
                 &mut state.kept_filters[0],
                 range,
                 column,
@@ -1375,7 +1385,7 @@ fn select_rows_of_range(
             }
         }
         let values = read_values_at_rows(
-            &mut state.allocator,
+            &mut state.memory,
             &mut state.kept_filters[f],
             &mut state.kept_filter_keys[f],
             range,
@@ -1541,7 +1551,7 @@ fn select_rows_of_range(
         let values = match sent_filters[s] {
             Some(g) => {
                 let ghost found = keys[g as int]@;
-                let values = create_key_column(&mut state.allocator, &keys[g])?;
+                let values = create_key_column(&mut state.memory.batches, &keys[g])?;
                 proof {
                     assert(are_keys_of_rows(found, rows, indexes, column as int));
                     assert forall|a: int| 0 <= a < at.len() implies #[trigger] value_in_table(
@@ -1558,7 +1568,7 @@ fn select_rows_of_range(
             },
             None => {
                 let values = read_values_at_rows(
-                    &mut state.allocator,
+                    &mut state.memory,
                     &mut state.kept_sent[s],
                     &mut state.kept_sent_keys[s],
                     range,
@@ -1716,7 +1726,7 @@ impl RowSelector {
             kept_sent_keys,
             positions: Vec::new(),
             sources: Vec::new(),
-            allocator: SlabAllocator::new(false),
+            memory: DecoderMemory::create(),
         };
         RowSelector {
             filter_columns,

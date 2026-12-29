@@ -16,6 +16,7 @@ use super::page_column_rows::are_values_in_rows;
 use super::page_differences::{DifferenceCursor, read_numbers_at_places};
 use super::page_key_rows::a_page_has_the_value;
 use super::page_levels::{LevelCursor, LevelPlace, level_says, values_before};
+use sql_semantics::facts::differences::a_page_has_each_number;
 use sql_semantics::examples::read_pages::columns::RowsToRead;
 use sql_semantics::examples::read_pages::open_page::joined_bytes_of;
 use sql_semantics::calculations::find_power_of_ten;
@@ -811,6 +812,10 @@ proof fn a_row_has_its_number(
         },
 {
     hide(value_in_page);
+    if value != u32::MAX {
+        let (_, value_bytes) = split_page(page, max_level).unwrap();
+        a_page_has_each_number(value_bytes, (values_done + value) as nat);
+    }
     a_row_has_what_its_level_says(
         page,
         max_level,

@@ -1247,6 +1247,44 @@ fn find_sales_to_addresses_at_listed_zips(
     run_with_source(shared_addresses, with_shared_customers)
 }
 
+/// Joins the sales with the keys of all items that the plan reads.
+fn join_sales_with_plan_items(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    sales: RecordBatchOperatorSpec,
+    Ghost(sale_rows): Ghost<Rows>,
+) -> (prices: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        sales.worker_count() == worker_count(*dispatcher),
+        sends_exactly(sales, sale_rows, sale_to_address_types()),
+    ensures
+        prices.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            prices,
+            sales_with_item_keys(
+                sale_rows,
+                project(items_of_plan(rows_of_tables(tables@)), first_column()),
+            ),
+            price_types(),
+        ),
+{
+    // The last join of the plan, with the keys of the items only.
+    let items = scan_items(dispatcher, tables);
+    let columns = vec![0];
+    proof {
+        assert(read_columns(columns@) =~= first_column());
+        assert(pick_columns(item_types(), columns@) =~= item_key_types());
+    }
+    let item_keys = pick_columns_of(items, columns, Ghost(item_types()));
+    join_sales_with_item_keys(
+        sales,
+        item_keys,
+        Ghost(sale_rows),
+        Ghost(project(items_of_plan(rows_of_tables(tables@)), first_column())),
+    )
+}
+
 /// The first part: the zips, cities and prices of the sales to listed zips.
 fn find_sales_to_listed_zips(
     dispatcher: &DataFlowDispatcher,
@@ -1282,7 +1320,6 @@ fn find_sales_to_listed_zips(
         },
 {
     let ghost kept = rows_of_listed_zips(all);
-    let ghost item_rows = items_of_plan(rows_of_tables(tables@));
     let listed_addresses = find_addresses_at_listed_zips(
         dispatcher,
         constants,
@@ -1298,22 +1335,7 @@ fn find_sales_to_listed_zips(
         Ghost(all),
     );
 
-    // The last join of the plan, with the keys of the items only.
-    let items = scan_items(dispatcher, tables);
-    let columns = vec![0];
-    proof {
-        assert(read_columns(columns@) =~= first_column());
-        assert(pick_columns(item_types(), columns@) =~= item_key_types());
-    }
-    let item_keys = pick_columns_of(items, columns, Ghost(item_types()));
-    Ok(
-        join_sales_with_item_keys(
-            to_addresses,
-            item_keys,
-            Ghost(kept.sales_to_addresses()),
-            Ghost(project(item_rows, first_column())),
-        ),
-    )
+    Ok(join_sales_with_plan_items(dispatcher, tables, to_addresses, Ghost(kept.sales_to_addresses())))
 }
 
 /// The second part: the zips, cities and prices of the counted sales that are not to a listed
