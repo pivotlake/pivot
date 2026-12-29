@@ -4,6 +4,10 @@
 //! keeps the sales of the store, whose key is their item. The other one keeps those of them
 //! without an address, with the address as the key, so all its sales are in the group without
 //! a key.
+//!
+//! Both scans read the same table, so the sales are scanned once, with the store, the item, the
+//! address and the profit in that order. Each scan of the query keeps some of these scanned
+//! sales, and has three of their four columns.
 
 use super::key_sums::{Slot, key_groups, sum_and_count};
 use planner::types::Type;
@@ -12,7 +16,7 @@ use sql_semantics::sql::expression::{CompareType, Expression, compare, evaluate}
 use sql_semantics::sql::float::{float_quotient, nearest_float};
 use sql_semantics::sql::join::product;
 use sql_semantics::sql::number::{ArithmeticOperator, NumberType, calculate, decimal_as_float};
-use sql_semantics::sql::operator::{filter, holds_for_one_of, passes_all, project};
+use sql_semantics::sql::operator::{evaluate_each, filter, holds_for_one_of, passes_all, project};
 use sql_semantics::sql::value::{PossibleRows, Row, Rows, Value, find_place_of_float};
 use vstd::prelude::*;
 
@@ -74,6 +78,90 @@ pub proof fn kept_rows_are_those_that_pass(row: Row, only_null_keys: bool, store
             assert(evaluate(conditions[0], row) == Value::Boolean(true));
         }
     }
+}
+
+/// The types of the columns of a scanned sale.
+pub open spec fn scanned_types() -> Seq<Type> {
+    seq![Type::Int32, Type::Int32, Type::Int32, Type::Decimal { precision: 7, scale: 2 }]
+}
+
+/// What a scan of the query keeps a scanned sale for: the same as `conditions`, where the
+/// address is in column 2.
+pub open spec fn scanned_conditions(only_null_keys: bool, store: Value) -> Seq<Expression> {
+    if only_null_keys {
+        seq![Expression::IsNull(Box::new(Expression::Column(2))), is_of_store(store)]
+    } else {
+        seq![is_of_store(store)]
+    }
+}
+
+/// The columns that a scan of the query has of a scanned sale: the store, the key of that scan
+/// and the profit.
+pub open spec fn sale_of_scanned(only_null_keys: bool) -> Seq<Expression> {
+    if only_null_keys {
+        seq![Expression::Column(0), Expression::Column(2), Expression::Column(3)]
+    } else {
+        seq![Expression::Column(0), Expression::Column(1), Expression::Column(3)]
+    }
+}
+
+/// The same, said without expressions.
+pub open spec fn sale_row(scanned: Row, only_null_keys: bool) -> Row {
+    if only_null_keys {
+        seq![scanned[0], scanned[2], scanned[3]]
+    } else {
+        seq![scanned[0], scanned[1], scanned[3]]
+    }
+}
+
+/// The sales that a scan of the query keeps, out of scanned sales.
+pub open spec fn kept_of_scanned(scanned: Rows, only_null_keys: bool, store: Value) -> Rows {
+    project(
+        filter(scanned, scanned_conditions(only_null_keys, store)),
+        sale_of_scanned(only_null_keys),
+    )
+}
+
+/// A scan of the query keeps a scanned sale if it keeps the sale that it has of it.
+pub proof fn a_scanned_sale_passes_as_its_sale(scanned: Row, only_null_keys: bool, store: Value)
+    ensures
+        evaluate_each(sale_of_scanned(only_null_keys), scanned) == sale_row(
+            scanned,
+            only_null_keys,
+        ),
+        passes_all(scanned_conditions(only_null_keys, store), scanned) == passes_all(
+            conditions(only_null_keys, store),
+            sale_row(scanned, only_null_keys),
+        ),
+{
+    reveal_with_fuel(evaluate, 3);
+    let sale = sale_row(scanned, only_null_keys);
+    assert(evaluate_each(sale_of_scanned(only_null_keys), scanned) =~= sale);
+    let is_of_store = compare(scanned[0], CompareType::Equal, store) == Value::Boolean(true);
+    let is_kept = is_of_store && (only_null_keys ==> scanned[2] == Value::Null);
+    let on_scanned = scanned_conditions(only_null_keys, store);
+    let on_sale = conditions(only_null_keys, store);
+    let last = on_sale.len() - 1;
+    assert(evaluate(on_scanned[last], scanned) == compare(scanned[0], CompareType::Equal, store));
+    assert(evaluate(on_sale[last], sale) == compare(scanned[0], CompareType::Equal, store));
+    if only_null_keys {
+        assert(evaluate(on_scanned[0], scanned) == Value::Boolean(scanned[2] == Value::Null));
+        assert(evaluate(on_sale[0], sale) == Value::Boolean(scanned[2] == Value::Null));
+    }
+    if passes_all(on_scanned, scanned) {
+        assert(evaluate(on_scanned[last], scanned) == Value::Boolean(true));
+        if only_null_keys {
+            assert(evaluate(on_scanned[0], scanned) == Value::Boolean(true));
+        }
+    }
+    if passes_all(on_sale, sale) {
+        assert(evaluate(on_sale[last], sale) == Value::Boolean(true));
+        if only_null_keys {
+            assert(evaluate(on_sale[0], sale) == Value::Boolean(true));
+        }
+    }
+    assert(passes_all(on_scanned, scanned) == is_kept);
+    assert(passes_all(on_sale, sale) == is_kept);
 }
 
 /// `sum / count`, as floats, of a row with the sum in column 1 and the count in column 2.

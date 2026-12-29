@@ -1,23 +1,20 @@
-//! The chain for one of the two rankings of the query: each of its two scans, with an operator
-//! on every worker that sums the profits of the sales that the scan keeps, one operator on one
-//! worker that adds up the sums of both and sends the items above the threshold, and pivot's
-//! own window that ranks them by their average and keeps the first ranks.
+//! The chain for the two rankings of the query. The sales are scanned once, with an operator on
+//! every worker that sums the profits of the sales that each of the two scans of the query
+//! keeps, and one operator on one worker that adds up the sums and sends the items above the
+//! threshold. For each ranking, pivot's own window then ranks them by their average and keeps
+//! the first ranks.
 
 use super::profit_rows::{
-    answers, conditions, first_and_count, is_above, item_averages, item_types, items_above,
-    sale_types, store_averages, three_columns, thresholds, two_columns,
+    a_scanned_sale_passes_as_its_sale, answers, conditions, first_and_count, is_above,
+    item_averages, item_types, items_above, kept_of_scanned, sale_of_scanned, sale_row,
+    scanned_conditions, scanned_types, store_averages, three_columns, thresholds, two_columns,
 };
 use super::ranked_rows::{
     is_at_most, rank_only, ranked_rows_end_with_a_rank, rows_within_the_limit_pass,
 };
 use super::send_items::{SendItemsFactory, are_constants, send_items_is_proved, sends_items};
 use super::sum_profits::{
-    Partial, SumProfitsFactory, passes, rows_of_scan, rows_summed, sum_profits_is_proved,
-    sums_profits,
-};
-use super::united::{
-    find_item_of_united_chains, rows_of_chain, rows_of_two_items, rows_of_united_chains,
-    same_items_have_the_same_rows,
+    Partial, SumProfitsFactory, kept_sales_in, rows_of_scan, sum_profits_is_proved, sums_profits,
 };
 use arrow_array::RecordBatch;
 use dispatch::{
@@ -26,18 +23,21 @@ use dispatch::{
 };
 use parquet_engine::ParquetTable;
 use planner::types::Type;
-use sql_semantics::examples::partial_results::all_passing_rows_are_used;
-use sql_semantics::examples::scan_table::{rows_with_columns, scan_table};
+use sql_semantics::examples::scan_table::{a_scan_is_a_projection, rows_with_columns, scan_table};
 use sql_semantics::facts::arrivals::{
-    each_item_is_in_a_list, received_batches_have_types, rows_in_order_are_all_rows,
+    each_item_is_in_a_list, received_batches_have_types, rows_in, rows_in_order_are_all_rows,
 };
 use sql_semantics::facts::merged_lists::merged_items_are_those_of_all_lists;
-use sql_semantics::facts::projected_rows::projected_row_has_a_source;
-use sql_semantics::facts::row_bags::rows_of_items;
+use sql_semantics::facts::projected_rows::{
+    filters_after_other_calculations_agree, project_both, projected_row_has_a_source,
+};
+use sql_semantics::facts::row_bags::{
+    fewer_items_have_fewer_rows, rows_of_items, rows_of_lists, same_rows_of_each,
+};
 use sql_semantics::pipeline::batch::{Batch, pick_columns};
 use sql_semantics::pipeline::chain::{
-    BoxedChain, Chain, can_send_each, chains_of, definitions_of, have_types, one_worker_can_send,
-    operator_can_send, operators_can_send, sends_types, worker_count,
+    BoxedChain, Chain, definitions_of, have_types, one_worker_can_send, operator_can_send,
+    operators_can_send, sends_types, worker_count,
 };
 use sql_semantics::pipeline::channels::{Channels, arrives_at_any_worker, is_merged_from};
 use sql_semantics::pipeline::column_value::value_or_null;
@@ -50,12 +50,14 @@ use sql_semantics::pipeline::window::{
     are_window_results, can_compute_window, compute_window, is_within_limit, meaning_of,
     result_type,
 };
-use sql_semantics::query::{arrive_in_order, rows_of_workers};
+use sql_semantics::query::{arrive_in_order, rows_of_workers, table_rows};
 use sql_semantics::scan::parquet_table::{Table, has_readable_columns};
 use sql_semantics::sql::aggregate::aggregate_to_any;
-use sql_semantics::sql::expression::Expression;
+use sql_semantics::sql::expression::{Expression, evaluate};
 use sql_semantics::sql::join::product;
-use sql_semantics::sql::operator::{filter, holds_for_one_of, project, read_columns};
+use sql_semantics::sql::operator::{
+    evaluate_each, filter, holds_for_one_of, passes_all, project, read_columns,
+};
 use sql_semantics::sql::order::SortKey;
 use sql_semantics::sql::value::{Row, Rows, Value};
 use sql_semantics::sql::window::window;
@@ -71,62 +73,241 @@ broadcast use {
     an_array_has_its_items,
 };
 
-/// Whether the sums that the workers sent are right and of one scan, and once they are
-/// finished, of all sales that it keeps.
-pub open spec fn are_sums_of_scan(
+/// The columns of a sale that are scanned: its store, its item, its address and its profit.
+pub open spec fn scanned_positions() -> Seq<usize> {
+    seq![7usize, 2, 6, 22]
+}
+
+/// The columns of a sale that the scan for the items reads: its store, its item and its profit.
+pub open spec fn item_sale_positions() -> Seq<usize> {
+    seq![7usize, 2, 22]
+}
+
+/// The columns that the scan for the store's average reads: the store, the address and the
+/// profit.
+pub open spec fn store_sale_positions() -> Seq<usize> {
+    seq![7usize, 6, 22]
+}
+
+/// The columns that one of the two scans of the query reads.
+pub open spec fn positions_of_scan(only_null_keys: bool) -> Seq<usize> {
+    if only_null_keys {
+        store_sale_positions()
+    } else {
+        item_sale_positions()
+    }
+}
+
+/// The sales that one of the two scans of the query keeps of a table, which is given by the
+/// rows of its row groups.
+pub open spec fn kept_sales(table: Seq<Seq<Row>>, only_null_keys: bool, store: Value) -> Rows {
+    filter(
+        rows_with_columns(table, positions_of_scan(only_null_keys)),
+        conditions(only_null_keys, store),
+    )
+}
+
+/// What a scan of the query keeps of a table is what it keeps of the scanned sales of that
+/// table, which have the columns of both scans.
+proof fn one_scan_has_the_sales_of_both(table: Seq<Seq<Row>>, only_null_keys: bool, store: Value)
+    ensures
+        kept_of_scanned(rows_with_columns(table, scanned_positions()), only_null_keys, store)
+            == kept_sales(table, only_null_keys, store),
+{
+    let all = table_rows(table);
+    let scanned = read_columns(scanned_positions());
+    let read = read_columns(positions_of_scan(only_null_keys));
+    a_scan_is_a_projection(table, scanned_positions());
+    a_scan_is_a_projection(table, positions_of_scan(only_null_keys));
+    assert forall|row: Row| #[trigger] all.count(row) > 0 implies {
+        let between = evaluate_each(scanned, row);
+        let read_row = evaluate_each(read, row);
+        &&& passes_all(scanned_conditions(only_null_keys, store), between) == passes_all(
+            conditions(only_null_keys, store),
+            read_row,
+        )
+        &&& evaluate_each(sale_of_scanned(only_null_keys), between) == read_row
+    } by {
+        reveal_with_fuel(evaluate, 1);
+        let between = evaluate_each(scanned, row);
+        assert(between =~= seq![row[7], row[2], row[6], row[22]]);
+        a_scanned_sale_passes_as_its_sale(between, only_null_keys, store);
+        assert(evaluate_each(read, row) =~= sale_row(between, only_null_keys));
+    }
+    filters_after_other_calculations_agree(
+        all,
+        (scanned, scanned_conditions(only_null_keys, store), sale_of_scanned(only_null_keys)),
+        (read, conditions(only_null_keys, store)),
+    );
+}
+
+/// It does not matter whether a scan of the query keeps sales of each batch or of all batches
+/// together.
+proof fn kept_sales_of_all_batches(batches: Seq<RecordBatch>, only_null_keys: bool, store: Value)
+    ensures
+        rows_of_items(batches, kept_sales_in(only_null_keys, store)) == kept_of_scanned(
+            rows_of_items(batches, rows_in()),
+            only_null_keys,
+            store,
+        ),
+    decreases batches.len(),
+{
+    let conditions = scanned_conditions(only_null_keys, store);
+    let columns = sale_of_scanned(only_null_keys);
+    if batches.len() == 0 {
+        assert(filter(Multiset::<Row>::empty(), conditions) =~= Multiset::<Row>::empty());
+    } else {
+        kept_sales_of_all_batches(batches.drop_last(), only_null_keys, store);
+        let earlier = rows_of_items(batches.drop_last(), rows_in());
+        let last = rows_in()(batches.last());
+        assert(filter(earlier.add(last), conditions) =~= filter(earlier, conditions).add(
+            filter(last, conditions),
+        ));
+        project_both(filter(earlier, conditions), filter(last, conditions), columns);
+    }
+}
+
+/// If each worker took into account the rows that `rows_taken` says of its batches, then
+/// together they did so for all batches, whichever worker got which batch.
+proof fn rows_of_all_batches_are_used<P>(
+    batches: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
+    partials: Seq<Seq<P>>,
+    rows_used: spec_fn(P) -> Rows,
+    rows_taken: spec_fn(RecordBatch) -> Rows,
+)
+    requires
+        arrives_at_any_worker(batches, received, true),
+        partials.len() == received.len(),
+        forall|w: int|
+            0 <= w < partials.len() ==> rows_of_items(#[trigger] partials[w], rows_used)
+                == rows_of_items(received[w], rows_taken),
+    ensures
+        rows_of_items(partials.flatten_alt(), rows_used) == rows_of_items(
+            batches.flatten_alt(),
+            rows_taken,
+        ),
+{
+    same_rows_of_each(
+        partials,
+        |items: Seq<P>| rows_of_items(items, rows_used),
+        received,
+        |items: Seq<RecordBatch>| rows_of_items(items, rows_taken),
+    );
+    rows_of_lists(partials, rows_used);
+    rows_of_lists(received, rows_taken);
+    same_items_have_the_same_rows(batches.flatten_alt(), received.flatten_alt(), rows_taken);
+}
+
+/// The same items have the same rows, whatever order they are in.
+proof fn same_items_have_the_same_rows<T, V>(
+    first: Seq<T>,
+    second: Seq<T>,
+    rows_of: spec_fn(T) -> Multiset<V>,
+)
+    requires
+        first.to_multiset() == second.to_multiset(),
+    ensures
+        rows_of_items(first, rows_of) == rows_of_items(second, rows_of),
+{
+    fewer_items_have_fewer_rows(first, second, rows_of);
+    fewer_items_have_fewer_rows(second, first, rows_of);
+    assert(rows_of_items(first, rows_of) =~= rows_of_items(second, rows_of));
+}
+
+/// What the workers summed for a scan of the query, once all scanned sales of a table have
+/// arrived, is of all sales of the table that this scan keeps.
+proof fn sums_are_of_all_kept_sales(
+    table: Seq<Seq<Row>>,
+    batches: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
     sent: Seq<Seq<Partial>>,
     only_null_keys: bool,
     store: Value,
-    kept: Rows,
+)
+    requires
+        arrives_at_any_worker(batches, received, true),
+        sent.len() == received.len(),
+        forall|w: int|
+            0 <= w < sent.len() ==> rows_of_items(#[trigger] sent[w], rows_of_scan(only_null_keys))
+                == rows_of_items(received[w], kept_sales_in(only_null_keys, store)),
+        rows_of_items(batches.flatten_alt(), rows_in()) == rows_with_columns(
+            table,
+            scanned_positions(),
+        ),
+    ensures
+        rows_of_items(sent.flatten_alt(), rows_of_scan(only_null_keys)) == kept_sales(
+            table,
+            only_null_keys,
+            store,
+        ),
+{
+    rows_of_all_batches_are_used(
+        batches,
+        received,
+        sent,
+        rows_of_scan(only_null_keys),
+        kept_sales_in(only_null_keys, store),
+    );
+    kept_sales_of_all_batches(batches.flatten_alt(), only_null_keys, store);
+    one_scan_has_the_sales_of_both(table, only_null_keys, store);
+}
+
+/// Whether the sums that the workers sent are right, and once they are finished, of all sales
+/// that each scan of the query keeps.
+pub open spec fn are_sums_of_both_scans(
+    sent: Seq<Seq<Partial>>,
+    store: Value,
+    kept_items: Rows,
+    kept_of_store: Rows,
     is_finished: bool,
 ) -> bool {
     &&& forall|w: int, i: int|
         0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).is_right(store)
-            && sent[w][i].only_null_keys == only_null_keys
-    &&& is_finished ==> rows_of_items(sent.flatten_alt(), rows_summed()) == kept
+    &&& is_finished ==> {
+        &&& rows_of_items(sent.flatten_alt(), rows_of_scan(false)) == kept_items
+        &&& rows_of_items(sent.flatten_alt(), rows_of_scan(true)) == kept_of_store
+    }
 }
 
-/// Scans the store, the key and the profit of every sale, which are the `columns`, and sums on
-/// every worker the profits of the sales that the scan of the query keeps.
+/// Scans the store, the item, the address and the profit of every sale once, and sums on every
+/// worker the profits of the sales that each of the two scans of the query keeps.
 fn sum_on_all_workers(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
-    columns: Vec<usize>,
-    only_null_keys: bool,
     store: Option<i32>,
 ) -> (sums: BoxedChain<Partial>)
     requires
-        has_readable_columns(table.column_types(), columns@),
-        pick_columns(table.column_types(), columns@) == sale_types(),
+        has_readable_columns(table.column_types(), scanned_positions()),
+        pick_columns(table.column_types(), scanned_positions()) == scanned_types(),
     ensures
         sums.worker_count() == worker_count(*dispatcher),
         forall|sent: Seq<Seq<Partial>>, is_finished: bool| #[trigger]
-            sums.can_send(sent, is_finished) ==> are_sums_of_scan(
+            sums.can_send(sent, is_finished) ==> are_sums_of_both_scans(
                 sent,
-                only_null_keys,
                 value_or_null(store),
-                filter(
-                    rows_with_columns(table.rows_by_row_group(), columns@),
-                    conditions(only_null_keys, value_or_null(store)),
-                ),
+                kept_sales(table.rows_by_row_group(), false, value_or_null(store)),
+                kept_sales(table.rows_by_row_group(), true, value_or_null(store)),
                 is_finished,
             ),
 {
     let ghost store_value = value_or_null(store);
-    let ghost scanned = rows_with_columns(table.rows_by_row_group(), columns@);
+    let ghost all_sales = table.rows_by_row_group();
+    let columns = vec![7, 2, 6, 22];
+    assert(columns@ =~= scanned_positions());
     let batches = scan_table(dispatcher, table, columns);
     let worker_count = batches.dispatcher().worker_count();
-    let ghost definition = sums_profits(only_null_keys, store_value);
+    let ghost definition = sums_profits(store_value);
     let ghost definitions = Seq::new(worker_count as nat, |w: int| definition);
     let mut summers: Vec<SumProfitsFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             summers.len() == worker,
-            definition == sums_profits(only_null_keys, store_value),
+            definition == sums_profits(store_value),
             store_value == value_or_null(store),
             forall|w: int| 0 <= w < summers.len() ==> builds(#[trigger] summers[w], definition),
     {
-        summers.push(SumProfitsFactory { only_null_keys, store });
+        summers.push(SumProfitsFactory { store });
     }
     let channels = stealable_fifo(batches.dispatcher().topology());
     proof {
@@ -141,7 +322,7 @@ fn sum_on_all_workers(
                 < received.len() && 0 <= i < received[w].len() implies (
         summers[w].definition().accepts)(received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
-            received_batches_have_types(sent, received, sale_types());
+            received_batches_have_types(sent, received, scanned_types());
             assert(builds(summers[w], definition));
         }
         sum_profits_is_proved();
@@ -149,13 +330,12 @@ fn sum_on_all_workers(
     }
     let sums = batches.chain(channels, summers).boxed();
     proof {
-        let is_kept = passes(only_null_keys, store_value);
         assert forall|sent: Seq<Seq<Partial>>, is_finished: bool| #[trigger]
-            sums.can_send(sent, is_finished) implies are_sums_of_scan(
+            sums.can_send(sent, is_finished) implies are_sums_of_both_scans(
             sent,
-            only_null_keys,
             store_value,
-            filter(scanned, conditions(only_null_keys, store_value)),
+            kept_sales(all_sales, false, store_value),
+            kept_sales(all_sales, true, store_value),
             is_finished,
         ) by {
             let (scanned_batches, received) = choose|
@@ -172,157 +352,38 @@ fn sum_on_all_workers(
             assert forall|w: int, i: int|
                 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (#[trigger] sent[w][i]).is_right(
                 store_value,
-            ) && sent[w][i].only_null_keys == only_null_keys by {
+            ) by {
                 assert(operator_can_send(definitions[w], received[w], sent[w], is_finished));
             }
             if is_finished {
-                assert forall|w: int| 0 <= w < sent.len() implies rows_of_items(
-                    #[trigger] sent[w],
-                    rows_summed(),
-                ) == rows_of_items(
-                    received[w],
-                    sql_semantics::examples::partial_results::passing_rows_in(is_kept),
-                ) by {
+                assert forall|w: int| 0 <= w < sent.len() implies {
+                    &&& rows_of_items(#[trigger] sent[w], rows_of_scan(false)) == rows_of_items(
+                        received[w],
+                        kept_sales_in(false, store_value),
+                    )
+                    &&& rows_of_items(sent[w], rows_of_scan(true)) == rows_of_items(
+                        received[w],
+                        kept_sales_in(true, store_value),
+                    )
+                } by {
                     assert(operator_can_send(definitions[w], received[w], sent[w], true));
                 }
-                all_passing_rows_are_used(scanned_batches, received, sent, rows_summed(), is_kept);
-                assert(scanned.filter(is_kept) =~= filter(
-                    scanned,
-                    conditions(only_null_keys, store_value),
-                ));
-            }
-        }
-    }
-    sums
-}
-
-/// The sales of one scan among sums that are all of the scan `own`.
-proof fn rows_of_one_scan(items: Seq<Partial>, own: bool, only_null_keys: bool)
-    requires
-        forall|i: int| 0 <= i < items.len() ==> (#[trigger] items[i]).only_null_keys == own,
-    ensures
-        rows_of_items(items, rows_of_scan(only_null_keys)) == if only_null_keys == own {
-            rows_of_items(items, rows_summed())
-        } else {
-            Multiset::empty()
-        },
-    decreases items.len(),
-{
-    if items.len() > 0 {
-        rows_of_one_scan(items.drop_last(), own, only_null_keys);
-        assert(items.last() == items[items.len() - 1]);
-        if only_null_keys != own {
-            let nothing = Multiset::<Row>::empty();
-            assert(nothing.add(nothing) =~= nothing);
-        }
-    }
-}
-
-/// Whether the sums of both scans are right, and once the workers are finished, of all sales
-/// that each scan keeps.
-pub open spec fn are_sums_of_both_scans(
-    sent: Seq<Seq<Partial>>,
-    store: Value,
-    kept_items: Rows,
-    kept_of_store: Rows,
-    is_finished: bool,
-) -> bool {
-    &&& forall|w: int, i: int|
-        0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).is_right(store)
-    &&& is_finished ==> {
-        &&& rows_of_items(sent.flatten_alt(), rows_of_scan(false)) == kept_items
-        &&& rows_of_items(sent.flatten_alt(), rows_of_scan(true)) == kept_of_store
-    }
-}
-
-/// The sums of both scans, in one chain.
-fn unite_sums(
-    items: BoxedChain<Partial>,
-    of_store: BoxedChain<Partial>,
-    store: Ghost<Value>,
-    kept_items: Ghost<Rows>,
-    kept_of_store: Ghost<Rows>,
-) -> (sums: BoxedChain<Partial>)
-    requires
-        of_store.worker_count() == items.worker_count(),
-        forall|sent: Seq<Seq<Partial>>, is_finished: bool| #[trigger]
-            items.can_send(sent, is_finished) ==> are_sums_of_scan(
-                sent,
-                false,
-                store@,
-                kept_items@,
-                is_finished,
-            ),
-        forall|sent: Seq<Seq<Partial>>, is_finished: bool| #[trigger]
-            of_store.can_send(sent, is_finished) ==> are_sums_of_scan(
-                sent,
-                true,
-                store@,
-                kept_of_store@,
-                is_finished,
-            ),
-    ensures
-        sums.worker_count() == items.worker_count(),
-        forall|sent: Seq<Seq<Partial>>, is_finished: bool| #[trigger]
-            sums.can_send(sent, is_finished) ==> are_sums_of_both_scans(
-                sent,
-                store@,
-                kept_items@,
-                kept_of_store@,
-                is_finished,
-            ),
-{
-    let ghost chains = seq![items, of_store];
-    let others = [of_store];
-    let sums = items.union_all(others).boxed();
-    proof {
-        assert(chains_of(items, others) =~= chains);
-        assert forall|sent: Seq<Seq<Partial>>, is_finished: bool| #[trigger]
-            sums.can_send(sent, is_finished) implies are_sums_of_both_scans(
-            sent,
-            store@,
-            kept_items@,
-            kept_of_store@,
-            is_finished,
-        ) by {
-            let sent_by_chain = choose|sent_by_chain: Seq<Seq<Seq<Partial>>>|
-                {
-                    let from_chains = sent_by_chain.flatten_alt().flatten_alt().to_multiset();
-                    let sent_on = sent.flatten_alt().to_multiset();
-                    &&& #[trigger] can_send_each(chains, sent_by_chain, is_finished)
-                    &&& sent_on.subset_of(from_chains)
-                    &&& is_finished ==> sent_on == from_chains
-                };
-            let (of_items, of_the_store) = (sent_by_chain[0], sent_by_chain[1]);
-            assert(chains[0].can_send(of_items, is_finished));
-            assert(chains[1].can_send(of_the_store, is_finished));
-            assert forall|w: int, i: int|
-                0 <= w < sent.len() && 0 <= i < sent[w].len() implies (#[trigger] sent[w][i]).is_right(
-                store@,
-            ) by {
-                let place = find_item_of_united_chains(sent, sent_by_chain, w, i);
-                assert(sent_by_chain[place.0][place.1][place.2].is_right(store@));
-            }
-            if is_finished {
-                assert forall|i: int| 0 <= i < of_items.flatten_alt().len() implies (
-                #[trigger] of_items.flatten_alt()[i]).only_null_keys == false by {
-                    each_item_is_in_a_list(of_items, i);
-                }
-                assert forall|i: int| 0 <= i < of_the_store.flatten_alt().len() implies (
-                #[trigger] of_the_store.flatten_alt()[i]).only_null_keys == true by {
-                    each_item_is_in_a_list(of_the_store, i);
-                }
-                let nothing = Multiset::<Row>::empty();
-                rows_of_united_chains(sent, sent_by_chain, rows_of_scan(false));
-                rows_of_two_items(sent_by_chain, rows_of_chain(rows_of_scan(false)));
-                rows_of_one_scan(of_items.flatten_alt(), false, false);
-                rows_of_one_scan(of_the_store.flatten_alt(), true, false);
-                assert(kept_items@.add(nothing) =~= kept_items@);
-                rows_of_united_chains(sent, sent_by_chain, rows_of_scan(true));
-                rows_of_two_items(sent_by_chain, rows_of_chain(rows_of_scan(true)));
-                rows_of_one_scan(of_items.flatten_alt(), false, true);
-                rows_of_one_scan(of_the_store.flatten_alt(), true, true);
-                assert(nothing.add(kept_of_store@) =~= kept_of_store@);
+                sums_are_of_all_kept_sales(
+                    all_sales,
+                    scanned_batches,
+                    received,
+                    sent,
+                    false,
+                    store_value,
+                );
+                sums_are_of_all_kept_sales(
+                    all_sales,
+                    scanned_batches,
+                    received,
+                    sent,
+                    true,
+                    store_value,
+                );
             }
         }
     }
@@ -389,79 +450,40 @@ proof fn sent_items_have_types(
 {
 }
 
-/// The columns of a sale that the scan for the items reads: its store, its item and its profit.
-pub open spec fn item_sale_positions() -> Seq<usize> {
-    seq![7usize, 2, 22]
-}
-
-/// The columns that the scan for the store's average reads: the store, the address and the
-/// profit.
-pub open spec fn store_sale_positions() -> Seq<usize> {
-    seq![7usize, 6, 22]
-}
-
-/// The sales of the store in a table, with the columns of one of the scans.
-pub open spec fn kept_sales(
-    table: &ParquetTable,
-    columns: Seq<usize>,
-    only_null_keys: bool,
-    store: Value,
-) -> Rows {
-    filter(
-        rows_with_columns(table.rows_by_row_group(), columns),
-        conditions(only_null_keys, store),
-    )
-}
-
 /// The store, how many averages it can have, and what its average is multiplied with.
 pub open spec fn constants_of(store: Option<i32>, limit: i64, factor: f64) -> Row {
     seq![value_or_null(store), Value::Integer(limit as int), Value::Float(factor)]
 }
 
-/// Scans the sales of both tables, and sends from one worker each item of the store whose
+/// Scans the sales of the table once, and sends from one worker each item of the store whose
 /// average profit is above the threshold, with that average. The chain fails with `refusal`
 /// instead of finishing, if there is one.
-fn send_items_above(
+pub fn send_items_above(
     dispatcher: &DataFlowDispatcher,
-    items_table: &Arc<ParquetTable>,
-    store_table: &Arc<ParquetTable>,
+    table: &Arc<ParquetTable>,
     store: Option<i32>,
     limit: i64,
     factor: f64,
     refusal: Option<&'static str>,
 ) -> (items: BoxedChain<RecordBatch>)
     requires
-        has_readable_columns(items_table.column_types(), item_sale_positions()),
-        pick_columns(items_table.column_types(), item_sale_positions()) == sale_types(),
-        has_readable_columns(store_table.column_types(), store_sale_positions()),
-        pick_columns(store_table.column_types(), store_sale_positions()) == sale_types(),
+        has_readable_columns(table.column_types(), scanned_positions()),
+        pick_columns(table.column_types(), scanned_positions()) == scanned_types(),
     ensures
         items.worker_count() == worker_count(*dispatcher),
         sends_types(items, item_types()),
         forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             items.can_send(sent, true) ==> refusal is None && answers(
-                kept_sales(&**items_table, item_sale_positions(), false, value_or_null(store)),
-                kept_sales(&**store_table, store_sale_positions(), true, value_or_null(store)),
+                kept_sales(table.rows_by_row_group(), false, value_or_null(store)),
+                kept_sales(table.rows_by_row_group(), true, value_or_null(store)),
                 constants_of(store, limit, factor),
             )(rows_of_workers(sent)),
 {
     let ghost constants = constants_of(store, limit, factor);
     let ghost store_value = value_or_null(store);
-    let ghost kept_items = kept_sales(&**items_table, item_sale_positions(), false, store_value);
-    let ghost kept_of_store = kept_sales(&**store_table, store_sale_positions(), true, store_value);
-    let columns = vec![7, 2, 22];
-    assert(columns@ =~= item_sale_positions());
-    let of_items = sum_on_all_workers(dispatcher, items_table, columns, false, store);
-    let columns = vec![7, 6, 22];
-    assert(columns@ =~= store_sale_positions());
-    let of_store = sum_on_all_workers(dispatcher, store_table, columns, true, store);
-    let sums = unite_sums(
-        of_items,
-        of_store,
-        Ghost(store_value),
-        Ghost(kept_items),
-        Ghost(kept_of_store),
-    );
+    let ghost kept_items = kept_sales(table.rows_by_row_group(), false, store_value);
+    let ghost kept_of_store = kept_sales(table.rows_by_row_group(), true, store_value);
+    let sums = sum_on_all_workers(dispatcher, table, store);
     let worker_count = dispatcher.worker_count();
     let worker = dispatcher.next_worker();
     let ghost definition = sends_items(constants, refusal is None);
@@ -654,50 +676,48 @@ proof fn window_results_are_ranked_items(
     assert(outputs(read));
 }
 
-/// Sends the items of the store whose average profit is above the threshold and whose rank by
-/// that average is at most `rank_limit`, each with its average and its rank. The lowest
-/// average has the first rank, or the highest one if `is_descending`.
+/// Sends the items that `items` sends whose rank by their average is at most `rank_limit`, each
+/// with its average and its rank. The lowest average has the first rank, or the highest one if
+/// `is_descending`. `items` sends the items of the store whose average profit is above the
+/// threshold, and only finishes if `can_finish`.
 pub fn rank_items(
-    dispatcher: &DataFlowDispatcher,
-    items_table: &Arc<ParquetTable>,
-    store_table: &Arc<ParquetTable>,
-    store: Option<i32>,
-    (limit, factor): (i64, f64),
+    items: RecordBatchOperatorSpec,
     is_descending: bool,
     rank_limit: i64,
+    Ghost(can_finish): Ghost<bool>,
+    Ghost(kept_items): Ghost<Rows>,
+    Ghost(kept_of_store): Ghost<Rows>,
+    Ghost(constants): Ghost<Row>,
 ) -> (ranked: RecordBatchOperatorSpec)
     requires
-        has_readable_columns(items_table.column_types(), item_sale_positions()),
-        pick_columns(items_table.column_types(), item_sale_positions()) == sale_types(),
-        has_readable_columns(store_table.column_types(), store_sale_positions()),
-        pick_columns(store_table.column_types(), store_sale_positions()) == sale_types(),
+        sends_types(items, item_types()),
         0 <= rank_limit,
+        can_finish ==> 0 < rank_limit,
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            items.can_send(sent, true) ==> can_finish && answers(
+                kept_items,
+                kept_of_store,
+                constants,
+            )(rows_of_workers(sent)),
     ensures
-        ranked.worker_count() == worker_count(*dispatcher),
+        ranked.worker_count() == items.worker_count(),
         sends_types(ranked, ranked_types()),
         forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            ranked.can_send(sent, true) ==> are_ranked_items(
+            ranked.can_send(sent, true) ==> can_finish && are_ranked_items(
                 rows_of_workers(sent),
-                kept_sales(&**items_table, item_sale_positions(), false, value_or_null(store)),
-                kept_sales(&**store_table, store_sale_positions(), true, value_or_null(store)),
-                constants_of(store, limit, factor),
+                kept_items,
+                kept_of_store,
+                constants,
                 is_descending,
                 Value::Integer(rank_limit as int),
             ),
 {
-    let ghost constants = constants_of(store, limit, factor);
-    let ghost store_value = value_or_null(store);
-    let ghost kept_items = kept_sales(&**items_table, item_sale_positions(), false, store_value);
-    let ghost kept_of_store = kept_sales(&**store_table, store_sale_positions(), true, store_value);
-    // pivot's window cannot keep no rank at all.
-    let (refusal, kept_ranks) = if rank_limit == 0 {
-        (Some("the query keeps the items up to rank zero, which this function cannot do"), 1)
+    // pivot's window cannot keep no rank at all. The chain of the items never finishes then.
+    let kept_ranks = if rank_limit == 0 {
+        1
     } else {
-        (None, rank_limit as u64)
+        rank_limit as u64
     };
-    let items = RecordBatchOperatorSpec::from_spec(
-        send_items_above(dispatcher, items_table, store_table, store, limit, factor, refusal),
-    );
     let spec = WindowSpec {
         partition_by: Vec::new(),
         order_by: vec![OrderBy::new(1, is_descending, false)],
@@ -715,7 +735,7 @@ pub fn rank_items(
             |function: dispatch::WindowFunction| result_type(function, item_types()),
         ) =~= ranked_types());
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            ranked.can_send(sent, true) implies are_ranked_items(
+            ranked.can_send(sent, true) implies can_finish && are_ranked_items(
             rows_of_workers(sent),
             kept_items,
             kept_of_store,

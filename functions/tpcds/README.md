@@ -37,7 +37,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `weekly_store_sales_growth` | q59 | 12.16 s | 1.02 s | the same 100 rows in the same order; also for another month (12.17 s → 1.02 s) |
 | `customers_growing_online` | q74 | 7.52 s | 1.88 s | the same 100 rows in the same order; also for another year (7.56 s → 1.90 s) |
 | `items_selling_below_average` | q65 | 3.22 s | 0.82 s | the same 100 rows in the same order; also for another month (3.31 s → 0.78 s) |
-| `best_and_worst_items` | q44 | 2.24 s | 2.31 s | the same 10 rows in the same order; also for another store. Not faster, see the notes |
+| `best_and_worst_items` | q44 | 2.22 s | 0.72 s | the same 10 rows in the same order; also for another store (2.21 s → 0.72 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -73,13 +73,14 @@ Notes:
   over rows and about 41% in pivot's scan.
 - `web_shipping_delays` is `catalog_shipping_delays` for the web sales: the two plans differ in
   four column numbers only, and the proof holds unchanged.
-- `best_and_worst_items` is right but not faster than pivot's plan. The query names the sales
-  table four times, so the function gets it as four tables, and nothing in the definition says
-  that they are one: the function has to scan each. About 70% of its samples are in pivot's scan
-  and 11% in its own code. With a fact that two tables of a function are the same table, one scan
-  would do. The ending (rank, join on rank, join with the items, sort) runs on pivot's own
-  operators; `answer_plan/inner_join.rs`, `ranked_rows.rs` and `pair_maps.rs` are not specific to
-  this query.
+- `best_and_worst_items` reads the sales once. The query names the sales table four times and the
+  items twice; the definition says that these are one table each (`tables[1] == tables[0]` and so
+  on), so one scan of four columns gives the sums per item and the sum of the store's sales
+  without an address, and both rankings are read from the same sums. About 90% of its samples are
+  in pivot's scan, which decodes every row of the four columns although one store in five hundred
+  is wanted. The ending (rank, join on rank, join with the items, sort) runs on pivot's own
+  operators; `answer_plan/inner_join.rs`, `ranked_rows.rs`, `pair_maps.rs` and `shared_rows.rs`
+  are not specific to this query.
 - `weekly_remote_sales_growth` is the first function whose ending is written with the files in
   `kit/`: the sums per week come from the operators of `weekly_remote_sales`, and the rest of the
   plan (two filtered scans of the dates, three joins, the ratios, the sort) is mirrored node by

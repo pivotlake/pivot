@@ -409,12 +409,10 @@ impl Unary<Partial, RecordBatch> for SendItems {
         io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let ghost before = *self;
-        let merged = if partial.only_null_keys {
-            self.of_store.merge(&partial.sums)
-        } else {
-            self.items.merge(&partial.sums)
-        };
-        if let Err(message) = merged {
+        if let Err(message) = self.items.merge(&partial.items) {
+            return Err(create_error(message));
+        }
+        if let Err(message) = self.of_store.merge(&partial.of_store) {
             return Err(create_error(message));
         }
         self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
@@ -422,9 +420,6 @@ impl Unary<Partial, RecordBatch> for SendItems {
             taking_in_goes_on(before.history@, partial);
             let taken = items_taken(before.history@);
             assert(taken.push(partial).drop_last() =~= taken);
-            let nothing = Multiset::<Row>::empty();
-            assert(before.items.rows@.add(nothing) =~= before.items.rows@);
-            assert(before.of_store.rows@.add(nothing) =~= before.of_store.rows@);
             assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());
         }
         Ok(())

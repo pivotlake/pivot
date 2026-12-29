@@ -1,8 +1,9 @@
-//! The chain that runs in place of the plan. For each of the two rankings of the query, the
-//! sales are scanned and summed on every worker, and one worker sends the items above the
-//! threshold. pivot's own operators then do what is left, which is small: the window that
-//! ranks the items, the join of the two rankings on the rank, the two joins that look up the
-//! names of the items, and the sort.
+//! The chain that runs in place of the plan. The plan scans the sales four times, twice for
+//! each of its two rankings, and all four are scans of one table. So the sales are scanned and
+//! summed once on every worker, and one worker sends the items above the threshold, which both
+//! rankings read. pivot's own operators then do what is left, which is small: the two windows
+//! that rank the items, the join of the two rankings on the rank, the two joins that look up
+//! the names of the items, and the sort.
 
 mod answer_rows;
 mod inner_join;
@@ -14,8 +15,8 @@ mod ranked_items;
 mod ranked_rows;
 mod row_lists;
 mod send_items;
+mod shared_rows;
 mod sum_profits;
-mod united;
 
 use self::inner_join::{have_equal, join_on_one_column, sent_columns};
 use self::named_pairs::{
@@ -23,10 +24,14 @@ use self::named_pairs::{
     rank_item_and_name, the_plan_returns_the_sorted_pairs,
 };
 use self::pair_maps::join_columns;
-use self::profit_rows::{item_sale_columns, sale_types, store_sale_columns};
-use self::ranked_items::{
-    constants_of, item_sale_positions, rank_items, ranked_types, store_sale_positions,
+use self::profit_rows::{
+    answers, item_sale_columns, item_types, scanned_types, store_sale_columns,
 };
+use self::ranked_items::{
+    constants_of, item_sale_positions, kept_sales, rank_items, ranked_types, scanned_positions,
+    send_items_above, store_sale_positions,
+};
+use self::shared_rows::share_with_two_readers;
 use crate::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_answers, table_count,
@@ -38,9 +43,9 @@ use planner::types::Type;
 use sql_semantics::examples::scan_table::{a_scan_is_a_projection, scan_table};
 use sql_semantics::facts::arrivals::rows_of_workers_are_rows_of_batches;
 use sql_semantics::pipeline::batch::{Batch, pick_columns};
-use sql_semantics::pipeline::chain::{BoxedChain, Chain};
+use sql_semantics::pipeline::chain::{BoxedChain, Chain, sends_types};
 use sql_semantics::pipeline::column_type::{create_field, field_types};
-use sql_semantics::pipeline::column_value::ColumnValue;
+use sql_semantics::pipeline::column_value::{ColumnValue, value_or_null};
 use sql_semantics::pipeline::sort::{can_be_sorted, sort_all, sort_key};
 use sql_semantics::query::{arrive_in_order, is_an_answer, rows_of_tables, rows_of_workers};
 use sql_semantics::scan::parquet_table::Table;
@@ -49,6 +54,7 @@ use sql_semantics::sql::operator::read_columns;
 use sql_semantics::sql::order::limit;
 use sql_semantics::sql::value::{Row, Value};
 use std::sync::Arc;
+use vstd::float::FloatBitsProperties;
 use vstd::prelude::*;
 
 verus! {
@@ -76,6 +82,14 @@ spec fn answer_types() -> Seq<Type> {
     seq![Type::Int64, Type::Utf8, Type::Utf8]
 }
 
+/// Whether two floats are the same one.
+fn have_same_bits(first: f64, second: f64) -> (same: bool)
+    ensures
+        same ==> first == second,
+{
+    first.to_bits() == second.to_bits()
+}
+
 /// Returns the rows that the plan returns.
 pub fn answer_plan(
     dispatcher: &DataFlowDispatcher,
@@ -100,6 +114,10 @@ pub fn answer_plan(
                 table,
                 (#[trigger] tables[table]).column_types(),
             ),
+        tables[1] == tables[0],
+        tables[2] == tables[0],
+        tables[3] == tables[0],
+        tables[5] == tables[4],
     ensures
         forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> is_an_answer(
@@ -121,37 +139,87 @@ pub fn answer_plan(
     assert(arguments[7] == Value::Integer(row_count as int));
     assert(arguments[8] == Value::Integer(offset as int));
     let (row_count, offset) = (row_count as usize, offset as usize);
+    let ghost store_value = value_or_null(store);
+    let ghost all_sales = tables[0].rows_by_row_group();
+    let ghost kept_items = kept_sales(all_sales, false, store_value);
+    let ghost kept_of_store = kept_sales(all_sales, true, store_value);
+    let ghost threshold_constants = constants_of(store, limit_of_lowest, factor_of_lowest);
     proof {
         assert(accepts_table_types(0, tables[0].column_types()));
         assert(accepts_table_types(1, tables[1].column_types()));
-        assert(accepts_table_types(2, tables[2].column_types()));
-        assert(accepts_table_types(3, tables[3].column_types()));
         assert(accepts_table_types(4, tables[4].column_types()));
-        assert(accepts_table_types(5, tables[5].column_types()));
-        assert(pick_columns(tables[0].column_types(), item_sale_positions()) =~= sale_types());
-        assert(pick_columns(tables[1].column_types(), store_sale_positions()) =~= sale_types());
-        assert(pick_columns(tables[2].column_types(), item_sale_positions()) =~= sale_types());
-        assert(pick_columns(tables[3].column_types(), store_sale_positions()) =~= sale_types());
+        // The scans of the sales are of one table, so it has the columns that each of them
+        // reads.
+        assert(tables[1].column_types() == tables[0].column_types());
+        assert(pick_columns(tables[0].column_types(), scanned_positions()) =~= scanned_types());
         assert(pick_columns(tables[4].column_types(), name_positions()) =~= name_types());
-        assert(pick_columns(tables[5].column_types(), name_positions()) =~= name_types());
+    }
+    // Both rankings read the same items, so the two thresholds have to be the same one. They
+    // are, as the query says both in the same way. pivot's window cannot keep no rank at all.
+    let refusal = if last_lowest_rank == 0 || last_highest_rank == 0 {
+        Some("the query keeps the items up to rank zero, which this function cannot do")
+    } else if limit_of_lowest != limit_of_highest || !have_same_bits(
+        factor_of_lowest,
+        factor_of_highest,
+    ) {
+        Some("the two rankings have different thresholds, which this function cannot do")
+    } else {
+        None
+    };
+    let ghost can_finish = refusal is None;
+    let items = RecordBatchOperatorSpec::from_spec(
+        send_items_above(
+            dispatcher,
+            &tables[0],
+            store,
+            limit_of_lowest,
+            factor_of_lowest,
+            refusal,
+        ),
+    );
+    assert(sends_types(items, item_types()));
+    let (lowest_items, highest_items, shared_items) = share_with_two_readers(items);
+    proof {
+        assert(sends_types(lowest_items, item_types()));
+        assert(sends_types(highest_items, item_types()));
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            lowest_items.can_send(sent, true) implies can_finish && answers(
+            kept_items,
+            kept_of_store,
+            threshold_constants,
+        )(rows_of_workers(sent)) by {
+            let source_sent = choose|source_sent: Seq<Seq<RecordBatch>>|
+                #[trigger] items.can_send(source_sent, true) && rows_of_workers(sent)
+                    == rows_of_workers(source_sent);
+        }
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            highest_items.can_send(sent, true) implies can_finish && answers(
+            kept_items,
+            kept_of_store,
+            threshold_constants,
+        )(rows_of_workers(sent)) by {
+            let source_sent = choose|source_sent: Seq<Seq<RecordBatch>>|
+                #[trigger] items.can_send(source_sent, true) && rows_of_workers(sent)
+                    == rows_of_workers(source_sent);
+        }
     }
     let lowest = rank_items(
-        dispatcher,
-        &tables[0],
-        &tables[1],
-        store,
-        (limit_of_lowest, factor_of_lowest),
+        lowest_items,
         false,
         last_lowest_rank,
+        Ghost(can_finish),
+        Ghost(kept_items),
+        Ghost(kept_of_store),
+        Ghost(threshold_constants),
     );
     let highest = rank_items(
-        dispatcher,
-        &tables[2],
-        &tables[3],
-        store,
-        (limit_of_highest, factor_of_highest),
+        highest_items,
         true,
         last_highest_rank,
+        Ghost(can_finish),
+        Ghost(kept_items),
+        Ghost(kept_of_store),
+        Ghost(threshold_constants),
     );
 
     let lowest_columns = vec![0, 2];
@@ -178,9 +246,14 @@ pub fn answer_plan(
         Ghost(ranked_types()),
     );
 
+    // The two look-ups of names read one table, so it is scanned once for both.
     let columns = vec![0, 21];
     assert(columns@ =~= name_positions());
-    let first_names = RecordBatchOperatorSpec::from_spec(scan_table(dispatcher, &tables[4], columns));
+    let names = RecordBatchOperatorSpec::from_spec(scan_table(dispatcher, &tables[4], columns));
+    assert(sends_types(names, name_types()));
+    let (first_names, second_names, shared_names) = share_with_two_readers(names);
+    assert(sends_types(first_names, name_types()));
+    assert(sends_types(second_names, name_types()));
     let pair_columns = vec![1, 2];
     let name_columns = vec![1];
     let pair_fields = vec![
@@ -205,11 +278,6 @@ pub fn answer_plan(
         Ghost(name_types()),
     );
 
-    let columns = vec![0, 21];
-    assert(columns@ =~= name_positions());
-    let second_names = RecordBatchOperatorSpec::from_spec(
-        scan_table(dispatcher, &tables[5], columns),
-    );
     let pair_columns = vec![0, 2];
     let name_columns = vec![1];
     let pair_fields = vec![
@@ -243,24 +311,18 @@ pub fn answer_plan(
         assert(can_be_sorted(answer_types(), order_by@));
         assert(order_by@.map_values(|column: OrderBy| sort_key(column)) =~= answer_order());
     }
-    let answer = named.order_by_limit_offset(order_by, row_count, offset, None);
+    let sorted = named.order_by_limit_offset(order_by, row_count, offset, None);
+    let answer = shared_names.run_with(shared_items.run_with(sorted));
     proof {
-        assert(constants_of(store, limit_of_lowest, factor_of_lowest) =~= seq![
-            arguments[0],
-            arguments[1],
-            arguments[2],
-        ]);
-        assert(constants_of(store, limit_of_highest, factor_of_highest) =~= seq![
-            arguments[0],
-            arguments[4],
-            arguments[5],
-        ]);
-        a_scan_is_a_projection(tables[0].rows_by_row_group(), item_sale_positions());
-        a_scan_is_a_projection(tables[1].rows_by_row_group(), store_sale_positions());
-        a_scan_is_a_projection(tables[2].rows_by_row_group(), item_sale_positions());
-        a_scan_is_a_projection(tables[3].rows_by_row_group(), store_sale_positions());
+        // The plan names the table of the sales once for each of its four scans, and the
+        // table of the items once for each of its two look-ups.
+        assert(table_rows[1] == table_rows[0]);
+        assert(table_rows[2] == table_rows[0]);
+        assert(table_rows[3] == table_rows[0]);
+        assert(table_rows[5] == table_rows[4]);
+        a_scan_is_a_projection(all_sales, item_sale_positions());
+        a_scan_is_a_projection(all_sales, store_sale_positions());
         a_scan_is_a_projection(tables[4].rows_by_row_group(), name_positions());
-        a_scan_is_a_projection(tables[5].rows_by_row_group(), name_positions());
         assert(read_columns(item_sale_positions()) =~= item_sale_columns());
         assert(read_columns(store_sale_positions()) =~= store_sale_columns());
         assert(read_columns(name_positions()) =~= id_and_name());
@@ -269,6 +331,7 @@ pub fn answer_plan(
             sent,
             plan_answers(table_rows, arguments, functions@),
         ) by {
+            assert(sorted.can_send(sent, true));
             let (taken, output) = choose|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
                 {
                     &&& #[trigger] named.can_send(taken, true)
@@ -321,8 +384,18 @@ pub fn answer_plan(
                         item_rank_and_other_item(),
                     )
                 };
-            rows_of_workers_are_rows_of_batches(first_names_sent);
-            rows_of_workers_are_rows_of_batches(second_names_sent);
+            let first_scanned = choose|scanned: Seq<Seq<RecordBatch>>|
+                #[trigger] names.can_send(scanned, true) && rows_of_workers(first_names_sent)
+                    == rows_of_workers(scanned);
+            let second_scanned = choose|scanned: Seq<Seq<RecordBatch>>|
+                #[trigger] names.can_send(scanned, true) && rows_of_workers(second_names_sent)
+                    == rows_of_workers(scanned);
+            rows_of_workers_are_rows_of_batches(first_scanned);
+            rows_of_workers_are_rows_of_batches(second_scanned);
+            // Both rankings can only finish with the same thresholds.
+            assert(can_finish);
+            assert(threshold_constants =~= seq![arguments[0], arguments[1], arguments[2]]);
+            assert(threshold_constants =~= seq![arguments[0], arguments[4], arguments[5]]);
             assert(rows_of_workers(taken) == pairs_with_names(
                 rows_of_workers(lowest_sent),
                 rows_of_workers(highest_sent),
