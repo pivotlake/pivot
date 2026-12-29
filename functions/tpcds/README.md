@@ -110,3 +110,8 @@ Notes:
   array, 4,096 slots at a time, which is what makes the adding fit the processor's cache. The
   ending (joins with the stores and the items, sort) is written with `kit/`. The query names the
   sales and the dates twice, so everything up to the sums runs twice.
+- `brand_sales_in_month` (q52) is a test of the kit, not a result: the whole plan, with its
+  aggregate, is written with kit steps on pivot's own operators and a plain scan, in 437 lines.
+  It returns the same 100 rows, in 0.73 s where pivot's plan takes 0.05 s, because pivot's plan
+  leaves out the row groups of other months and the plain scan does not. It is what a selective
+  scan is to be put under.

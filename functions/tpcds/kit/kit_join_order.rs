@@ -76,21 +76,21 @@ pub open spec fn rows_of_last_two_joined(
 }
 
 /// What a join returns for `row` and one row of the other input.
-spec fn match_of(conditions: Seq<Expression>, outputs: Seq<Expression>, row: Row) -> spec_fn(
+pub open spec fn match_of(conditions: Seq<Expression>, outputs: Seq<Expression>, row: Row) -> spec_fn(
     Row,
 ) -> Rows {
     |other: Row| select_row(conditions, outputs, row + other)
 }
 
 /// What a join returns for one row and all of `others`.
-spec fn matches_of(others: Rows, conditions: Seq<Expression>, outputs: Seq<Expression>) -> spec_fn(
+pub open spec fn matches_of(others: Rows, conditions: Seq<Expression>, outputs: Seq<Expression>) -> spec_fn(
     Row,
 ) -> Rows {
     |row: Row| for_each_row(others, match_of(conditions, outputs, row))
 }
 
 /// The rows created for the rows of both inputs are those created for each.
-proof fn for_each_row_of_both(first: Rows, second: Rows, create: spec_fn(Row) -> Rows)
+pub proof fn for_each_row_of_both(first: Rows, second: Rows, create: spec_fn(Row) -> Rows)
     ensures
         for_each_row(first.add(second), create) == for_each_row(first, create).add(
             for_each_row(second, create),
@@ -118,7 +118,7 @@ proof fn for_each_row_of_both(first: Rows, second: Rows, create: spec_fn(Row) ->
 }
 
 /// The rows created for one row.
-proof fn for_each_row_of_one(row: Row, create: spec_fn(Row) -> Rows)
+pub proof fn for_each_row_of_one(row: Row, create: spec_fn(Row) -> Rows)
     ensures
         for_each_row(Multiset::singleton(row), create) == create(row),
 {
@@ -130,7 +130,7 @@ proof fn for_each_row_of_one(row: Row, create: spec_fn(Row) -> Rows)
 
 /// Two functions that create the same rows for each row of the input create the same rows for
 /// all of them.
-proof fn for_each_row_creates_the_same(
+pub proof fn for_each_row_creates_the_same(
     input: Rows,
     create: spec_fn(Row) -> Rows,
     other: spec_fn(Row) -> Rows,
@@ -155,7 +155,7 @@ proof fn for_each_row_creates_the_same(
 
 /// Creating rows for created rows is creating, for each row of the input, the rows for the rows
 /// created for it.
-proof fn for_each_row_of_created(
+pub proof fn for_each_row_of_created(
     input: Rows,
     create: spec_fn(Row) -> Rows,
     create_next: spec_fn(Row) -> Rows,
@@ -185,7 +185,7 @@ proof fn for_each_row_of_created(
 }
 
 /// Projecting the rows of both inputs projects each.
-proof fn project_both(first: Rows, second: Rows, expressions: Seq<Expression>)
+pub proof fn project_both(first: Rows, second: Rows, expressions: Seq<Expression>)
     ensures
         project(first.add(second), expressions) == project(first, expressions).add(
             project(second, expressions),
@@ -213,7 +213,7 @@ proof fn project_both(first: Rows, second: Rows, expressions: Seq<Expression>)
 }
 
 /// A join of one row with `others` returns what it returns for the row and each of them.
-proof fn one_row_is_joined_with_each(
+pub proof fn one_row_is_joined_with_each(
     row: Row,
     others: Rows,
     conditions: Seq<Expression>,
@@ -257,7 +257,7 @@ proof fn one_row_is_joined_with_each(
 
 /// A join returns, for each row of the input, what it returns for the row and each row of the
 /// other input.
-proof fn rows_are_joined_one_by_one(
+pub proof fn rows_are_joined_one_by_one(
     input: Rows,
     others: Rows,
     conditions: Seq<Expression>,
@@ -286,7 +286,7 @@ proof fn rows_are_joined_one_by_one(
 }
 
 /// Creating rows for no row, or no rows for every row, creates nothing.
-proof fn nothing_is_created(input: Rows, create: spec_fn(Row) -> Rows)
+pub proof fn nothing_is_created(input: Rows, create: spec_fn(Row) -> Rows)
     requires
         forall|row: Row| input.count(row) > 0 ==> #[trigger] create(row) == Multiset::<Row>::empty(),
     ensures
