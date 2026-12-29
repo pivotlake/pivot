@@ -13,11 +13,16 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{
     ArrowPrimitiveType, BinaryViewType, ByteViewType, Decimal128Type, DecimalType, StringViewType,
 };
-use arrow_array::{Array, ArrayRef, Decimal128Array, FixedSizeBinaryArray, PrimitiveArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeBinaryArray, GenericByteViewArray,
+    PrimitiveArray,
+};
 use arrow_buffer::{BooleanBuffer, Buffer, IntervalMonthDayNano, NullBuffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION};
 use dispatch::UnaryError;
-use dispatch::arrays::{ArrayBuilder, PrimitiveBuilder, SlabColumn, ValidityBuilder, ViewBuilder};
+use dispatch::arrays::{
+    ArrayBuilder, BitmapBuilder, PrimitiveBuilder, SlabColumn, ValidityBuilder, ViewBuilder,
+};
 use dispatch::memory::BUFFER_SIZE;
 use std::sync::Arc;
 
@@ -333,6 +338,71 @@ pub fn create_array<T: Copy, A: ArrowPrimitiveType>(
         .filter(|nulls| nulls.null_count() > 0);
     let values = ScalarBuffer::new(values.into_buffer(), 0, len);
     Arc::new(PrimitiveArray::<A>::new(values, nulls))
+}
+
+/// The same for marks that were written one after the other.
+pub fn create_array_with_nulls<T: Copy, A: ArrowPrimitiveType>(
+    values: SlabColumn<T>,
+    marks: Option<BitmapBuilder>,
+) -> ArrayRef {
+    Arc::new(create_primitive_array::<T, A>(values, marks))
+}
+
+/// Fails if there is no type of decimals with this precision and scale.
+pub fn create_decimals<T: Copy, A: DecimalType>(
+    values: SlabColumn<T>,
+    marks: Option<BitmapBuilder>,
+    precision: u8,
+    scale: i8,
+) -> Result<ArrayRef, UnaryError> {
+    let digits = create_primitive_array::<T, A>(values, marks);
+    let decimals = digits
+        .with_precision_and_scale(precision, scale)
+        .map_err(fail)?;
+    Ok(Arc::new(decimals))
+}
+
+pub fn create_booleans(values: BitmapBuilder, marks: Option<BitmapBuilder>) -> ArrayRef {
+    let len = values.len();
+    let values = BooleanBuffer::new(values.into_buffer(), 0, len);
+    Arc::new(BooleanArray::new(values, create_nulls(marks)))
+}
+
+/// A column of texts or of bytes that takes over the memory of `views`.
+///
+/// # Safety
+///
+/// Each view is empty or leads to bytes of one of the `buffers`. Those of a column of texts are
+/// UTF-8 in each row with a mark.
+pub unsafe fn create_views<V: ByteViewType>(
+    views: SlabColumn<u128>,
+    buffers: Vec<bytes::Bytes>,
+    marks: Option<BitmapBuilder>,
+) -> ArrayRef {
+    let len = views.len();
+    let views = ScalarBuffer::new(views.into_buffer(), 0, len);
+    let buffers: Vec<Buffer> = buffers.into_iter().map(Buffer::from).collect();
+    let nulls = create_nulls(marks);
+    // SAFETY: that is what the caller promises.
+    Arc::new(unsafe { GenericByteViewArray::<V>::new_unchecked(views, buffers, nulls) })
+}
+
+fn create_primitive_array<T: Copy, A: ArrowPrimitiveType>(
+    values: SlabColumn<T>,
+    marks: Option<BitmapBuilder>,
+) -> PrimitiveArray<A> {
+    const { assert!(size_of::<T>() == size_of::<A::Native>()) };
+    let len = values.len();
+    let values = ScalarBuffer::new(values.into_buffer(), 0, len);
+    PrimitiveArray::<A>::new(values, create_nulls(marks))
+}
+
+/// `None` if no row is NULL.
+fn create_nulls(marks: Option<BitmapBuilder>) -> Option<NullBuffer> {
+    let marks = marks?;
+    let len = marks.len();
+    let nulls = NullBuffer::new(BooleanBuffer::new(marks.into_buffer(), 0, len));
+    (nulls.null_count() > 0).then_some(nulls)
 }
 
 fn fail(error: ArrowError) -> UnaryError {

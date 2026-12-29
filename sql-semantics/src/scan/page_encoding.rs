@@ -28,6 +28,14 @@ verus! {
 #[verifier::external_type_specification]
 pub struct ExPhysicalType(PhysicalType);
 
+pub assume_specification[ <PhysicalType as PartialEq>::eq ](
+    left: &PhysicalType,
+    right: &PhysicalType,
+) -> (is_same: bool)
+    ensures
+        is_same == (*left == *right),
+;
+
 /// The number at `i` in `bytes` that have one number after the other, each of `width` bits. The
 /// first one is in the least significant bits of the first byte.
 pub open spec fn packed_number(bytes: Seq<u8>, width: nat, i: int) -> nat {

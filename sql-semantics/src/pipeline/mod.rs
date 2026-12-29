@@ -6,7 +6,9 @@
 //! - `column_type` says which values the columns of each type can have, and `stored_integer`
 //!   which integers Arrow holds for them.
 //! - `extract` reads what a variant has at a path, and creates variants.
-//! - `bytes` hashes and compares texts, and reads numbers from bytes.
+//! - `bytes` hashes and compares texts, and reads numbers from bytes. `blocks` writes several values
+//!   at once. `bitmaps` says what dispatch's functions on lists of bits do, and `views` how Arrow
+//!   holds the texts of a column.
 //! - `operator` says what an operator of dispatch has to do to be proved. `collected_items` is
 //!   for an operator that uses another one.
 //! - `new_column` writes the columns of a new batch.
@@ -32,6 +34,10 @@ pub(crate) mod arrow_batch;
 pub mod batch;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod batch_chain;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod bitmaps;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod blocks;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod bytes;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -82,6 +88,8 @@ mod start_after;
 pub mod stored_integer;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod unnest;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod views;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod window;
 #[cfg(not(verus_only))]

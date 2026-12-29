@@ -20,6 +20,11 @@ pub assume_specification[ <Type as Clone>::clone ](column_type: &Type) -> (copy:
         copy == *column_type,
 ;
 
+pub assume_specification[ <Type as PartialEq>::eq ](left: &Type, right: &Type) -> (is_same: bool)
+    ensures
+        is_same ==> *left == *right,
+;
+
 /// One SQL value.
 pub enum Value {
     Null,

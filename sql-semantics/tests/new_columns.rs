@@ -1,9 +1,12 @@
 //! Writes columns into the memory of the ring, and selects rows into it.
 
-use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringViewArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Decimal64Array, Decimal128Array, Int64Array, RecordBatch,
+    StringViewArray,
+};
 use arrow_schema::DataType;
 use dispatch::UnaryError;
-use dispatch::arrays::{SlabColumn, take};
+use dispatch::arrays::{BitmapBuilder, SlabColumn, take};
 use dispatch::memory::init_test_free_pool;
 use planner::types::{Type, physical_arrow_type};
 use sql_semantics::pipeline::batch::Batch;
@@ -12,7 +15,8 @@ use sql_semantics::pipeline::column_value::{
     Bytes, ColumnValue, Days, Decimal, Interval, Microseconds, Nanoseconds, TimeOfDay, Uuid,
 };
 use sql_semantics::pipeline::new_column::{
-    ArrowNumber, ColumnBuilder, MAX_NEW_ROWS, create_column,
+    ArrowNumber, ColumnBuilder, MAX_NEW_ROWS, create_boolean_column, create_column,
+    create_column_with_nulls, create_decimal_column,
 };
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use std::sync::Arc;
@@ -90,6 +94,16 @@ fn create_list<T: Copy>(allocator: &mut SlabAllocator, values: &[T]) -> SlabColu
     list
 }
 
+fn create_marks(
+    allocator: &mut SlabAllocator,
+    row_count: usize,
+    is_marked: impl Fn(usize) -> bool,
+) -> BitmapBuilder {
+    let mut marks = BitmapBuilder::with_capacity(allocator, row_count);
+    (0..row_count).for_each(|row| marks.append_run(is_marked(row), 1));
+    marks
+}
+
 /// Compares the columns that a list of `values` becomes with those that are written one by one.
 fn assert_becomes_a_column<T: Copy + ArrowNumber<'static>>(values: &[T]) {
     let mut allocator = SlabAllocator::new(false);
@@ -100,12 +114,15 @@ fn assert_becomes_a_column<T: Copy + ArrowNumber<'static>>(values: &[T]) {
 
     let column = create_column(create_list(&mut allocator, values), None);
     let with_nulls = create_column(create_list(&mut allocator, values), Some(marks));
+    let marks = create_marks(&mut allocator, values.len(), is_marked);
+    let with_written_marks = create_column_with_nulls(create_list(&mut allocator, values), marks);
 
     let expected = create_batch(values.iter().map(|value| Some(*value))).unwrap();
     assert_eq!(&column, expected.column(0));
     let rows = values.iter().enumerate();
     let expected = create_batch(rows.map(|(row, value)| is_marked(row).then_some(*value))).unwrap();
     assert_eq!(&with_nulls, expected.column(0));
+    assert_eq!(&with_written_marks, expected.column(0));
 }
 
 #[test]
@@ -193,6 +210,64 @@ fn keeps_the_scale_of_decimals() {
     let decimals = batch.read_column::<Decimal>(0);
     assert_eq!([decimals.read(0), decimals.read(1)], [Some(decimal), None]);
     assert_eq!(batch.column(0).data_type(), &DataType::Decimal128(38, 2));
+}
+
+#[test]
+fn a_list_of_digits_becomes_decimals() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let most = 10_i128.pow(38) - 1;
+    let narrow_type = Type::Decimal {
+        precision: 18,
+        scale: 2,
+    };
+    let wide_type = Type::Decimal {
+        precision: 38,
+        scale: 5,
+    };
+
+    let digits = create_list(&mut allocator, &[-995, i64::MAX, 10_i64.pow(18) - 1]);
+    let marks = create_marks(&mut allocator, 3, |row| row != 1);
+    let narrow = create_decimal_column(digits, Some(marks), &narrow_type).unwrap();
+    let digits = create_list(&mut allocator, &[-most, 0, most]);
+    let wide = create_decimal_column(digits, None, &wide_type).unwrap();
+    let digits = create_list(&mut allocator, &[-most, 0, most]);
+    let integers = create_decimal_column(digits, None, &Type::Int128).unwrap();
+
+    let expected = Decimal64Array::from(vec![Some(-995), None, Some(10_i64.pow(18) - 1)]);
+    let expected = expected.with_precision_and_scale(18, 2).unwrap();
+    assert_eq!(narrow.as_ref(), &expected as &dyn Array);
+    let numbers = Decimal128Array::from(vec![-most, 0, most]);
+    let expected = numbers.clone().with_precision_and_scale(38, 5).unwrap();
+    assert_eq!(wide.as_ref(), &expected as &dyn Array);
+    let expected = numbers.with_precision_and_scale(38, 0).unwrap();
+    assert_eq!(integers.as_ref(), &expected as &dyn Array);
+    for (column, column_type) in [
+        (narrow, narrow_type),
+        (wide, wide_type),
+        (integers, Type::Int128),
+    ] {
+        assert_eq!(column.data_type(), &physical_arrow_type(&column_type));
+    }
+}
+
+#[test]
+fn a_list_of_bits_becomes_booleans() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let is_true = |row: usize| row % 5 < 2;
+    let is_marked = |row: usize| row % 7 != 3;
+
+    let bits = create_marks(&mut allocator, 100, is_true);
+    let all = create_boolean_column(bits, None);
+    let bits = create_marks(&mut allocator, 100, is_true);
+    let marks = create_marks(&mut allocator, 100, is_marked);
+    let some = create_boolean_column(bits, Some(marks));
+
+    let expected = BooleanArray::from_iter((0..100).map(|row| Some(is_true(row))));
+    assert_eq!(all.as_ref(), &expected as &dyn Array);
+    let rows = (0..100).map(|row| is_marked(row).then(|| is_true(row)));
+    assert_eq!(some.as_ref(), &BooleanArray::from_iter(rows) as &dyn Array);
 }
 
 #[test]
