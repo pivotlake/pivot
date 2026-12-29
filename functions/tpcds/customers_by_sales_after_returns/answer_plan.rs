@@ -1,6 +1,7 @@
 //! The chain that runs in place of the plan: every step of the plan, one after the other. The
-//! returns for the reason are found first, and the scan of the sales only decodes the sales of
-//! their tickets.
+//! reasons with the description are found first, the scan of the returns only decodes the
+//! returns for them, and the scan of the sales only decodes the sales of the tickets of those
+//! returns.
 
 mod kit_bound;
 mod kit_compute;
@@ -46,8 +47,8 @@ use self::kit_expression::{
 use self::kit_filter::keep_rows;
 use self::kit_group::{GroupFunction, group_functions, group_rows, group_types};
 use self::kit_join::{
-    equal_columns, join_on_equal_columns, joined_columns, keys_are_compared, two_keys_match,
-    values_match,
+    equal_columns, join_on_equal_columns, joined_columns, keys_are_compared, one_key_matches,
+    two_keys_match, values_match,
 };
 use self::kit_join_order::projected_rows_have_all_columns;
 use self::kit_lost_rows::{join_misses_no_row, sends_all_but};
@@ -181,16 +182,48 @@ fn find_wanted_returns(
         assert(read_columns(columns@) =~= key_only());
         assert(pick_columns(types@, columns@) =~= reason_types@);
     }
-    let reasons = pick_columns_of(kept_reasons, columns, Ghost(types@));
-    assert(sends_exactly(reasons, reasons_asked_for(all_tables, given), reason_types@));
+    let all_reasons = pick_columns_of(kept_reasons, columns, Ghost(types@));
+    let ghost reason_rows = reasons_asked_for(all_tables, given);
+    assert(sends_exactly(all_reasons, reason_rows, reason_types@));
 
+    // The reasons have two readers: the scan of the returns, which has to know their keys, and
+    // the join of the returns with them.
+    let (mut readers, shared_reasons) = share_rows(all_reasons, 2);
+    let ghost both_readers = readers@;
+    let reasons_with_keys = readers.pop().unwrap();
+    let reasons = readers.pop().unwrap();
+    assert(reasons_with_keys == both_readers[1] && reasons == both_readers[0]);
+    assert(sends_exactly(reasons, reason_rows, reason_types@));
+    assert(sends_exactly(reasons_with_keys, reason_rows, reason_types@));
+
+    // The returns for one of these reasons. A return has its reason in few different values,
+    // so whether a reason is wanted is looked up once for each of them, and the other columns
+    // are only read for the returns that are left: one in sixty or so.
     let columns = vec![2, 9, 8, 10];
     let types = vec![Type::Int32, Type::Int32, Type::Int32, Type::Int32];
     proof {
         assert(read_columns(columns@) =~= return_columns());
         assert(pick_columns(tables[1].column_types(), columns@) =~= types@);
     }
-    let all_returns = scan_rows(dispatcher, &tables[1], columns);
+    let key_chains = vec![reasons_with_keys];
+    let key_columns = vec![0];
+    let filter_columns = vec![2];
+    let ghost key_rows = seq![reason_rows];
+    let ghost key_types = seq![reason_types@];
+    let all_returns = select_rows_with_keys(
+        dispatcher,
+        &tables[1],
+        columns,
+        &types,
+        key_chains,
+        key_columns,
+        filter_columns,
+        Ghost(key_rows),
+        Ghost(key_types),
+    );
+    let ghost return_rows = project(all_tables[1], return_columns());
+    let ghost is_lost = has_key_of_no_row(key_rows, seq![0usize], seq![2usize]);
+    assert(sends_all_but(all_returns, return_rows, is_lost, types@));
     let (keys, keys_of_reasons) = (vec![2], vec![0]);
     let (kept, kept_of_reasons) = (vec![0, 1, 3], vec![0]);
     proof {
@@ -199,13 +232,41 @@ fn find_wanted_returns(
         assert(pick_columns(types@, kept@) + pick_columns(reason_types@, kept_of_reasons@)
             =~= return_types());
     }
-    join_on_equal_columns(
+    let joined = join_on_equal_columns(
         all_returns,
         reasons,
         (&types, &reason_types),
         (keys, keys_of_reasons),
         (kept, kept_of_reasons),
-    )
+    );
+    proof {
+        projected_rows_have_all_columns(all_tables[1], return_columns());
+        projected_rows_have_all_columns(
+            filter(project(all_tables[2], key_and_description()), has_description(given)),
+            key_only(),
+        );
+        assert forall|row: Row, other: Row|
+            #![trigger return_rows.count(row), reason_rows.count(other)]
+            return_rows.count(row) > 0 && is_lost(row) && reason_rows.count(other)
+                > 0 implies !passes_all(has_reason(), row + other) by {
+            keys_are_compared(row, other, seq![2usize], seq![0usize]);
+            one_key_matches(row, 2, other, 0);
+            assert(equal_columns(seq![2usize], 4, seq![0usize]) =~= has_reason());
+            if values_match(row[2], other[0]) {
+                equal_values_have_a_key(reason_rows, 0, other, row[2]);
+                assert(key_rows[0] == reason_rows);
+            }
+        }
+        join_misses_no_row(
+            joined,
+            (all_returns, return_rows, is_lost, types@),
+            (reasons, reason_rows, reason_types@),
+            has_reason(),
+            return_and_reason(),
+            return_types(),
+        );
+    }
+    run_with_source(shared_reasons, joined)
 }
 
 /// The types of the customer, the quantity and the price of a sale, and of the quantity that

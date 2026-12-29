@@ -41,7 +41,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
-| `customers_by_sales_after_returns` | q93 | 1.45 s | 0.64 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.64 s) |
+| `customers_by_sales_after_returns` | q93 | 1.45 s | 0.59 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.59 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.37 s | the same 100 rows in the same order; also for another month (3.01 s → 0.48 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 | `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
@@ -149,6 +149,11 @@ Notes:
     it looks up the earlier ones (`prefetch` of the spec library).
   0.95 s to 0.765 s, 0.73 s to 0.64 s and 0.41 s to 0.37 s; with other arguments 1.44 s to
   0.92 s, 1.03 s to 0.64 s and 0.76 s to 0.48 s.
+- `customers_by_sales_after_returns` also selects its returns by the key of the reason. It read
+  every return and joined each with the one reason that is asked for, which was the first
+  130 ms of a call; a return has its reason in few different values, so the selective scan
+  looks each of them up once and reads the other columns for one return in sixty. 0.64 s to
+  0.59 s.
 - `store_item_averages_by_shopper` answers from the items with the first ids. The query
   returns the first 100 ids of items with their averages, and nearly every id has a sale that
   is asked for, so the function runs the plan for the items whose id is at most a bound (about
