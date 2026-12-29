@@ -27,6 +27,16 @@ const FEWEST_IN_BLOCK: usize = 16;
 /// So many rows that follow each other are read without a block.
 const LONG_STRETCH: usize = 64;
 
+/// No block is read from a page if so many rows follow each other on average.
+const MANY_NEIGHBORS: usize = 32;
+
+/// So many rows are looked at together to find the end of a stretch.
+const FIRST_STEP: usize = 16;
+
+/// The rows that are looked at together become more after so many steps, as most of the later rows
+/// follow each other too then.
+const STEPS_OF_A_LENGTH: usize = 8;
+
 pub proof fn positions_are_apart(positions: Seq<u32>, i: int, j: int)
     requires
         is_ascending(positions),
@@ -54,6 +64,11 @@ pub proof fn rows_are_neighbors(positions: Seq<u32>, i: int, j: int)
         positions_are_apart(positions, i, k);
         positions_are_apart(positions, k, j);
     }
+}
+
+/// Whether `count` rows from the one at `start` on follow each other.
+pub open spec fn are_neighbors(positions: Seq<u32>, start: int, count: int) -> bool {
+    forall|i: int| 0 <= i < count ==> #[trigger] positions[start + i] == positions[start] + i
 }
 
 /// How to read the next of the selected rows.
@@ -126,6 +141,7 @@ pub fn find_next_rows(
 }
 
 /// How many of the next `most` rows from the one at `start` on follow each other.
+#[inline(always)]
 fn count_neighbors(positions: &[u32], start: usize, most: usize) -> (count: usize)
     requires
         is_ascending(positions@),
@@ -133,39 +149,64 @@ fn count_neighbors(positions: &[u32], start: usize, most: usize) -> (count: usiz
         start + most <= positions.len(),
     ensures
         0 < count <= most,
-        forall|i: int|
-            0 <= i < count ==> #[trigger] positions[start + i] == positions[start as int] + i,
+        are_neighbors(positions@, start as int, count as int),
 {
     let first = positions[start];
-    let mut count = 1;
-    let mut more = 1;
-    while count < most && more > 0
+    if most == 1 || positions[start + 1] - first != 1 {
+        return 1;
+    }
+    let mut count = 2;
+    let mut step = FIRST_STEP;
+    while step <= most - count && (positions[start + count + (step - 1)] - first) as usize == count
+        + (step - 1)
         invariant
-            more <= count,
+            0 < step,
             is_ascending(positions@),
             0 < count <= most,
             start + most <= positions.len(),
             first == positions[start as int],
-            forall|i: int|
-                0 <= i < count ==> #[trigger] positions[start + i] == positions[start as int] + i,
-        decreases most - count, more,
+            are_neighbors(positions@, start as int, count as int),
+        decreases most - count,
     {
-        if more > most - count {
-            more = most - count;
+        proof {
+            rows_are_neighbors(positions@, start as int, start + count + step - 1);
         }
+        count += step;
+        if step < count / STEPS_OF_A_LENGTH {
+            step = count / STEPS_OF_A_LENGTH;
+        }
+    }
+    // The first row that does not follow the others is one of the next `step` ones. Whether a row
+    // follows them cannot be predicted, so this always does the same steps, without a branch.
+    let mut rest = if step <= most - count {
+        step - 1
+    } else {
+        most - count
+    };
+    while rest > 0
+        invariant
+            is_ascending(positions@),
+            0 < count,
+            count + rest <= most,
+            start + most <= positions.len(),
+            first == positions[start as int],
+            are_neighbors(positions@, start as int, count as int),
+        decreases rest,
+    {
+        let more = rest - rest / 2;
         let last = count + (more - 1);
         proof {
             positions_are_apart(positions@, start as int, start + last);
-        }
-        if (positions[start + last] - first) as usize == last {
-            proof {
+            if positions[start + last] - first == last {
                 rows_are_neighbors(positions@, start as int, start + last);
             }
-            count += more;
-            more = count;
-        } else {
-            more /= 2;
         }
+        count = if (positions[start + last] - first) as usize == last {
+            count + more
+        } else {
+            count
+        };
+        rest /= 2;
     }
     count
 }
@@ -227,6 +268,21 @@ pub fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (cou
         rest -= half;
     }
     last + 1
+}
+
+/// Whether the rows at `positions` are in stretches of at least `MANY_NEIGHBORS` rows that follow
+/// each other, on average. There is at most one more stretch than there are rows left out.
+fn have_long_stretches(positions: &[u32]) -> bool
+    requires
+        0 < positions.len(),
+        is_ascending(positions@),
+{
+    let last = positions.len() - 1;
+    proof {
+        positions_are_apart(positions@, 0, last as int);
+    }
+    let left_out = (positions[last] - positions[0]) as usize - last;
+    left_out < positions.len() / MANY_NEIGHBORS
 }
 
 /// The selected rows of a row group, and the first row that a page of it has.
@@ -340,14 +396,16 @@ pub fn write_selected_rows<W: ColumnWriter>(
     let ghost page = *open;
     let ghost before = *writer;
     let row_count = open.count_rows();
-    let fewest_in_block = if open.is_fast_in_blocks() {
-        1
-    } else {
-        FEWEST_IN_BLOCK
-    };
     let row = (rows.positions[start] - rows.page_start) as usize;
     let count = count_in_block(rows.positions, start, row_count - row);
     let picked = slice_subrange(rows.positions, start, start + count);
+    let fewest_in_block = if open.is_fast_in_blocks() {
+        1
+    } else if open.is_fast_in_stretches() && have_long_stretches(picked) {
+        usize::MAX
+    } else {
+        FEWEST_IN_BLOCK
+    };
     if writer.can_pick_rows(open, picked) {
         go_to_row(open, row)?;
         let ghost first = *open;
