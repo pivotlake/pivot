@@ -5,6 +5,9 @@
 //! own. What it stores apart, and what is left in the binary encoding of `variant_encoding`, is
 //! what `DecodeRange::stored_variant` returns. The promise is that the values of the table are what
 //! `variant_in_row` puts together from there.
+//!
+//! A file is broken if the binary encoding of an object also has a field that is stored apart. Some
+//! readers of pivot fail then, and others take one of the two. Pivot's scan does not check that.
 
 #[cfg(verus_only)]
 use crate::scan::page_encoding::level_in_page;
