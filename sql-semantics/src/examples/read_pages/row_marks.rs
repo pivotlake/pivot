@@ -113,6 +113,29 @@ impl RowMarks {
         self.row_count += count;
     }
 
+    /// Adds `count` rows that have a value.
+    pub fn append_with_values(&mut self, count: usize)
+        requires
+            old(self).is_valid(),
+            old(self).row_count() + count <= old(self).capacity(),
+        ensures
+            final(self).is_valid(),
+            final(self).capacity() == old(self).capacity(),
+            final(self).max_level() == old(self).max_level(),
+            final(self).row_count() == old(self).row_count() + count,
+            forall|row: int|
+                0 <= row < old(self).row_count() ==> #[trigger] final(self).has_value(row) == old(
+                    self,
+                ).has_value(row),
+            forall|i: int|
+                0 <= i < count ==> #[trigger] final(self).has_value(old(self).row_count() + i),
+    {
+        if !self.marks.is_empty() {
+            self.marks.append_run(true, count);
+        }
+        self.row_count += count;
+    }
+
     /// Adds the rows of `page` at `picked`, where the first of them is at `first`.
     pub fn append_picked(&mut self, page: &OpenPage, first: usize, picked: &[u32])
         requires

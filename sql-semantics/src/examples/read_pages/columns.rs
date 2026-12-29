@@ -131,6 +131,48 @@ pub trait ColumnWriter {
             },
     ;
 
+    /// Whether `pick_rows` can find the rows of `page`.
+    fn can_pick_rows(&self, page: &OpenPage) -> bool
+        requires
+            self.is_valid(),
+    ;
+
+    /// Writes the rows of `page` that are at `picked` in the row group, without reading those
+    /// between them. The next row is the first of these. Fails if `can_pick_rows` is false.
+    fn pick_rows(&mut self, page: &mut OpenPage, picked: &[u32]) -> (result: Result<(), UnaryError>)
+        requires
+            old(self).is_valid(),
+            old(page).is_valid(),
+            old(self).can_write(*old(page)),
+            0 < picked.len(),
+            is_ascending(picked@),
+            old(page).done() + (picked[picked.len() - 1] - picked[0]) < old(
+                page,
+            ).page().row_count(),
+            old(self).row_count() + picked.len() <= old(self).capacity(),
+        ensures
+            result is Ok ==> {
+                &&& is_past_picked_rows(*final(page), *old(page), picked@)
+                &&& final(self).is_valid()
+                &&& final(self).row_count() == old(self).row_count() + picked.len()
+                &&& final(self).capacity() == old(self).capacity()
+                &&& final(self).column_type() == old(self).column_type()
+                &&& forall|other: OpenPage| #[trigger]
+                    old(self).can_write(other) ==> final(self).can_write(other)
+                &&& forall|i: int, value: Option<Value>|
+                    0 <= i < old(self).row_count() && old(self).has_row(i, value)
+                        ==> #[trigger] final(self).has_row(i, value)
+                &&& forall|i: int|
+                    0 <= i < picked.len() ==> final(self).has_row(
+                        old(self).row_count() + i,
+                        old(page).value(
+                            old(self).column_type(),
+                            old(page).done() + (#[trigger] picked[i] - picked[0]),
+                        ),
+                    )
+            },
+    ;
+
     /// Memory that holds the values of a block while some of them are picked.
     type Block;
 
@@ -158,10 +200,7 @@ pub trait ColumnWriter {
             old(self).row_count() + picked.len() <= old(self).capacity(),
         ensures
             result is Ok ==> {
-                &&& final(page).is_valid()
-                &&& final(page).has_same_page(*old(page))
-                &&& final(page).done() == old(page).done() + (picked[picked.len() - 1] - picked[0])
-                    + 1
+                &&& is_past_picked_rows(*final(page), *old(page), picked@)
                 &&& final(self).is_valid()
                 &&& final(self).row_count() == old(self).row_count() + picked.len()
                 &&& final(self).capacity() == old(self).capacity()
@@ -181,6 +220,41 @@ pub trait ColumnWriter {
                     )
             },
     ;
+}
+
+/// Whether `page` went past the last of the rows at `picked`. It was at the first one before.
+pub open spec fn is_past_picked_rows(page: OpenPage, before: OpenPage, picked: Seq<u32>) -> bool {
+    &&& page.is_valid()
+    &&& page.has_same_page(before)
+    &&& page.done() == before.done() + (picked[picked.len() - 1] - picked[0]) + 1
+}
+
+/// Whether `writer` got the rows of `page` that are at `picked`, after what it had `before`. The
+/// page was at the first one.
+pub open spec fn has_picked_rows<W: ColumnWriter>(
+    writer: W,
+    before: W,
+    page: OpenPage,
+    picked: Seq<u32>,
+) -> bool {
+    &&& writer.is_valid()
+    &&& writer.row_count() == before.row_count() + picked.len()
+    &&& writer.capacity() == before.capacity()
+    &&& writer.column_type() == before.column_type()
+    &&& forall|other: OpenPage| #[trigger] before.can_write(other) ==> writer.can_write(other)
+    &&& forall|i: int, value: Option<Value>|
+        0 <= i < before.row_count() && before.has_row(i, value) ==> #[trigger] writer.has_row(
+            i,
+            value,
+        )
+    &&& forall|i: int|
+        0 <= i < picked.len() ==> writer.has_row(
+            before.row_count() + i,
+            page.value(
+                before.column_type(),
+                page.done() + (#[trigger] picked[i] - picked[0]),
+            ),
+        )
 }
 
 /// The page of a column that was read last. The next range often has the rows after those.
