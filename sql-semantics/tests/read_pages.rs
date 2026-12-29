@@ -255,17 +255,20 @@ fn set_encoding(
         })
 }
 
+/// Integers have differences, booleans have runs, and texts follow the lengths of all of them.
+fn store_differences_and_runs(properties: WriterPropertiesBuilder) -> WriterPropertiesBuilder {
+    let properties = properties.set_dictionary_enabled(false);
+    let properties = set_encoding(properties, [1], Encoding::RLE);
+    let integers = (2..=9).chain(12..=16);
+    let properties = set_encoding(properties, integers, Encoding::DELTA_BINARY_PACKED);
+    set_encoding(properties, [19], Encoding::DELTA_LENGTH_BYTE_ARRAY)
+}
+
 #[test]
 fn reads_pages_with_differences_and_runs() {
     for value_count in [1, 300, 20_000] {
         for has_nulls in [false, true] {
-            assert_reads_columns(value_count, has_nulls, |properties| {
-                let properties = properties.set_dictionary_enabled(false);
-                let properties = set_encoding(properties, [1], Encoding::RLE);
-                let integers = (2..=9).chain(12..=16);
-                let properties = set_encoding(properties, integers, Encoding::DELTA_BINARY_PACKED);
-                set_encoding(properties, [19], Encoding::DELTA_LENGTH_BYTE_ARRAY)
-            });
+            assert_reads_columns(value_count, has_nulls, store_differences_and_runs);
         }
     }
 }
@@ -371,6 +374,45 @@ fn reads_the_selected_rows() {
     assert_same_columns(&in_range.unwrap(), &expected);
     let expected = take_record_batch(&scanned, &UInt32Array::from(every_seventh)).unwrap();
     assert_same_columns(&at_indices.unwrap(), &expected);
+}
+
+/// Some rows are close to each other, some are in long stretches, and some are far from others.
+fn is_selected(row: u32) -> bool {
+    match row / 4_000 % 4 {
+        0 => row * 7 % 10 < 4,
+        1 => row % 600 < 250,
+        2 => row % 977 == 5,
+        _ => row % 90 != 7,
+    }
+}
+
+#[test]
+fn reads_selected_rows_of_every_encoding() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let selected = Vec::from_iter((0..ROW_COUNT as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let selected = UInt32Array::from(selected);
+    let ways_to_store: [fn(WriterPropertiesBuilder) -> WriterPropertiesBuilder; 3] = [
+        |properties| properties,
+        |properties| properties.set_dictionary_enabled(false),
+        store_differences_and_runs,
+    ];
+
+    for has_nulls in [false, true] {
+        for store in ways_to_store {
+            let (rows, types) = create_columns(300, has_nulls);
+            let (_directory, table) = write_table_with(&dispatch, &rows, store);
+            let columns = Projection::columns(0..types.len());
+            let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+
+            let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+
+            let expected = take_record_batch(&scanned, &selected).unwrap();
+            assert_same_columns(&read.unwrap(), &expected);
+        }
+    }
+
+    dispatch.exit();
 }
 
 /// The columns are not in the order that they have in the table, and one is there twice.

@@ -2,6 +2,10 @@
 
 use super::open_page::OpenPage;
 #[cfg(verus_only)]
+use super::picked_rows::BLOCK_LEN;
+#[cfg(verus_only)]
+use crate::facts::row_bags::is_ascending;
+#[cfg(verus_only)]
 use crate::pipeline::new_column::{MAX_NEW_ROWS, has_mark};
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
@@ -107,6 +111,46 @@ impl RowMarks {
         }
         page.append_marks(first, count, &mut self.marks);
         self.row_count += count;
+    }
+
+    /// Adds the rows of `page` at `picked`, where the first of them is at `first`.
+    pub fn append_picked(&mut self, page: &OpenPage, first: usize, picked: &[u32])
+        requires
+            old(self).is_valid(),
+            old(self).row_count() + picked.len() <= old(self).capacity(),
+            page.is_valid(),
+            page.max_level() == old(self).max_level(),
+            0 < picked.len() <= BLOCK_LEN,
+            is_ascending(picked@),
+            picked[picked.len() - 1] - picked[0] < BLOCK_LEN,
+            first + (picked[picked.len() - 1] - picked[0]) < page.page().row_count(),
+        ensures
+            final(self).is_valid(),
+            final(self).capacity() == old(self).capacity(),
+            final(self).max_level() == old(self).max_level(),
+            final(self).row_count() == old(self).row_count() + picked.len(),
+            forall|row: int|
+                0 <= row < old(self).row_count() ==> #[trigger] final(self).has_value(row) == old(
+                    self,
+                ).has_value(row),
+            forall|i: int|
+                0 <= i < picked.len() ==> #[trigger] final(self).has_value(
+                    old(self).row_count() + i,
+                ) == page.has_value(first + (picked[i] - picked[0])),
+    {
+        let is_empty = self.marks.is_empty();
+        if is_empty && page.have_all_values() {
+            self.row_count += picked.len();
+            return ;
+        }
+        proof {
+            page.all_have_values_without_levels();
+        }
+        if is_empty {
+            self.marks.append_run(true, self.row_count);
+        }
+        page.append_picked_marks(first, picked, &mut self.marks);
+        self.row_count += picked.len();
     }
 
     /// The marks for a new column. There are none if all rows have a value.

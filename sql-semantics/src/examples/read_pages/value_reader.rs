@@ -5,7 +5,11 @@
 use super::held_values::ValueInColumn;
 use super::page_values::{HeldValue, StoredAs, ValuePlace};
 #[cfg(verus_only)]
-use super::page_values::{are_values_of, encoding_of, value_of_page};
+use super::page_values::{are_picked_values_of, are_values_of, encoding_of, value_of_page};
+#[cfg(verus_only)]
+use super::selected_rows::positions_are_apart;
+#[cfg(verus_only)]
+use crate::facts::row_bags::is_ascending;
 use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
@@ -278,6 +282,60 @@ impl ValueReader {
         }
         self.done = done;
         Ok(())
+    }
+
+    /// Reads the values for the rows at `picked`, where the first of them has the next one, and
+    /// leaves out those between them. Returns false if a value can only be found by reading those
+    /// before it. This did nothing then.
+    pub fn read_picked<T: HeldValue>(
+        &mut self,
+        values: &SplitBytes,
+        column_type: &Type,
+        picked: &[u32],
+        places: &mut [T],
+    ) -> (result: Result<bool, UnaryError>)
+        requires
+            old(self).is_in(values.bytes()),
+            T::is_for(*column_type),
+            0 < picked.len() == old(places).len(),
+            is_ascending(picked@),
+        ensures
+            final(places).len() == old(places).len(),
+            final(self).encoding() == old(self).encoding(),
+            final(self).physical_type() == old(self).physical_type(),
+            result == Ok::<bool, UnaryError>(false) ==> *final(self) == *old(self),
+            result matches Ok(was_read) && was_read ==> {
+                &&& final(self).is_in(values.bytes())
+                &&& final(self).done() == old(self).done() + (picked[picked.len() - 1] - picked[0])
+                    + 1
+                &&& forall|buffers: Seq<Seq<u8>>| #[trigger]
+                    are_picked_values_of(
+                        final(places)@,
+                        values.bytes(),
+                        old(self).encoding(),
+                        StoredAs { physical_type: old(self).physical_type(), column_type },
+                        old(self).done() as int,
+                        picked@,
+                        buffers,
+                    )
+            },
+    {
+        proof {
+            positions_are_apart(picked@, 0, picked.len() - 1);
+        }
+        if !matches!(self.kind, ReaderKind::Own(ValuePlace::SameLength)) {
+            return Ok(false);
+        }
+        let count = (picked[picked.len() - 1] - picked[0]) as usize + 1;
+        let Some(done) = self.done.checked_add(count) else {
+            return Err(create_error("a page has less values than rows"));
+        };
+        let stored_as = StoredAs { physical_type: self.physical_type, column_type };
+        let was_read = T::read_picked_values(values, stored_as, self.done, picked, places)?;
+        if was_read {
+            self.done = done;
+        }
+        Ok(was_read)
     }
 
     /// Adds the next `count` values to `booleans`. Fails if there are less, or if they are not

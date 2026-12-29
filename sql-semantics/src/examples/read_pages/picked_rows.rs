@@ -1,0 +1,396 @@
+//! Picks the selected rows out of values or bits that were read for all rows of a block.
+
+#[cfg(verus_only)]
+use super::selected_rows::{positions_are_apart, rows_are_neighbors};
+#[cfg(verus_only)]
+use crate::facts::row_bags::is_ascending;
+#[cfg(verus_only)]
+use crate::pipeline::bitmaps::is_bit_set;
+#[cfg(verus_only)]
+use crate::pipeline::column::is_marked;
+#[cfg(verus_only)]
+use crate::pipeline::ring_memory::SlabValues;
+use dispatch::arrays::BitmapBuilder;
+use vstd::prelude::*;
+use vstd::slice::slice_subrange;
+
+verus! {
+
+/// How many rows a block has at most. Their values should fit in the first cache of the worker.
+pub const BLOCK_LEN: usize = 1024;
+
+/// How many rows are picked at once.
+const GROUP_LEN: usize = 8;
+
+/// Writes the values that `read` has for the rows at `picked`, where its first one is that of the
+/// first row.
+#[inline(never)]
+pub fn pick_from_block<T: Copy>(read: &[T], picked: &[u32], places: &mut [T])
+    requires
+        0 < picked.len() == old(places).len(),
+        is_ascending(picked@),
+        picked[picked.len() - 1] - picked[0] < read.len(),
+    ensures
+        final(places).len() == old(places).len(),
+        forall|i: int|
+            0 <= i < final(places).len() ==> #[trigger] final(places)[i] == read[picked[i]
+                - picked[0]],
+{
+    let get = |row: usize| -> (value: T)
+        requires
+            row < read.len(),
+        ensures
+            value == read[row as int],
+        { unsafe { *read.get_unchecked(row) } };
+    pick_values(get, picked, places);
+    proof {
+        assert forall|i: int| 0 <= i < places.len() implies #[trigger] places[i] == read[picked[i]
+            - picked[0]] by {
+            assert(get.ensures((row_in_block(picked@, i),), places[i]));
+        }
+    }
+}
+
+/// The row at `picked[i]`, counted from the first of them.
+pub open spec fn row_in_block(picked: Seq<u32>, i: int) -> usize {
+    (picked[i] - picked[0]) as usize
+}
+
+/// Writes what `read` returns for each of the rows at `picked`, counted from the first of them.
+#[inline(always)]
+pub fn pick_values<T: Copy, F: Fn(usize) -> T>(read: F, picked: &[u32], places: &mut [T])
+    requires
+        0 < picked.len() == old(places).len(),
+        is_ascending(picked@),
+        forall|row: usize|
+            row <= picked[picked.len() - 1] - picked[0] ==> #[trigger] read.requires((row,)),
+    ensures
+        final(places).len() == old(places).len(),
+        forall|i: int|
+            0 <= i < final(places).len() ==> read.ensures(
+                (row_in_block(picked@, i),),
+                #[trigger] final(places)[i],
+            ),
+{
+    let ghost rows = picked@;
+    let first = picked[0];
+    let len = places.len();
+    let picked = slice_subrange(picked, 0, len);
+    proof {
+        assert(picked@ =~= rows);
+    }
+    let mut done = 0;
+    while len - done >= GROUP_LEN
+        invariant
+            done <= len == places.len() == picked.len(),
+            picked@ == rows,
+            first == rows[0],
+            is_ascending(rows),
+            forall|row: usize| row <= rows[len - 1] - rows[0] ==> #[trigger] read.requires((row,)),
+            forall|i: int|
+                0 <= i < done ==> read.ensures((row_in_block(rows, i),), #[trigger] places[i]),
+        decreases len - done,
+    {
+        proof {
+            positions_are_apart(rows, 0, done as int);
+            positions_are_apart(rows, done as int, done + GROUP_LEN - 1);
+            positions_are_apart(rows, done + GROUP_LEN - 1, len - 1);
+        }
+        let start = (picked[done] - first) as usize;
+        if (picked[done + (GROUP_LEN - 1)] - first) as usize == start + (GROUP_LEN - 1) {
+            proof {
+                rows_are_neighbors(rows, done as int, done + GROUP_LEN - 1);
+            }
+            // The compiler can read all of these at once.
+            for i in 0..GROUP_LEN
+                invariant
+                    done + GROUP_LEN <= len == places.len(),
+                    len == rows.len(),
+                    is_ascending(rows),
+                    start == rows[done as int] - rows[0],
+                    start + (GROUP_LEN - 1) <= rows[len - 1] - rows[0],
+                    forall|k: int|
+                        done <= k < done + GROUP_LEN ==> #[trigger] rows[k] == rows[done as int]
+                            + (k - done),
+                    forall|row: usize|
+                        row <= rows[len - 1] - rows[0] ==> #[trigger] read.requires((row,)),
+                    forall|i: int|
+                        0 <= i < done ==> read.ensures(
+                            (row_in_block(rows, i),),
+                            #[trigger] places[i],
+                        ),
+                    forall|k: int|
+                        done <= k < done + i ==> read.ensures(
+                            (row_in_block(rows, k),),
+                            #[trigger] places[k],
+                        ),
+            {
+                proof {
+                    assert(rows[done + i] == rows[done as int] + i);
+                    assert(row_in_block(rows, done + i) == start + i);
+                }
+                places[done + i] = read(start + i);
+            }
+        } else {
+            for i in 0..GROUP_LEN
+                invariant
+                    done + GROUP_LEN <= len == places.len(),
+                    len == rows.len(),
+                    picked@ == rows,
+                    first == rows[0],
+                    is_ascending(rows),
+                    forall|row: usize|
+                        row <= rows[len - 1] - rows[0] ==> #[trigger] read.requires((row,)),
+                    forall|i: int|
+                        0 <= i < done ==> read.ensures(
+                            (row_in_block(rows, i),),
+                            #[trigger] places[i],
+                        ),
+                    forall|k: int|
+                        done <= k < done + i ==> read.ensures(
+                            (row_in_block(rows, k),),
+                            #[trigger] places[k],
+                        ),
+            {
+                proof {
+                    positions_are_apart(rows, 0, done + i);
+                    positions_are_apart(rows, done + i, len - 1);
+                }
+                places[done + i] = read((picked[done + i] - first) as usize);
+            }
+        }
+        done += GROUP_LEN;
+    }
+    while done < len
+        invariant
+            done <= len == places.len() == picked.len(),
+            picked@ == rows,
+            first == rows[0],
+            is_ascending(rows),
+            forall|row: usize| row <= rows[len - 1] - rows[0] ==> #[trigger] read.requires((row,)),
+            forall|i: int|
+                0 <= i < done ==> read.ensures((row_in_block(rows, i),), #[trigger] places[i]),
+        decreases len - done,
+    {
+        proof {
+            positions_are_apart(rows, 0, done as int);
+            positions_are_apart(rows, done as int, len - 1);
+        }
+        places[done] = read((picked[done] - first) as usize);
+        done += 1;
+    }
+}
+
+/// Adds the bits that `bytes` have for the rows at `picked`, where that of the first one is at
+/// `first_bit`.
+#[inline(never)]
+pub fn append_picked_bits(
+    bits: &mut BitmapBuilder,
+    bytes: &[u8],
+    first_bit: usize,
+    picked: &[u32],
+)
+    requires
+        0 < picked.len() <= BLOCK_LEN,
+        is_ascending(picked@),
+        first_bit + (picked[picked.len() - 1] - picked[0]) < 8 * bytes.len(),
+        first_bit + BLOCK_LEN <= usize::MAX,
+        picked[picked.len() - 1] - picked[0] < BLOCK_LEN,
+        old(bits).values().len() + picked.len() <= old(bits).capacity(),
+    ensures
+        final(bits).capacity() == old(bits).capacity(),
+        final(bits).values() == old(bits).values() + Seq::new(
+            picked.len() as nat,
+            |i: int| is_bit_set(bytes@, first_bit + (picked[i] - picked[0])),
+        ),
+{
+    let ghost rows = picked@;
+    let ghost expected = bits.values() + Seq::new(
+        picked.len() as nat,
+        |i: int| is_bit_set(bytes@, first_bit + (rows[i] - rows[0])),
+    );
+    let first = picked[0];
+    let len = picked.len();
+    let mut packed = [0u8;BLOCK_LEN / 8];
+    let mut done = 0;
+    while done < len
+        invariant
+            len == picked.len() <= BLOCK_LEN,
+            done <= len,
+            done % 8 == 0 || done == len,
+            picked@ == rows,
+            first == rows[0],
+            is_ascending(rows),
+            rows[len - 1] - rows[0] < BLOCK_LEN,
+            first_bit + (rows[len - 1] - rows[0]) < 8 * bytes.len(),
+            first_bit + BLOCK_LEN <= usize::MAX,
+            forall|i: int|
+                0 <= i < done ==> #[trigger] is_bit_set(packed@, i) == is_bit_set(
+                    bytes@,
+                    first_bit + (rows[i] - rows[0]),
+                ),
+        decreases len - done,
+    {
+        let count = if len - done < GROUP_LEN {
+            len - done
+        } else {
+            GROUP_LEN
+        };
+        let last = done + (count - 1);
+        proof {
+            positions_are_apart(rows, 0, done as int);
+            positions_are_apart(rows, done as int, last as int);
+            positions_are_apart(rows, last as int, len - 1);
+        }
+        let start = (picked[done] - first) as usize;
+        let ghost before = packed@;
+        let byte = if count == GROUP_LEN && (picked[last] - first) as usize == start + (GROUP_LEN
+            - 1) {
+            proof {
+                rows_are_neighbors(rows, done as int, last as int);
+            }
+            read_eight_bits(bytes, first_bit + start)
+        } else {
+            pick_bits(bytes, first_bit, first, slice_subrange(picked, done, done + count))
+        };
+        packed[done / 8] = byte;
+        proof {
+            assert forall|i: int| 0 <= i < done + count implies #[trigger] is_bit_set(packed@, i)
+                == is_bit_set(bytes@, first_bit + (rows[i] - rows[0])) by {
+                if i < done {
+                    assert(is_bit_set(before, i) == is_bit_set(packed@, i));
+                } else {
+                    assert(packed@[i / 8] == byte);
+                    assert(i % 8 == i - done);
+                    assert(is_marked(byte, i - done) == is_bit_set(
+                        bytes@,
+                        first_bit + (rows[done + (i - done)] - rows[0]),
+                    ));
+                }
+            }
+        }
+        done += count;
+    }
+    bits.append_bits(&packed, 0, len);
+    proof {
+        assert(bits.values() =~= expected);
+    }
+}
+
+/// The eight bits from the one at `bit` on.
+#[inline(always)]
+fn read_eight_bits(bytes: &[u8], bit: usize) -> (bits: u8)
+    requires
+        bit + 7 < 8 * bytes.len(),
+        bit + 7 <= usize::MAX,
+    ensures
+        forall|i: int| 0 <= i < 8 ==> #[trigger] is_marked(bits, i) == is_bit_set(bytes@, bit + i),
+{
+    let (low, high) = (bytes[bit / 8], bytes[(bit + 7) / 8]);
+    let left_out = (bit % 8) as u16;
+    let both = low as u16 | (high as u16) << 8;
+    let bits = (both >> left_out) as u8;
+    proof {
+        assert forall|i: int| 0 <= i < 8 implies #[trigger] is_marked(bits, i) == is_bit_set(
+            bytes@,
+            bit + i,
+        ) by {
+            let i = i as u16;
+            assert(left_out + i < 8 ==> ((((low as u16 | (high as u16) << 8) >> left_out) as u8)
+                >> (i as u8)) & 1 == (low >> ((left_out + i) as u8)) & 1) by (bit_vector)
+                requires
+                    left_out < 8,
+                    i < 8,
+            ;
+            assert(left_out + i >= 8 ==> ((((low as u16 | (high as u16) << 8) >> left_out) as u8)
+                >> (i as u8)) & 1 == (high >> ((left_out + i - 8) as u8)) & 1) by (bit_vector)
+                requires
+                    left_out < 8,
+                    i < 8,
+            ;
+            if left_out + i < 8 {
+                assert((bit + i) / 8 == bit / 8 && (bit + i) % 8 == left_out + i);
+            } else {
+                assert((bit + i) / 8 == (bit + 7) / 8 && (bit + i) % 8 == left_out + i - 8);
+            }
+        }
+    }
+    bits
+}
+
+/// The bits of up to eight rows, where that of the row at `first` is at `first_bit`.
+#[inline(always)]
+fn pick_bits(bytes: &[u8], first_bit: usize, first: u32, picked: &[u32]) -> (bits: u8)
+    requires
+        picked.len() <= 8,
+        forall|i: int|
+            0 <= i < picked.len() ==> {
+                &&& first <= #[trigger] picked[i]
+                &&& first_bit + (picked[i] - first) < 8 * bytes.len()
+                &&& first_bit + (picked[i] - first) <= usize::MAX
+            },
+    ensures
+        forall|i: int|
+            0 <= i < picked.len() ==> #[trigger] is_marked(bits, i) == is_bit_set(
+                bytes@,
+                first_bit + (picked[i] - first),
+            ),
+{
+    let mut bits = 0u8;
+    proof {
+        assert forall|other: int| 0 <= other < 8 implies !#[trigger] is_marked(0, other) by {
+            let other = other as u8;
+            assert((0u8 >> other) & 1 == 0) by (bit_vector);
+        }
+    }
+    for i in 0..picked.len()
+        invariant
+            picked.len() <= 8,
+            forall|i: int|
+                0 <= i < picked.len() ==> {
+                    &&& first <= #[trigger] picked[i]
+                    &&& first_bit + (picked[i] - first) < 8 * bytes.len()
+                    &&& first_bit + (picked[i] - first) <= usize::MAX
+                },
+            forall|other: int|
+                0 <= other < 8 ==> #[trigger] is_marked(bits, other) == (other < i && is_bit_set(
+                    bytes@,
+                    first_bit + (picked[other] - first),
+                )),
+    {
+        let bit = first_bit + (picked[i] - first) as usize;
+        let next = (bytes[bit / 8] >> (bit % 8) as u8) & 1;
+        let ghost before = bits;
+        bits |= next << (i as u8);
+        proof {
+            assert(next <= 1) by {
+                let byte = bytes[bit as int / 8];
+                let place = (bit % 8) as u8;
+                assert((byte >> place) & 1 <= 1) by (bit_vector);
+            }
+            assert forall|other: int| 0 <= other < 8 implies #[trigger] is_marked(bits, other) == (
+            other < i + 1 && is_bit_set(bytes@, first_bit + (picked[other] - first))) by {
+                assert(is_marked(before, other) == (other < i && is_bit_set(
+                    bytes@,
+                    first_bit + (picked[other] - first),
+                )));
+                let (own, other) = (i as u8, other as u8);
+                assert(((before | next << own) >> other) & 1 == if other == own {
+                    (before >> other) & 1 | next
+                } else {
+                    (before >> other) & 1
+                }) by (bit_vector)
+                    requires
+                        next <= 1,
+                        own < 8,
+                        other < 8,
+                ;
+                assert(0u8 | next == next) by (bit_vector);
+                assert((before >> other) & 1 <= 1) by (bit_vector);
+            }
+        }
+    }
+    bits
+}
+
+} // verus!

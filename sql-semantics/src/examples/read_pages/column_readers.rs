@@ -127,6 +127,7 @@ impl<T: HeldValue> ColumnReader<T> {
         requires
             old(self).is_valid(*column_type),
             0 < rows.len() <= MAX_NEW_ROWS,
+            rows.are_in_order(),
         ensures
             result matches Ok(values) ==> {
                 &&& final(self).is_valid(*column_type)
@@ -208,6 +209,7 @@ fn read_booleans(
     requires
         old(page).is_valid(None),
         0 < rows.len() <= MAX_NEW_ROWS,
+        rows.are_in_order(),
     ensures
         result matches Ok(values) ==> {
             &&& final(page).is_valid(None)
@@ -326,6 +328,7 @@ impl TypedReader {
         requires
             old(self).is_valid(*column_type),
             0 < rows.len() <= MAX_NEW_ROWS,
+            rows.are_in_order(),
         ensures
             result matches Ok(values) ==> {
                 &&& final(self).is_valid(*column_type)
@@ -379,6 +382,7 @@ impl KeptColumn {
         requires
             old(self).is_valid(),
             0 < rows.len() <= MAX_NEW_ROWS,
+            rows.are_in_order(),
         ensures
             result matches Ok(values) ==> {
                 &&& final(self).is_valid()

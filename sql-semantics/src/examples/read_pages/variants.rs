@@ -166,6 +166,7 @@ impl<'a> VariantToRead<'a> {
     >)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             old(kept).is_valid(),
         ensures
             result matches Ok(values) ==> {
@@ -217,6 +218,7 @@ impl<'a> VariantToRead<'a> {
     ) -> (result: Result<Option<TypedColumn<'b>>, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             start <= self.stored.path@.len(),
             old(kept).is_valid(),
         ensures
@@ -249,6 +251,7 @@ impl<'a> VariantToRead<'a> {
     ) -> (result: Result<Option<ArrayRef>, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             old(kept).is_valid(),
         ensures
             result matches Ok(values) ==> {
@@ -437,6 +440,7 @@ impl<'a> VariantToRead<'a> {
     ) -> (result: Result<FoundValues, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             self.has_columns(*columns),
         ensures
             result matches Ok(found) ==> self.are_found(columns.typed, found),
@@ -599,6 +603,7 @@ impl<'a> VariantToRead<'a> {
     ) -> (result: Result<ArrayRef, UnaryError>)
         requires
             0 < self.rows.len() <= MAX_NEW_ROWS,
+            self.rows.are_in_order(),
             self.are_found(Some(*typed), found),
             typed.values.values().len() == self.rows.len(),
             typed.is_valid(),

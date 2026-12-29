@@ -4,6 +4,7 @@ use super::column_readers::{DecoderMemory, KeptColumn};
 use super::columns::RowsToRead;
 #[cfg(verus_only)]
 use super::columns::has_stored_values;
+use super::selected_rows::have_row_order;
 use super::variants::{KeptVariant, VariantToRead};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
@@ -94,9 +95,13 @@ pub fn read_rows(
             };
             RowsToRead::From { first_row, count }
         },
-        RowSelection::Indices(positions) => RowsToRead::At(
-            slice_subrange(positions, first_row, first_row + count),
-        ),
+        RowSelection::Indices(positions) => {
+            let positions = slice_subrange(positions, first_row, first_row + count);
+            if !have_row_order(positions) {
+                return Err(create_error("the rows to read are not in order"));
+            }
+            RowsToRead::At(positions)
+        },
     };
     let ghost request = range.request();
     proof {
@@ -109,6 +114,7 @@ pub fn read_rows(
             types_of(*range) == column_types@,
             0 < count <= MAX_NEW_ROWS,
             rows.len() == count,
+            rows.are_in_order(),
             kept.len() == column_types.len() == old(kept).len(),
             are_all_valid(kept@),
             forall|i: int|
@@ -160,6 +166,7 @@ fn read_column(
         column < types_of(*range).len(),
         *column_type == types_of(*range)[column as int],
         0 < rows.len() <= MAX_NEW_ROWS,
+        rows.are_in_order(),
         forall|i: int|
             0 <= i < rows.len() ==> 0 <= #[trigger] rows.position(i)
                 < range.request().row_group_rows().len(),
