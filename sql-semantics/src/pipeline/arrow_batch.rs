@@ -14,12 +14,12 @@ use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
-use dispatch::arrays::take;
 use dispatch::arrays::variant::unify_variant_layouts;
+use dispatch::arrays::{BitmapBuilder, take};
 use dispatch::{UnaryError, VariantExtract};
 use parquet_variant::VariantPathElement;
 use parquet_variant_compute::{VariantArray, cast_to_variant};
-use planner::expression::extract_variant_path;
+use planner::expression::{extract_variant_path, read_struct_field};
 use planner::types::{Type, physical_arrow_type};
 use std::slice;
 use std::sync::Arc;
@@ -167,18 +167,81 @@ pub(crate) fn create_typed_variants(
     if typed_values.data_type().is_nested() {
         return Err(create_error("a variant cannot have a value of this type"));
     }
-    let row_count = metadata.len();
-    let has_value = |column: &ArrayRef| match column.nulls() {
-        Some(nulls) => nulls.inner().clone(),
-        None => BooleanBuffer::new_set(row_count),
-    };
-    let mut is_there = has_value(&typed_values);
     if let Some(values) = &values {
-        let has_other = has_value(values);
-        if (&is_there & &has_other).count_set_bits() > 0 {
+        let has_both = &find_values(&typed_values) & &find_values(values);
+        if has_both.count_set_bits() > 0 {
             return Err(create_error("a variant has two values"));
         }
-        is_there = &is_there | &has_other;
+    }
+    join_variant_parts(metadata, values, typed_values)
+}
+
+/// A bit for each row, which is set if the row is not NULL.
+fn find_values(column: &ArrayRef) -> BooleanBuffer {
+    match column.nulls() {
+        Some(nulls) => nulls.inner().clone(),
+        None => BooleanBuffer::new_set(column.len()),
+    }
+}
+
+pub(crate) fn create_object_variants(
+    metadata: ArrayRef,
+    others: Option<ArrayRef>,
+    names: &[&str],
+    fields: &[ArrayRef],
+    are_objects: BitmapBuilder,
+) -> Result<ArrayRef, UnaryError> {
+    if (1..names.len()).any(|field| names[..field].contains(&names[field])) {
+        return Err(create_error("two fields have the same name"));
+    }
+    let row_count = are_objects.len();
+    let mut are_objects = BooleanBuffer::new(are_objects.into_buffer(), 0, row_count);
+    if let Some(others) = &others {
+        are_objects = &are_objects | &find_encoded_objects(others, &are_objects);
+    }
+    let own_metadata = metadata.to_data();
+    let columns = names.iter().zip(fields).map(|(name, variants)| {
+        let parts = variants.as_struct();
+        // The bytes of all fields are read with the metadata of the object.
+        if !parts.column(0).to_data().ptr_eq(&own_metadata) {
+            return Err(create_error("a field has other metadata than its object"));
+        }
+        let columns = (1..parts.num_columns()).map(|part| read_struct_field(variants, part));
+        let parts = StructArray::new(parts.fields()[1..].into(), columns.collect(), None);
+        let field = Field::new(*name, parts.data_type().clone(), false);
+        Ok((field, Arc::new(parts) as ArrayRef))
+    });
+    let columns = columns.collect::<Result<Vec<_>, _>>()?;
+    let (fields, columns): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    let nulls = Some(NullBuffer::new(are_objects));
+    let objects = StructArray::try_new_with_length(fields.into(), columns, nulls, row_count)
+        .map_err(|error| UnaryError::Operator(error.into()))?;
+    join_variant_parts(metadata, others, Arc::new(objects))
+}
+
+/// Finds the objects among the variants in the binary encoding, without looking at those of
+/// `except`. The lower two bits of the first byte say that a variant is an object. If the columns
+/// of its fields were NULL in such a row, some operators would not join the two parts.
+fn find_encoded_objects(encoded: &ArrayRef, except: &BooleanBuffer) -> BooleanBuffer {
+    let to_check = &find_values(encoded) & &!except;
+    if to_check.count_set_bits() == 0 {
+        return to_check;
+    }
+    let encoded = encoded.as_binary_view();
+    BooleanBuffer::collect_bool(encoded.len(), |row| {
+        to_check.value(row) && encoded.value(row).first().is_some_and(|byte| byte & 3 == 2)
+    })
+}
+
+/// Variants that are NULL where they have no metadata, or neither `values` nor `typed_values`.
+fn join_variant_parts(
+    metadata: ArrayRef,
+    values: Option<ArrayRef>,
+    typed_values: ArrayRef,
+) -> Result<ArrayRef, UnaryError> {
+    let mut is_there = find_values(&typed_values);
+    if let Some(values) = &values {
+        is_there = &is_there | &find_values(values);
     }
     let nulls = NullBuffer::union(metadata.nulls(), Some(&NullBuffer::new(is_there)));
 

@@ -123,8 +123,8 @@ pub open spec fn encoded_names_of(fields: Seq<StoredField<'_>>) -> Seq<Seq<u8>> 
     fields.map_values(|field: StoredField<'_>| field.name.spec_bytes())
 }
 
-/// The fields of an object that is stored in two ways: `others` in the binary encoding, and `fields`
-/// apart from it. A field with one of the `stored_names` is not looked for in `others`.
+/// The fields of an object that is stored in two ways: `others` in the binary encoding, and
+/// `fields` apart from it. A field with one of the `stored_names` is not looked for in `others`.
 pub open spec fn join_fields(
     others: IMap<Seq<u8>, VariantValue>,
     fields: IMap<Seq<u8>, VariantValue>,
@@ -142,6 +142,25 @@ pub open spec fn join_fields(
                 others[name]
             },
     )
+}
+
+/// What a row has in total if it has `encoded` in the binary encoding, and the `fields` of an
+/// object that are stored apart from it under the `stored_names`. `is_object` says whether there is
+/// such an object at all, even if none of these fields has a value.
+pub open spec fn join_object(
+    encoded: FoundVariant,
+    fields: IMap<Seq<u8>, VariantValue>,
+    stored_names: Seq<Seq<u8>>,
+    is_object: bool,
+) -> FoundVariant {
+    match encoded {
+        FoundVariant::Found(VariantValue::Object(others)) => FoundVariant::Found(
+            VariantValue::Object(join_fields(others, fields, stored_names)),
+        ),
+        FoundVariant::Unknown => FoundVariant::Unknown,
+        _ if is_object => FoundVariant::Found(VariantValue::Object(fields)),
+        _ => encoded,
+    }
 }
 
 /// The fields that have a value in the row, or `None` if the definitions do not say.
@@ -196,20 +215,18 @@ pub open spec fn variant_in_node(
             position,
         ) {
             Some(fields) => {
-                let is_there = match object.presence {
+                let is_object = match object.presence {
                     Some(presence) => has_object(presence, position),
                     None => Some(exists|name: Seq<u8>| fields.dom().contains(name)),
                 };
-                match (encoded, is_there) {
-                    (FoundVariant::Found(VariantValue::Object(others)), _) => FoundVariant::Found(
-                        VariantValue::Object(
-                            join_fields(others, fields, encoded_names_of(object.fields@)),
-                        ),
+                match is_object {
+                    Some(is_object) => join_object(
+                        encoded,
+                        fields,
+                        encoded_names_of(object.fields@),
+                        is_object,
                     ),
-                    (FoundVariant::Unknown, _) => FoundVariant::Unknown,
-                    (_, Some(true)) => FoundVariant::Found(VariantValue::Object(fields)),
-                    (_, Some(false)) => encoded,
-                    (_, None) => FoundVariant::Unknown,
+                    None => FoundVariant::Unknown,
                 }
             },
             None => FoundVariant::Unknown,

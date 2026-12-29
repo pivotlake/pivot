@@ -26,7 +26,7 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::joined_buffers::join_buffers;
-use crate::scan::decoding::marks::read_marks;
+use crate::scan::decoding::marks::{MarkedLevels, read_marks};
 #[cfg(verus_only)]
 use crate::scan::decoding::marks::{marks_count_values, values_of_two_parts, zero_has_no_marks};
 use crate::scan::decoding::one_bit_levels::read_one_bit_marks;
@@ -759,7 +759,7 @@ pub fn open_bytes(
 }
 
 /// Splits a page into its levels and its values. Fails if it ends before the values start.
-fn split_levels(page: &SplitBytes, max_level: u16) -> (result: Result<
+pub fn split_levels(page: &SplitBytes, max_level: u16) -> (result: Result<
     (Bytes, SplitBytes),
     UnaryError,
 >)
@@ -888,7 +888,8 @@ fn mark_values(
             zero_has_no_marks(bit % 8);
         }
     }
-    read_marks(&mut reader, level_bytes, max_level as u32, marks, 0, row_count)?;
+    let marked = MarkedLevels::Only(max_level as u32);
+    read_marks(&mut reader, level_bytes, marked, marks, 0, row_count)?;
     let ghost marked = marks@;
     proof {
         assert(column.values() =~= marked);
