@@ -532,13 +532,14 @@ fn skip_texts_in_buffer(
             return (i, next);
         }
         let len = read_u32(bytes, next) as usize;
-        if bytes.len() - next - 4 < len {
+        let start = next + 4;
+        if bytes.len() - start < len {
             return (i, next);
         }
         proof {
             has_text_of_part(all@, bytes@, part_start@, next as int, (first@ + i) as nat);
         }
-        next += 4 + len;
+        next = start + len;
     }
     (most, next)
 }
