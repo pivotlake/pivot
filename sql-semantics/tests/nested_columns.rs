@@ -119,6 +119,29 @@ fn finds_the_rows_that_are_null() {
 }
 
 #[test]
+fn marks_the_rows_that_are_not_null() {
+    let numbers = (0..500).map(|row| (row % 3 == 0).then_some(row));
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter(numbers));
+    let without_nulls: ArrayRef = Arc::new(Int64Array::from_iter_values(0..500));
+    for (first, count) in [(0, 500), (0, 64), (5, 200), (131, 1), (17, 0)] {
+        // Some bits are set before, and some are after the last row.
+        let mut marks = vec![0b1000_0001; count / 8 + 2];
+        let mut marks_of_all = marks.clone();
+
+        NullRows::new(&numbers.slice(first, count)).mark_values(&mut marks);
+        NullRows::new(&without_nulls.slice(first, count)).mark_values(&mut marks_of_all);
+
+        for bit in 0..8 * marks.len() {
+            let is_set = |marks: &[u8]| marks[bit / 8] >> (bit % 8) & 1 == 1;
+            let was_set = bit % 8 == 0 || bit % 8 == 7;
+            let has_value = bit < count && (first + bit) % 3 == 0;
+            assert_eq!(is_set(&marks), was_set || has_value, "bit {bit}");
+            assert_eq!(is_set(&marks_of_all), was_set || bit < count, "bit {bit}");
+        }
+    }
+}
+
+#[test]
 fn sends_a_row_for_every_element_of_its_list() {
     init_test_free_pool(16);
     let mut allocator = SlabAllocator::new(false);
