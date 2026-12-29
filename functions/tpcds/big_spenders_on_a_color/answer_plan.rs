@@ -1,0 +1,1040 @@
+//! The chain that runs in place of the plan: every step of the plan, one after the other. The
+//! scans of the customers, the sales and the returns only send the rows that can be a part of a
+//! row of the last join: the customers who live where a store of the market is, their sales in
+//! these stores, and the returns of those.
+
+mod column_types;
+mod home_join;
+mod join_then_filter;
+mod joined_pairs;
+mod kit_bound;
+mod kit_call;
+mod kit_compute;
+mod kit_expression;
+mod kit_fail;
+mod kit_filter;
+mod kit_group;
+mod kit_group_keys;
+mod kit_join;
+mod kit_join_kinds;
+mod kit_join_order;
+mod kit_join_ranges;
+mod kit_join_sides;
+mod kit_lost_rows;
+mod kit_order;
+mod kit_pick;
+mod kit_rows;
+mod kit_scalar;
+mod kit_scan;
+mod kit_share;
+mod kit_value;
+mod left_out_rows;
+mod lost_rows_of_both;
+mod page_column_rows;
+mod page_key_chains;
+mod page_key_rows;
+mod page_prune_row_groups;
+mod page_ranges;
+mod page_requested_ranges;
+mod page_select_for_plan;
+mod page_select_requested;
+mod page_select_rows;
+mod plan_parts;
+
+use self::column_types::{
+    address_types, answer_types, create_address_types, create_answer_types,
+    create_customer_sale_types, create_customer_types, create_item_sale_types, create_item_types,
+    create_near_home_types, create_return_types, create_returned_sale_types, create_sale_types,
+    create_spending_types, create_store_sale_types, create_store_types, customer_sale_types,
+    customer_types, item_sale_types, item_types, near_home_types, return_types,
+    returned_sale_types, sale_types, spending_types, store_sale_types, store_types,
+};
+use self::home_join::{
+    address_and_call, columns_without_countries, home_join_is_filtered_later, is_born_elsewhere,
+};
+use self::kit_call::call_function;
+use self::kit_compute::compute_rows;
+use self::kit_expression::{
+    arithmetic, cast, column, compare, constant, expression_views, read_constant,
+};
+use self::kit_fail::fail_plan;
+use self::kit_filter::keep_rows;
+use self::kit_group::{
+    GroupFunction, aggregate_all_rows, group_functions, group_rows, group_types,
+};
+use self::kit_join::{equal_columns, join_on_equal_columns, joined_columns};
+use self::kit_join_kinds::keep_rows_with_match;
+use self::kit_join_order::projected_rows_have_all_columns;
+use self::kit_join_ranges::{compared_columns, join_on_compared_columns};
+use self::kit_join_sides::join_keeping_first;
+use self::kit_order::{sort_keys, sort_rows};
+use self::kit_pick::pick_columns_of;
+use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
+use self::kit_scalar::ExecNumberType;
+use self::kit_scan::scan_rows;
+use self::kit_share::{run_with_source, share_rows};
+use self::kit_value::read_int32_constant;
+use self::left_out_rows::{
+    addresses_near_stores, customers_near_stores, has_zip_of_store, have_widths,
+    returns_of_neighbors, rows_that_matter, rows_that_matter_make_the_same, sales_to_neighbors,
+    store_sales_to_neighbors,
+};
+use self::page_select_for_plan::select_rows_with_keys;
+use self::plan_parts::{
+    JoinedRows, address_columns, all_five_columns, average_of_sums, big_spenders,
+    big_spenders_in_order, bound_of_sums, by_names, customer_columns, customer_store_and_item,
+    has_color, is_above_bound, is_customer_of_sale, is_in_market, is_return_of_sale,
+    is_sale_of_item, is_sale_of_store, item_and_sale, item_columns, names_and_sum,
+    names_color_and_sum, names_only, names_sum_and_bound, names_sum_and_float, return_columns,
+    returned_sales, rows_of_plan, sale_and_customer, sale_and_return, sale_columns,
+    sales_near_home, sales_of_stores, sales_with_customers, sales_with_items, share_of_average,
+    sorted_big_spenders, spending, spending_on_color, store_and_sale, store_columns,
+    store_without_market, stores_of_market, sum_and_count, sum_of_amounts,
+};
+use crate::{
+    accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
+    plan_answers, table_count,
+};
+use arrow_array::RecordBatch;
+use dispatch::{DataFlowDispatcher, OrderBy, RangeCompare, RecordBatchOperatorSpec, UnaryError};
+use parquet_engine::ParquetTable;
+use planner::types::Type;
+use sql_semantics::pipeline::batch::{Batch, pick_columns};
+use sql_semantics::pipeline::chain::{BoxedChain, Chain, worker_count};
+use sql_semantics::query::{is_an_answer, rows_of_tables, table_rows};
+use sql_semantics::scan::parquet_table::Table;
+use sql_semantics::sql::expression::{CompareType, Expression};
+use sql_semantics::sql::function::PivotFunction;
+use sql_semantics::sql::number::ArithmeticOperator;
+use sql_semantics::sql::join::{product, semi_join};
+use sql_semantics::sql::operator::{filter, project, read_columns};
+use sql_semantics::sql::value::{Row, Rows};
+use std::sync::Arc;
+use vstd::prelude::*;
+
+verus! {
+
+/// The plan is the big spenders in their order.
+proof fn plan_is_sorted_big_spenders(
+    tables: Seq<Rows>,
+    constants: Row,
+    functions: Seq<PivotFunction>,
+)
+    ensures
+        plan_answers(tables, constants, functions) == sorted_big_spenders(
+            tables,
+            constants,
+            functions,
+        ),
+{
+}
+
+/// Whether these are the six tables of the plan, with the types that pivot says they have.
+pub open spec fn are_tables_of_plan(tables: Seq<Arc<ParquetTable>>) -> bool {
+    &&& tables.len() == table_count()
+    &&& forall|table: int|
+        0 <= table < tables.len() ==> accepts_table_types(
+            table,
+            (#[trigger] tables[table]).column_types(),
+        )
+}
+
+/// The stores of the market that is asked for.
+fn find_stores_of_market(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    tables: &[Arc<ParquetTable>],
+) -> (stores: RecordBatchOperatorSpec)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        are_tables_of_plan(tables@),
+    ensures
+        stores.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            stores,
+            stores_of_market(rows_of_tables(tables@), constants.rows()[0]),
+            store_types(),
+        ),
+{
+    let ghost given = constants.rows()[0];
+    proof {
+        assert(accepts_table_types(1, tables[1].column_types()));
+        assert(rows_of_tables(tables@)[1] == table_rows(tables[1].rows_by_row_group()));
+    }
+    let columns = vec![0, 25, 10, 5, 24];
+    let types = vec![Type::Int32, Type::Utf8, Type::Int32, Type::Utf8, Type::Utf8];
+    proof {
+        assert(read_columns(columns@) =~= store_columns());
+        assert(pick_columns(tables[1].column_types(), columns@) =~= types@);
+    }
+    let all_stores = scan_rows(dispatcher, &tables[1], columns);
+    let conditions = vec![
+        compare(column(2), CompareType::Equal, constant(read_int32_constant(constants, 0))),
+    ];
+    assert(expression_views(conditions@) =~= is_in_market(given));
+    let in_market = keep_rows(all_stores, conditions, &types);
+    let columns = vec![0, 1, 3, 4];
+    proof {
+        assert(read_columns(columns@) =~= store_without_market());
+        assert(pick_columns(types@, columns@) =~= store_types());
+    }
+    pick_columns_of(in_market, columns, Ghost(types@))
+}
+
+/// The sales of the stores to the customers near them: of all sales, those with the key of a
+/// store in the column of the store and the key of such a customer in that of the customer.
+/// The stores are the first filter, which is tested for every sale. With the customers first
+/// it takes as long.
+fn select_sales_to_neighbors(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    stores: RecordBatchOperatorSpec,
+    customers: RecordBatchOperatorSpec,
+    Ghost(all): Ghost<JoinedRows>,
+) -> (sales: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        stores.worker_count() == worker_count(*dispatcher),
+        customers.worker_count() == worker_count(*dispatcher),
+        sends_exactly(stores, all.stores, store_types()),
+        sends_exactly(customers, customers_near_stores(all), customer_types()),
+        all.sales == project(rows_of_tables(tables@)[2], sale_columns()),
+    ensures
+        sales.worker_count() == worker_count(*dispatcher),
+        sends_exactly(sales, sales_to_neighbors(all), sale_types()),
+{
+    proof {
+        assert(accepts_table_types(2, tables[2].column_types()));
+        assert(rows_of_tables(tables@)[2] == table_rows(tables[2].rows_by_row_group()));
+    }
+    let columns = vec![9, 2, 3, 7, 20];
+    let types = create_sale_types();
+    let key_chains = vec![stores, customers];
+    let key_columns = vec![0, 0];
+    let filter_columns = vec![3, 2];
+    let ghost key_rows = seq![all.stores, customers_near_stores(all)];
+    let ghost key_types = seq![store_types(), customer_types()];
+    proof {
+        assert(read_columns(columns@) =~= sale_columns());
+        assert(pick_columns(tables[2].column_types(), columns@) =~= types@);
+        assert(key_columns@ =~= seq![0usize, 0]);
+        assert(filter_columns@ =~= seq![3usize, 2]);
+    }
+    select_rows_with_keys(
+        dispatcher,
+        &tables[2],
+        columns,
+        &types,
+        key_chains,
+        key_columns,
+        filter_columns,
+        Ghost(key_rows),
+        Ghost(key_types),
+    )
+}
+
+/// The returns of these sales: of all returns, those with the ticket of one of the sales.
+fn select_returns_of_neighbors(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    sales: RecordBatchOperatorSpec,
+    Ghost(all): Ghost<JoinedRows>,
+) -> (returns_of_sales: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        sales.worker_count() == worker_count(*dispatcher),
+        sends_exactly(sales, store_sales_to_neighbors(all), store_sale_types()),
+        all.returns == project(rows_of_tables(tables@)[3], return_columns()),
+    ensures
+        returns_of_sales.worker_count() == worker_count(*dispatcher),
+        sends_exactly(returns_of_sales, returns_of_neighbors(all), return_types()),
+{
+    proof {
+        assert(accepts_table_types(3, tables[3].column_types()));
+        assert(rows_of_tables(tables@)[3] == table_rows(tables[3].rows_by_row_group()));
+    }
+    let columns = vec![9, 2];
+    let types = create_return_types();
+    let key_chains = vec![sales];
+    let key_columns = vec![3];
+    let filter_columns = vec![0];
+    let ghost key_rows = seq![store_sales_to_neighbors(all)];
+    let ghost key_types = seq![store_sale_types()];
+    proof {
+        assert(read_columns(columns@) =~= return_columns());
+        assert(pick_columns(tables[3].column_types(), columns@) =~= types@);
+        assert(key_columns@ =~= seq![3usize]);
+        assert(filter_columns@ =~= seq![0usize]);
+    }
+    select_rows_with_keys(
+        dispatcher,
+        &tables[3],
+        columns,
+        &types,
+        key_chains,
+        key_columns,
+        filter_columns,
+        Ghost(key_rows),
+        Ghost(key_types),
+    )
+}
+
+/// Every item.
+fn scan_items(dispatcher: &DataFlowDispatcher, tables: &[Arc<ParquetTable>]) -> (items:
+    RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+    ensures
+        items.worker_count() == worker_count(*dispatcher),
+        sends_exactly(items, project(rows_of_tables(tables@)[0], item_columns()), item_types()),
+{
+    proof {
+        assert(accepts_table_types(0, tables[0].column_types()));
+        assert(rows_of_tables(tables@)[0] == table_rows(tables[0].rows_by_row_group()));
+    }
+    let columns = vec![0, 17, 5, 20, 18, 15];
+    proof {
+        assert(read_columns(columns@) =~= item_columns());
+        assert(pick_columns(tables[0].column_types(), columns@) =~= item_types());
+    }
+    scan_rows(dispatcher, &tables[0], columns)
+}
+
+/// The customers who live near a store: of all customers, those with the key of one of the
+/// addresses in the column of their address.
+fn select_customers_near_stores(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    addresses: RecordBatchOperatorSpec,
+    Ghost(all): Ghost<JoinedRows>,
+) -> (customers: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        addresses.worker_count() == worker_count(*dispatcher),
+        sends_exactly(addresses, addresses_near_stores(all), address_types()),
+        all.customers == project(rows_of_tables(tables@)[4], customer_columns()),
+    ensures
+        customers.worker_count() == worker_count(*dispatcher),
+        sends_exactly(customers, customers_near_stores(all), customer_types()),
+{
+    proof {
+        assert(accepts_table_types(4, tables[4].column_types()));
+        assert(rows_of_tables(tables@)[4] == table_rows(tables[4].rows_by_row_group()));
+    }
+    let columns = vec![0, 4, 14, 9, 8];
+    let types = create_customer_types();
+    let key_chains = vec![addresses];
+    let key_columns = vec![0];
+    let filter_columns = vec![1];
+    let ghost key_rows = seq![addresses_near_stores(all)];
+    let ghost key_types = seq![address_types()];
+    proof {
+        assert(read_columns(columns@) =~= customer_columns());
+        assert(pick_columns(tables[4].column_types(), columns@) =~= types@);
+        assert(key_columns@ =~= seq![0usize]);
+        assert(filter_columns@ =~= seq![1usize]);
+    }
+    select_rows_with_keys(
+        dispatcher,
+        &tables[4],
+        columns,
+        &types,
+        key_chains,
+        key_columns,
+        filter_columns,
+        Ghost(key_rows),
+        Ghost(key_types),
+    )
+}
+
+/// Every address.
+fn scan_addresses(dispatcher: &DataFlowDispatcher, tables: &[Arc<ParquetTable>]) -> (addresses:
+    RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+    ensures
+        addresses.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            addresses,
+            project(rows_of_tables(tables@)[5], address_columns()),
+            address_types(),
+        ),
+{
+    proof {
+        assert(accepts_table_types(5, tables[5].column_types()));
+        assert(rows_of_tables(tables@)[5] == table_rows(tables[5].rows_by_row_group()));
+    }
+    let columns = vec![0, 10, 9, 8];
+    proof {
+        assert(read_columns(columns@) =~= address_columns());
+        assert(pick_columns(tables[5].column_types(), columns@) =~= address_types());
+    }
+    scan_rows(dispatcher, &tables[5], columns)
+}
+
+/// The addresses that have the zip of a store.
+fn find_addresses_near_stores(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    stores: RecordBatchOperatorSpec,
+    Ghost(all): Ghost<JoinedRows>,
+) -> (addresses: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        stores.worker_count() == worker_count(*dispatcher),
+        sends_exactly(stores, all.stores, store_types()),
+        all.addresses == project(rows_of_tables(tables@)[5], address_columns()),
+    ensures
+        addresses.worker_count() == worker_count(*dispatcher),
+        sends_exactly(addresses, addresses_near_stores(all), address_types()),
+{
+    let all_addresses = scan_addresses(dispatcher, tables);
+    let types = create_address_types();
+    let types_of_stores = create_store_types();
+    let (keys, keys_of_stores) = (vec![2], vec![1]);
+    let columns = vec![0, 1, 2, 3];
+    proof {
+        assert(keys@ =~= seq![2usize]);
+        assert(keys_of_stores@ =~= seq![1usize]);
+        assert(columns@ =~= seq![0usize, 1, 2, 3]);
+        assert(pick_columns(types@, columns@) =~= address_types());
+    }
+    keep_rows_with_match(
+        all_addresses,
+        stores,
+        (&types, &types_of_stores),
+        (keys, keys_of_stores),
+        columns,
+    )
+}
+
+/// The rows that the plan reads of each table have the columns that it reads.
+proof fn rows_of_plan_have_widths(tables: Seq<Rows>, constants: Row)
+    ensures
+        have_widths(rows_of_plan(tables, constants)),
+{
+    projected_rows_have_all_columns(
+        filter(project(tables[1], store_columns()), is_in_market(constants)),
+        store_without_market(),
+    );
+    projected_rows_have_all_columns(tables[2], sale_columns());
+    projected_rows_have_all_columns(tables[3], return_columns());
+    projected_rows_have_all_columns(tables[0], item_columns());
+    projected_rows_have_all_columns(tables[4], customer_columns());
+    projected_rows_have_all_columns(tables[5], address_columns());
+}
+
+/// The sales of the stores. The plan has the stores first: they are the side that is kept in
+/// memory.
+fn join_stores_with_sales(
+    stores: RecordBatchOperatorSpec,
+    sales: RecordBatchOperatorSpec,
+    Ghost(store_rows): Ghost<Rows>,
+    Ghost(sale_rows): Ghost<Rows>,
+) -> (joined: RecordBatchOperatorSpec)
+    requires
+        stores.worker_count() == sales.worker_count(),
+        sends_exactly(stores, store_rows, store_types()),
+        sends_exactly(sales, sale_rows, sale_types()),
+    ensures
+        joined.worker_count() == sales.worker_count(),
+        sends_exactly(joined, sales_of_stores(store_rows, sale_rows), store_sale_types()),
+{
+    let store_types = create_store_types();
+    let sale_types = create_sale_types();
+    let (keys, keys_of_sales) = (vec![0], vec![3]);
+    let (kept, kept_of_sales) = (vec![1, 2, 3], vec![0, 1, 2, 4]);
+    proof {
+        assert(equal_columns(keys@, 4, keys_of_sales@) =~= is_sale_of_store());
+        assert(joined_columns(kept@, 4, kept_of_sales@) =~= store_and_sale());
+        assert(pick_columns(store_types@, kept@) + pick_columns(sale_types@, kept_of_sales@)
+            =~= store_sale_types());
+    }
+    join_keeping_first(
+        stores,
+        sales,
+        (&store_types, &sale_types),
+        (keys, keys_of_sales),
+        (kept, kept_of_sales),
+    )
+}
+
+/// The sales that were returned, once for each return of their item and ticket.
+fn join_sales_with_returns(
+    sales: RecordBatchOperatorSpec,
+    all_returns: RecordBatchOperatorSpec,
+    Ghost(sale_rows): Ghost<Rows>,
+    Ghost(return_rows): Ghost<Rows>,
+) -> (joined: RecordBatchOperatorSpec)
+    requires
+        sales.worker_count() == all_returns.worker_count(),
+        sends_exactly(sales, sale_rows, store_sale_types()),
+        sends_exactly(all_returns, return_rows, return_types()),
+    ensures
+        joined.worker_count() == sales.worker_count(),
+        sends_exactly(joined, returned_sales(sale_rows, return_rows), returned_sale_types()),
+{
+    let sale_types = create_store_sale_types();
+    let return_types = create_return_types();
+    let (keys, keys_of_returns) = (vec![4, 3], vec![1, 0]);
+    let (kept, kept_of_returns) = (vec![0, 1, 2, 4, 5, 6], vec![0, 1]);
+    proof {
+        assert(equal_columns(keys@, 7, keys_of_returns@) =~= is_return_of_sale());
+        assert(joined_columns(kept@, 7, kept_of_returns@) =~= sale_and_return());
+        assert(pick_columns(sale_types@, kept@) + pick_columns(return_types@, kept_of_returns@)
+            =~= returned_sale_types());
+    }
+    join_on_equal_columns(
+        sales,
+        all_returns,
+        (&sale_types, &return_types),
+        (keys, keys_of_returns),
+        (kept, kept_of_returns),
+    )
+}
+
+/// The returned sales with their items. The plan has the items first: they are the side that
+/// is kept in memory.
+fn join_items_with_sales(
+    items: RecordBatchOperatorSpec,
+    sales: RecordBatchOperatorSpec,
+    Ghost(item_rows): Ghost<Rows>,
+    Ghost(sale_rows): Ghost<Rows>,
+) -> (joined: RecordBatchOperatorSpec)
+    requires
+        items.worker_count() == sales.worker_count(),
+        sends_exactly(items, item_rows, item_types()),
+        sends_exactly(sales, sale_rows, returned_sale_types()),
+    ensures
+        joined.worker_count() == sales.worker_count(),
+        sends_exactly(joined, sales_with_items(item_rows, sale_rows), item_sale_types()),
+{
+    let item_types = create_item_types();
+    let sale_types = create_returned_sale_types();
+    let (keys, keys_of_sales) = (vec![0], vec![3]);
+    let (kept, kept_of_sales) = (vec![1, 2, 3, 4, 5], vec![0, 1, 2, 4, 5]);
+    proof {
+        assert(equal_columns(keys@, 6, keys_of_sales@) =~= is_sale_of_item());
+        assert(joined_columns(kept@, 6, kept_of_sales@) =~= item_and_sale());
+        assert(pick_columns(item_types@, kept@) + pick_columns(sale_types@, kept_of_sales@)
+            =~= item_sale_types());
+    }
+    join_keeping_first(
+        items,
+        sales,
+        (&item_types, &sale_types),
+        (keys, keys_of_sales),
+        (kept, kept_of_sales),
+    )
+}
+
+/// The sales with their customers.
+fn join_sales_with_customers(
+    sales: RecordBatchOperatorSpec,
+    customers: RecordBatchOperatorSpec,
+    Ghost(sale_rows): Ghost<Rows>,
+    Ghost(customer_rows): Ghost<Rows>,
+) -> (joined: RecordBatchOperatorSpec)
+    requires
+        sales.worker_count() == customers.worker_count(),
+        sends_exactly(sales, sale_rows, item_sale_types()),
+        sends_exactly(customers, customer_rows, customer_types()),
+    ensures
+        joined.worker_count() == sales.worker_count(),
+        sends_exactly(
+            joined,
+            sales_with_customers(sale_rows, customer_rows),
+            customer_sale_types(),
+        ),
+{
+    let sale_types = create_item_sale_types();
+    let customer_types = create_customer_types();
+    let (keys, keys_of_customers) = (vec![8], vec![0]);
+    let (kept, kept_of_customers) = (vec![0, 1, 2, 3, 4, 5, 6, 7, 9], vec![1, 2, 3, 4]);
+    proof {
+        assert(equal_columns(keys@, 10, keys_of_customers@) =~= is_customer_of_sale());
+        assert(joined_columns(kept@, 10, kept_of_customers@) =~= sale_and_customer());
+        assert(pick_columns(sale_types@, kept@) + pick_columns(
+            customer_types@,
+            kept_of_customers@,
+        ) =~= customer_sale_types());
+    }
+    join_on_equal_columns(
+        sales,
+        customers,
+        (&sale_types, &customer_types),
+        (keys, keys_of_customers),
+        (kept, kept_of_customers),
+    )
+}
+
+/// The sales to customers who live where the store is, and were born in another country than
+/// what `function` makes of the country of their address. The function is called for every
+/// address, the join is on the zip and the key of the address, and the countries are compared
+/// after it.
+fn keep_sales_near_home(
+    sales: RecordBatchOperatorSpec,
+    addresses: RecordBatchOperatorSpec,
+    function: &PivotFunction,
+    Ghost(sale_rows): Ghost<Rows>,
+    Ghost(address_rows): Ghost<Rows>,
+) -> (near_home: RecordBatchOperatorSpec)
+    requires
+        sales.worker_count() == addresses.worker_count(),
+        sends_exactly(sales, sale_rows, customer_sale_types()),
+        sends_exactly(addresses, address_rows, address_types()),
+        forall|sale: Row| #[trigger] sale_rows.count(sale) > 0 ==> sale.len() == 13,
+        forall|address: Row| #[trigger] address_rows.count(address) > 0 ==> address.len() == 4,
+        function.argument_types() == seq![Type::Utf8],
+        function.result_type() == Type::Utf8,
+    ensures
+        near_home.worker_count() == sales.worker_count(),
+        sends_exactly(
+            near_home,
+            sales_near_home(sale_rows, address_rows, *function),
+            near_home_types(),
+        ),
+{
+    let address_types = create_address_types();
+    let arguments = vec![1];
+    proof {
+        assert(arguments@ =~= seq![1usize]);
+        assert(function.argument_types() =~= pick_columns(address_types@, arguments@));
+    }
+    let called = call_function(addresses, function, arguments, Ghost(address_types@));
+    let called_types = vec![Type::Int32, Type::Utf8, Type::Utf8, Type::Utf8, Type::Utf8];
+    let ghost called_rows = project(address_rows, address_and_call(*function));
+    proof {
+        assert(called_types@ =~= address_types@.push(function.result_type()));
+        assert(sends_exactly(called, called_rows, called_types@));
+    }
+
+    let sale_types = create_customer_sale_types();
+    let (keys, keys_of_addresses) = (vec![5, 9], vec![2, 0]);
+    let (kept, kept_of_addresses) = (vec![0, 1, 2, 3, 4, 6, 7, 8, 11, 12, 10], vec![3, 4]);
+    let joined_types = vec![
+        Type::Utf8,
+        Type::Decimal { precision: 7, scale: 2 },
+        Type::Int32,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Decimal { precision: 7, scale: 2 },
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+    ];
+    proof {
+        assert(keys@ =~= seq![5usize, 9]);
+        assert(keys_of_addresses@ =~= seq![2usize, 0]);
+        assert(kept@ =~= seq![0usize, 1, 2, 3, 4, 6, 7, 8, 11, 12, 10]);
+        assert(kept_of_addresses@ =~= seq![3usize, 4]);
+        assert(pick_columns(sale_types@, kept@) + pick_columns(
+            called_types@,
+            kept_of_addresses@,
+        ) =~= joined_types@);
+    }
+    let joined = join_on_equal_columns(
+        sales,
+        called,
+        (&sale_types, &called_types),
+        (keys, keys_of_addresses),
+        (kept, kept_of_addresses),
+    );
+    let conditions = vec![compare(column(10), CompareType::NotEqual, column(12))];
+    assert(expression_views(conditions@) =~= is_born_elsewhere());
+    let born_elsewhere = keep_rows(joined, conditions, &joined_types);
+    let columns = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11];
+    proof {
+        assert(columns@ =~= columns_without_countries());
+        assert(pick_columns(joined_types@, columns@) =~= near_home_types());
+        home_join_is_filtered_later(sale_rows, address_rows, *function);
+    }
+    pick_columns_of(born_elsewhere, columns, Ghost(joined_types@))
+}
+
+/// What each customer paid in each store for the items with the same color, price, manager,
+/// units and size.
+fn sum_spending(sales: RecordBatchOperatorSpec, Ghost(sale_rows): Ghost<Rows>) -> (sums:
+    RecordBatchOperatorSpec)
+    requires
+        sends_exactly(sales, sale_rows, near_home_types()),
+    ensures
+        sums.worker_count() == sales.worker_count(),
+        sends_exactly(sums, spending(sale_rows), spending_types()),
+{
+    let types = create_near_home_types();
+    let keys = vec![8, 9, 5, 10, 6, 0, 1, 2, 3, 4];
+    let sums = vec![GroupFunction::Sum(7)];
+    let ghost summed_types = seq![
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Decimal { precision: 7, scale: 2 },
+        Type::Int32,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Decimal { precision: 38, scale: 2 },
+    ];
+    proof {
+        assert(read_columns(keys@) =~= customer_store_and_item());
+        assert(group_functions(sums@, types@) =~= seq![sum_of_amounts(7)]);
+        assert(group_types(types@, keys@, sums@) =~= summed_types);
+    }
+    let groups = group_rows(sales, keys, sums, &types);
+    let columns = vec![0, 1, 2, 5, 10];
+    proof {
+        assert(read_columns(columns@) =~= names_color_and_sum());
+        assert(pick_columns(summed_types, columns@) =~= spending_types());
+    }
+    let named = pick_columns_of(groups, columns, Ghost(summed_types));
+    let columns = vec![0, 1, 2, 3, 4];
+    proof {
+        assert(read_columns(columns@) =~= all_five_columns());
+        assert(pick_columns(spending_types(), columns@) =~= spending_types());
+    }
+    pick_columns_of(named, columns, Ghost(spending_types()))
+}
+
+/// The customers and stores whose sum for the color that is asked for is above the share of
+/// the average of all sums, in the order of their names. The sums are read twice: once for
+/// those of the color, and once for the average.
+fn find_big_spenders(
+    sums: RecordBatchOperatorSpec,
+    constants: &RecordBatch,
+    Ghost(sum_rows): Ghost<Rows>,
+) -> (result: Result<RecordBatchOperatorSpec, UnaryError>)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        sends_exactly(sums, sum_rows, spending_types()),
+    ensures
+        result matches Ok(spenders) ==> {
+            &&& spenders.worker_count() == sums.worker_count()
+            &&& sends_in_order(
+                spenders,
+                big_spenders_in_order(sum_rows, constants.rows()[0]),
+                answer_types(),
+            )
+        },
+{
+    let ghost given = constants.rows()[0];
+    let color = read_constant(constants, 1, &Type::Utf8)?;
+    let share = read_constant(constants, 2, &Type::Float64)?;
+    let types = create_spending_types();
+    let (mut readers, shared_sums) = share_rows(sums, 2);
+    let ghost both_readers = readers@;
+    let all_sums = readers.pop().unwrap();
+    let sums_of_colors = readers.pop().unwrap();
+    assert(all_sums == both_readers[1] && sums_of_colors == both_readers[0]);
+    assert(sends_exactly(all_sums, sum_rows, spending_types()));
+    assert(sends_exactly(sums_of_colors, sum_rows, spending_types()));
+
+    // The sums of the color, added up for each customer and store.
+    let conditions = vec![compare(column(3), CompareType::Equal, color)];
+    assert(expression_views(conditions@) =~= has_color(given));
+    let of_color = keep_rows(sums_of_colors, conditions, &types);
+    let keys = vec![0, 1, 2];
+    let functions = vec![GroupFunction::Sum(4)];
+    let summed_types = create_answer_types();
+    proof {
+        assert(read_columns(keys@) =~= names_only());
+        assert(group_functions(functions@, types@) =~= seq![sum_of_amounts(4)]);
+        assert(group_types(types@, keys@, functions@) =~= answer_types());
+    }
+    let summed = group_rows(of_color, keys, functions, &types);
+    let outputs = vec![
+        column(0),
+        column(1),
+        column(2),
+        column(3),
+        cast(column(3), ExecNumberType::Double),
+    ];
+    assert(expression_views(outputs@) =~= names_sum_and_float());
+    let float_types = vec![
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Decimal { precision: 38, scale: 2 },
+        Type::Float64,
+    ];
+    let with_floats = compute_rows(summed, outputs, &summed_types, &float_types);
+    assert(sends_exactly(with_floats, spending_on_color(sum_rows, given), float_types@));
+
+    // The bound: the share of the average of all sums.
+    let functions = vec![GroupFunction::Sum(4), GroupFunction::Count(4)];
+    let total_types = vec![Type::Decimal { precision: 38, scale: 2 }, Type::Int64];
+    proof {
+        assert(group_functions(functions@, types@) =~= sum_and_count());
+        assert(functions@.map_values(|function: GroupFunction| function.result_type(types@))
+            =~= total_types@);
+        assert(Seq::<Expression>::empty() =~= seq![]);
+    }
+    let totals = aggregate_all_rows(all_sums, functions, &types);
+    let outputs = vec![
+        arithmetic(
+            cast(column(0), ExecNumberType::Double),
+            ArithmeticOperator::Divide,
+            cast(column(1), ExecNumberType::Double),
+            ExecNumberType::Double,
+        ),
+    ];
+    assert(expression_views(outputs@) =~= average_of_sums());
+    let float_type = vec![Type::Float64];
+    let average = compute_rows(totals, outputs, &total_types, &float_type);
+    let outputs = vec![
+        arithmetic(share, ArithmeticOperator::Multiply, column(0), ExecNumberType::Double),
+    ];
+    assert(expression_views(outputs@) =~= share_of_average(given));
+    let bound = compute_rows(average, outputs, &float_type, &float_type);
+    assert(sends_exactly(bound, bound_of_sums(sum_rows, given), float_type@));
+
+    // The sums above the bound.
+    let (kept, kept_of_bound) = (vec![0, 1, 2, 3], vec![0]);
+    let ghost above_types = seq![
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Decimal { precision: 38, scale: 2 },
+        Type::Float64,
+    ];
+    proof {
+        assert(compared_columns(4, RangeCompare::Greater, 5, 0) =~= is_above_bound());
+        assert(joined_columns(kept@, 5, kept_of_bound@) =~= names_sum_and_bound());
+        assert(pick_columns(float_types@, kept@) + pick_columns(float_type@, kept_of_bound@)
+            =~= above_types);
+    }
+    let above = join_on_compared_columns(
+        with_floats,
+        bound,
+        (&float_types, &float_type),
+        (4, RangeCompare::Greater, 0),
+        (kept, kept_of_bound),
+    );
+    let columns = vec![0, 1, 2, 3];
+    proof {
+        assert(read_columns(columns@) =~= names_and_sum());
+        assert(pick_columns(above_types, columns@) =~= answer_types());
+    }
+    let spenders = pick_columns_of(above, columns, Ghost(above_types));
+    assert(sends_exactly(spenders, big_spenders(sum_rows, given), answer_types()));
+
+    // In the order of their names.
+    let order = vec![
+        OrderBy::new(0, false, false),
+        OrderBy::new(1, false, false),
+        OrderBy::new(2, false, false),
+    ];
+    assert(sort_keys(order@) =~= by_names());
+    let sorted = sort_rows(spenders, order, Ghost(answer_types()));
+    let columns = vec![0, 1, 2, 3];
+    proof {
+        assert(read_columns(columns@) =~= names_and_sum());
+        assert(pick_columns(answer_types(), columns@) =~= answer_types());
+    }
+    let in_order = pick_columns_of(sorted, columns, Ghost(answer_types()));
+    assert(sends_in_order(in_order, big_spenders_in_order(sum_rows, given), answer_types()));
+    // The whole plan runs with the sums that its two readers take their rows from.
+    Ok(run_with_source(shared_sums, in_order))
+}
+
+pub fn answer_plan(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    tables: &[Arc<ParquetTable>],
+    functions: &[PivotFunction],
+) -> (answer: BoxedChain<RecordBatch>)
+    requires
+        constants.rows().len() == 1,
+        accepts_constants(constants.rows()[0]),
+        accepts_constant_types(constants.column_types()),
+        accepts_functions(functions@),
+        tables.len() == table_count(),
+        forall|table: int, row_group: int, row: int|
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
+                table,
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
+    ensures
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            answer.can_send(sent, true) ==> is_an_answer(
+                sent,
+                plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
+            ),
+{
+    let ghost all_tables = rows_of_tables(tables@);
+    let ghost given = constants.rows()[0];
+    let ghost all = rows_of_plan(all_tables, given);
+    let ghost kept = rows_that_matter(all);
+    proof {
+        plan_is_sorted_big_spenders(all_tables, given, functions@);
+        assert(functions[0].argument_types() =~= seq![Type::Utf8]);
+        rows_of_plan_have_widths(all_tables, given);
+    }
+
+    // The stores of the market have three readers: the addresses with their zips, the scan of
+    // the sales, which has to know their keys, and the join of the sales with them.
+    let stores = find_stores_of_market(dispatcher, constants, tables);
+    let (mut store_readers, shared_stores) = share_rows(stores, 3);
+    let ghost all_store_readers = store_readers@;
+    let stores_of_sales = store_readers.pop().unwrap();
+    let stores_with_keys = store_readers.pop().unwrap();
+    let stores_with_zips = store_readers.pop().unwrap();
+    proof {
+        assert(stores_of_sales == all_store_readers[2]);
+        assert(stores_with_keys == all_store_readers[1]);
+        assert(stores_with_zips == all_store_readers[0]);
+        assert(sends_exactly(stores_of_sales, all.stores, store_types()));
+        assert(sends_exactly(stores_with_keys, all.stores, store_types()));
+        assert(sends_exactly(stores_with_zips, all.stores, store_types()));
+    }
+
+    // The addresses with the zip of such a store: for the scan of the customers, and for the
+    // last join.
+    let near_addresses = find_addresses_near_stores(
+        dispatcher,
+        tables,
+        stores_with_zips,
+        Ghost(all),
+    );
+    let (mut address_readers, shared_addresses) = share_rows(near_addresses, 2);
+    let ghost all_address_readers = address_readers@;
+    let addresses_of_sales = address_readers.pop().unwrap();
+    let addresses_with_keys = address_readers.pop().unwrap();
+    proof {
+        assert(addresses_of_sales == all_address_readers[1]);
+        assert(addresses_with_keys == all_address_readers[0]);
+        assert(sends_exactly(addresses_of_sales, kept.addresses, address_types()));
+        assert(sends_exactly(addresses_with_keys, kept.addresses, address_types()));
+    }
+
+    // The customers who live at one of these addresses: for the scan of the sales, and for the
+    // join with the customers.
+    let near_customers = select_customers_near_stores(
+        dispatcher,
+        tables,
+        addresses_with_keys,
+        Ghost(all),
+    );
+    let (mut customer_readers, shared_customers) = share_rows(near_customers, 2);
+    let ghost all_customer_readers = customer_readers@;
+    let customers_of_sales = customer_readers.pop().unwrap();
+    let customers_with_keys = customer_readers.pop().unwrap();
+    proof {
+        assert(customers_of_sales == all_customer_readers[1]);
+        assert(customers_with_keys == all_customer_readers[0]);
+        assert(sends_exactly(customers_of_sales, kept.customers, customer_types()));
+        assert(sends_exactly(customers_with_keys, kept.customers, customer_types()));
+    }
+
+    // The sales of the stores to these customers: for the scan of the returns, which has to
+    // know their tickets, and for the join with the returns.
+    let sales = select_sales_to_neighbors(
+        dispatcher,
+        tables,
+        stores_with_keys,
+        customers_with_keys,
+        Ghost(all),
+    );
+    let sales_of_market = join_stores_with_sales(
+        stores_of_sales,
+        sales,
+        Ghost(all.stores),
+        Ghost(kept.sales),
+    );
+    let ghost market_rows = store_sales_to_neighbors(all);
+    let (mut sale_readers, shared_sales) = share_rows(sales_of_market, 2);
+    let ghost all_sale_readers = sale_readers@;
+    let sales_with_returns = sale_readers.pop().unwrap();
+    let sales_with_tickets = sale_readers.pop().unwrap();
+    proof {
+        assert(sales_with_returns == all_sale_readers[1]);
+        assert(sales_with_tickets == all_sale_readers[0]);
+        assert(sends_exactly(sales_with_returns, market_rows, store_sale_types()));
+        assert(sends_exactly(sales_with_tickets, market_rows, store_sale_types()));
+    }
+
+    // Those that were returned, with their items and customers.
+    let returns_of_sales = select_returns_of_neighbors(
+        dispatcher,
+        tables,
+        sales_with_tickets,
+        Ghost(all),
+    );
+    let returned = join_sales_with_returns(
+        sales_with_returns,
+        returns_of_sales,
+        Ghost(market_rows),
+        Ghost(kept.returns),
+    );
+    let ghost returned_rows = returned_sales(market_rows, kept.returns);
+    let items = scan_items(dispatcher, tables);
+    let with_items = join_items_with_sales(items, returned, Ghost(all.items), Ghost(returned_rows));
+    let ghost item_rows = kept.returned_sales_with_items();
+    let with_customers = join_sales_with_customers(
+        with_items,
+        customers_of_sales,
+        Ghost(item_rows),
+        Ghost(kept.customers),
+    );
+    let ghost customer_rows = sales_with_customers(item_rows, kept.customers);
+
+    // Those of customers who live where the store is.
+    proof {
+        projected_rows_have_all_columns(
+            filter(product(item_rows, kept.customers), is_customer_of_sale()),
+            sale_and_customer(),
+        );
+        projected_rows_have_all_columns(
+            semi_join(all.addresses, all.stores, has_zip_of_store()),
+            read_columns(seq![0usize, 1, 2, 3]),
+        );
+    }
+    let near_home = keep_sales_near_home(
+        with_customers,
+        addresses_of_sales,
+        &functions[0],
+        Ghost(customer_rows),
+        Ghost(kept.addresses),
+    );
+    // The rows that the scans left out are a part of no row of this join.
+    let ghost near_home_rows = all.returned_sales_near_home(functions[0]);
+    proof {
+        rows_that_matter_make_the_same(all, functions[0]);
+        assert(sends_exactly(near_home, near_home_rows, near_home_types()));
+    }
+
+    let sums = sum_spending(near_home, Ghost(near_home_rows));
+    let ghost sum_rows = spending(near_home_rows);
+    match find_big_spenders(sums, constants, Ghost(sum_rows)) {
+        Ok(spenders) => {
+            // The plan runs with the chains that are read more than once. One whose readers are
+            // a part of another of them comes after that one.
+            let with_sales = run_with_source(shared_sales, spenders);
+            let with_customers = run_with_source(shared_customers, with_sales);
+            let with_addresses = run_with_source(shared_addresses, with_customers);
+            let whole = run_with_source(shared_stores, with_addresses);
+            return_in_order(
+                whole,
+                Ghost(big_spenders_in_order(sum_rows, given)),
+                Ghost(answer_types()),
+            )
+        },
+        Err(_) => fail_plan(dispatcher, "a constant of the query cannot be read"),
+    }
+}
+
+} // verus!

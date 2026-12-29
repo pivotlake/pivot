@@ -49,6 +49,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `bulk_shoppers` | q34 | 0.55 s | 0.28 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.49 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.25 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `big_spenders_on_a_color` | q24 | 2.52 s | 1.30 s | the same 403 rows in the same order; also for another market and color (2.86 s → 1.44 s) |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -183,4 +184,13 @@ Notes:
   because pivot's join on three whole numbers takes a slow path. `customers_by_sales_after_returns`
   reads its returns once in the same way. In both, a third of the time is the look-up of each
   ticket in flags that every worker builds for itself.
+- `big_spenders_on_a_color` is a plan on the kit. pivot joins the sales of the market's stores
+  with all returns before the customer's zip leaves few of them. The function first finds the
+  customers who live in a zip of one of the stores, selects the sales by store and by customer,
+  and the returns by the tickets of those sales. 13.8 million of 2.88 billion sales pass, far
+  more than the design assumed, and the time left is in the scan: the look at the second filter
+  for 200 million rows, and columns stored as differences, whose pages are decoded whole.
+  `lost_rows_of_both.rs` (rows left out on both sides of a join) and `join_then_filter.rs` (a
+  join with any conditions as a join on equal columns, a filter and a projection) know nothing
+  of the query.
 
