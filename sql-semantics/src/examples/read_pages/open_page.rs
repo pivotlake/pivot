@@ -22,6 +22,7 @@ use crate::scan::decoding::joined_buffers::join_buffers;
 use crate::scan::decoding::marks::read_marks;
 #[cfg(verus_only)]
 use crate::scan::decoding::marks::{marks_count_values, values_of_two_parts, zero_has_no_marks};
+use crate::scan::decoding::one_bit_levels::read_one_bit_marks;
 use crate::scan::decoding::page_parts::count_bits;
 use crate::scan::decoding::runs::{RunReader, fill_places};
 use crate::scan::decoding::split_bytes::SplitBytes;
@@ -30,7 +31,8 @@ use crate::scan::decoding::texts::has_buffers_of;
 use crate::scan::decoding::value_tables::ValueTable;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
-    ValueEncoding, after, count_values, encoded_value, page_levels, split_page, value_in_page,
+    ValueEncoding, after, bits_for, count_values, encoded_value, page_levels, split_page,
+    value_in_page,
 };
 use crate::scan::stored_pages::is_same_page;
 #[cfg(verus_only)]
@@ -628,9 +630,18 @@ fn mark_values(
                     == max_level)
         },
 {
-    let byte_count = row_count / 8 + 1;
+    // There is room for one more word than the marks need.
+    let byte_count = row_count / 8 + 16;
     let mut column = create_slab_column(allocator, byte_count)?;
     let marks = column.spare_mut(byte_count);
+    let mut reader = RunReader::new(level_bytes, count_bits(max_level));
+    if max_level == 1 {
+        proof {
+            reveal_with_fuel(bits_for, 2);
+        }
+        read_one_bit_marks(&mut reader, level_bytes, marks, row_count)?;
+        return Ok(column);
+    }
     fill_places(marks, 0);
     proof {
         assert forall|bit: int| 0 <= bit < 8 * marks@.len() implies !#[trigger] is_bit_set(
@@ -641,7 +652,6 @@ fn mark_values(
             zero_has_no_marks(bit % 8);
         }
     }
-    let mut reader = RunReader::new(level_bytes, count_bits(max_level));
     read_marks(&mut reader, level_bytes, max_level as u32, marks, 0, row_count)?;
     let ghost marked = marks@;
     proof {
