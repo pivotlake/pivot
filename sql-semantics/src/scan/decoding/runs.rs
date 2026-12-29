@@ -622,8 +622,10 @@ pub proof fn numbers_after_more(
 /// How many places are filled at once.
 const FILLED_AT_ONCE: usize = 8;
 
-/// Writes `value` to each place. The last block can write to some places again, as that is faster
-/// than to write one by one to those that are left.
+/// The same if there are more than twice as many.
+const MANY_FILLED_AT_ONCE: usize = 64;
+
+/// Writes `value` to each place.
 #[inline(always)]
 pub fn fill_places<T: Copy>(places: &mut [T], value: T)
     ensures
@@ -639,25 +641,40 @@ pub fn fill_places<T: Copy>(places: &mut [T], value: T)
         {
             places[i] = value;
         }
-        return;
+    } else if len <= 2 * MANY_FILLED_AT_ONCE {
+        fill_blocks::<T, FILLED_AT_ONCE>(places, value);
+    } else {
+        fill_blocks::<T, MANY_FILLED_AT_ONCE>(places, value);
     }
-    let block = [value;FILLED_AT_ONCE];
-    let last = len - FILLED_AT_ONCE;
+}
+
+/// Does what `fill_places` does, for `LEN` places at once. The last block can write to some places
+/// again, as that is faster than to write one by one to those that are left.
+#[inline(always)]
+fn fill_blocks<T: Copy, const LEN: usize>(places: &mut [T], value: T)
+    requires
+        0 < LEN <= old(places).len(),
+    ensures
+        final(places).len() == old(places).len(),
+        forall|i: int| 0 <= i < final(places).len() ==> #[trigger] final(places)[i] == value,
+{
+    let len = places.len();
+    let block = [value;LEN];
+    let last = len - LEN;
     write_block(places, 0, block);
     write_block(places, last, block);
-    if last > FILLED_AT_ONCE {
-        let mut done = FILLED_AT_ONCE;
-        while done < last
-            invariant
-                last + FILLED_AT_ONCE == len == places.len() == old(places).len(),
-                done <= len,
-                forall|i: int| 0 <= i < FILLED_AT_ONCE ==> #[trigger] block[i] == value,
-                forall|i: int| 0 <= i < done || last <= i < len ==> #[trigger] places[i] == value,
-            decreases len - done,
-        {
-            write_block(places, done, block);
-            done += FILLED_AT_ONCE;
-        }
+    let mut done = LEN;
+    while done < last
+        invariant
+            0 < LEN,
+            last + LEN == len == places.len() == old(places).len(),
+            done <= len,
+            forall|i: int| 0 <= i < LEN ==> #[trigger] block[i] == value,
+            forall|i: int| 0 <= i < done || last <= i < len ==> #[trigger] places[i] == value,
+        decreases len - done,
+    {
+        write_block(places, done, block);
+        done += LEN;
     }
 }
 
