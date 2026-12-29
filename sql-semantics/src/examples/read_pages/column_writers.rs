@@ -10,12 +10,14 @@ use super::open_page::is_row;
 use super::page_values::HeldValue;
 #[cfg(verus_only)]
 use super::page_values::StoredAs;
-use super::picked_rows::{BLOCK_LEN, append_picked_bits, pick_from_block};
+use super::picked_rows::{BLOCK_LEN, FEW_IN_BLOCK, append_picked_bits, pick_from_block};
 use super::row_marks::RowMarks;
 #[cfg(verus_only)]
 use super::selected_rows::positions_are_apart;
 #[cfg(verus_only)]
 use super::value_reader::is_dictionary_of;
+#[cfg(verus_only)]
+use crate::facts::row_bags::is_ascending;
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 use crate::pipeline::new_column::create_boolean_column;
@@ -28,7 +30,7 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 #[cfg(verus_only)]
-use crate::scan::decoding::texts::keeps_buffers;
+use crate::scan::decoding::texts::{has_buffers_of, keeps_buffers};
 use crate::scan::decoding::value_tables::ValueTable;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::ValueEncoding;
@@ -191,27 +193,20 @@ impl<'a, T: HeldValue> ColumnWriter for ValueWriter<'a, T> {
         let places = self.values.spare_mut(picked.len());
         let block_len = (picked[picked.len() - 1] - picked[0]) as usize + 1;
         let (read, _) = block.split_at_mut(block_len);
-        page.read(self.column_type, self.dictionary, read, &mut self.buffers)?;
-        pick_from_block(read, picked, places);
+        read_and_pick(
+            page,
+            self.column_type,
+            self.dictionary,
+            picked,
+            read,
+            places,
+            &mut self.buffers,
+        )?;
         self.marks.append_picked(page, first, picked);
         proof {
             let buffers = bytes_of_buffers(self.buffers@);
             let more = buffers.skip(buffers_before.len() as int);
             assert(buffers =~= buffers_before + more);
-            assert forall|i: int| 0 <= i < picked.len() implies {
-                let row = page_before.done() + (picked[i] - picked[0]);
-                is_row(
-                    #[trigger] places[i],
-                    page_before.has_value(row),
-                    page_before.value(*self.column_type, row),
-                    *self.column_type,
-                    buffers,
-                )
-            } by {
-                positions_are_apart(picked@, 0, i);
-                positions_are_apart(picked@, i, picked.len() - 1);
-                assert(places[i] == read[picked[i] - picked[0]]);
-            }
             self.has_picked_rows(before, page_before, picked@, places@, more);
         }
         Ok(())
@@ -462,6 +457,69 @@ impl<'a, T: HeldValue> ValueWriter<'a, T> {
         }
         Ok(column)
     }
+}
+
+/// Reads the values of the next rows of `page`, one for each of `block`, and writes those of the
+/// rows at `picked` to `places`. The first and the last of these are the first and the last of the
+/// block.
+fn read_and_pick<T: HeldValue>(
+    page: &mut OpenPage,
+    column_type: &Type,
+    dictionary: Option<&ValueTable<T>>,
+    picked: &[u32],
+    block: &mut [T],
+    places: &mut [T],
+    buffers: &mut Vec<Bytes>,
+) -> (result: Result<(), UnaryError>)
+    requires
+        old(page).is_valid(),
+        old(page).done() + old(block).len() <= old(page).page().row_count(),
+        T::is_for(*column_type),
+        0 < picked.len() == old(places).len(),
+        is_ascending(picked@),
+        picked[picked.len() - 1] - picked[0] + 1 == old(block).len(),
+        dictionary matches Some(dictionary) ==> {
+            &&& dictionary.is_valid()
+            &&& old(page).encoding() matches ValueEncoding::Dictionary(bytes) ==> is_dictionary_of(
+                dictionary.values(),
+                bytes,
+                StoredAs { physical_type: old(page).physical_type(), column_type },
+                bytes_of_buffers(old(buffers)@),
+            )
+        },
+    ensures
+        final(places).len() == old(places).len(),
+        result is Ok ==> {
+            let buffers_after = bytes_of_buffers(final(buffers)@);
+            &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
+            &&& final(page).is_valid()
+            &&& final(page).has_same_page(*old(page))
+            &&& final(page).done() == old(page).done() + old(block).len()
+            &&& old(page).has_picked_rows(final(places)@, *column_type, picked@, buffers_after)
+        },
+{
+    if !page.have_all_values() && picked.len() <= block.len() / FEW_IN_BLOCK {
+        return page.read_few_of_block(column_type, dictionary, picked, block, places, buffers);
+    }
+    page.read(column_type, dictionary, block, buffers)?;
+    pick_from_block(block, picked, places);
+    proof {
+        assert forall|i: int| 0 <= i < picked.len() implies {
+            let row = old(page).done() + (picked[i] - picked[0]);
+            is_row(
+                #[trigger] places[i],
+                old(page).has_value(row),
+                old(page).value(*column_type, row),
+                *column_type,
+                bytes_of_buffers(buffers@),
+            )
+        } by {
+            positions_are_apart(picked@, 0, i);
+            positions_are_apart(picked@, i, picked.len() - 1);
+            assert(places[i] == block[picked[i] - picked[0]]);
+        }
+    }
+    Ok(())
 }
 
 /// Writes a column of booleans.

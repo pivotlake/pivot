@@ -20,15 +20,14 @@ use vstd::slice::slice_subrange;
 
 verus! {
 
-/// A block is read if at least so many of its rows are selected. Going to each of them takes longer
-/// then.
-const FEWEST_IN_BLOCK: usize = 16;
-
 /// So many rows that follow each other are read without a block.
 const LONG_STRETCH: usize = 64;
 
 /// No block is read from a page if so many rows follow each other on average.
 const MANY_NEIGHBORS: usize = 32;
+
+/// The rows of a block with at most so many are all looked at to find those that are selected.
+const SHORT_BLOCK: usize = 16;
 
 /// So many rows are looked at together to find the end of a stretch.
 const FIRST_STEP: usize = 16;
@@ -242,6 +241,20 @@ pub fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (cou
     if ((positions[start + (rest - 1)] - first) as usize) < block_len {
         return rest;
     }
+    if block_len <= SHORT_BLOCK && SHORT_BLOCK <= left {
+        let next = slice_subrange(positions, start, start + SHORT_BLOCK);
+        let count = count_in_short_block(next, block_len);
+        proof {
+            assert(next[count - 1] == positions[start + count - 1]);
+            if count < SHORT_BLOCK {
+                assert(next[count as int] == positions[start + count]);
+            } else {
+                assert(start + (count - 1) < start + (rest - 1) || count == rest);
+                positions_are_apart(positions@, start + rest - 1, start + count - 1);
+            }
+        }
+        return count;
+    }
     // The last row that is known to be in the block.
     let mut last = 0;
     while rest > 1
@@ -260,10 +273,10 @@ pub fn count_in_block(positions: &[u32], start: usize, block_len: usize) -> (cou
         proof {
             positions_are_apart(positions@, start as int, start + middle);
         }
-        last = if ((positions[start + middle] - first) as usize) < block_len {
-            middle
+        last += if ((positions[start + middle] - first) as usize) < block_len {
+            half
         } else {
-            last
+            0
         };
         rest -= half;
     }
@@ -283,6 +296,45 @@ fn have_long_stretches(positions: &[u32]) -> bool
     }
     let left_out = (positions[last] - positions[0]) as usize - last;
     left_out < positions.len() / MANY_NEIGHBORS
+}
+
+/// Does the same for a block with at most as many rows as `positions` has. This looks at all of
+/// them, so there is no branch that depends on the rows.
+#[inline(always)]
+fn count_in_short_block(positions: &[u32], block_len: usize) -> (count: usize)
+    requires
+        is_ascending(positions@),
+        positions.len() == SHORT_BLOCK,
+        0 < block_len <= SHORT_BLOCK,
+    ensures
+        0 < count <= positions.len(),
+        positions[count - 1] - positions[0] < block_len,
+        count < positions.len() ==> positions[count as int] - positions[0] >= block_len,
+{
+    let first = positions[0];
+    let mut count: u32 = 0;
+    for i in 0..SHORT_BLOCK
+        invariant
+            is_ascending(positions@),
+            positions.len() == SHORT_BLOCK,
+            first == positions[0],
+            0 < block_len <= SHORT_BLOCK,
+            i > 0 ==> count > 0,
+            count <= i,
+            count > 0 ==> positions[count - 1] - first < block_len,
+            count < i ==> positions[count as int] - first >= block_len,
+    {
+        proof {
+            positions_are_apart(positions@, 0, i as int);
+            positions_are_apart(positions@, count as int, i as int);
+        }
+        count += if positions[i] - first < block_len as u32 {
+            1
+        } else {
+            0
+        };
+    }
+    count as usize
 }
 
 /// The selected rows of a row group, and the first row that a page of it has.
@@ -399,12 +451,10 @@ pub fn write_selected_rows<W: ColumnWriter>(
     let row = (rows.positions[start] - rows.page_start) as usize;
     let count = count_in_block(rows.positions, start, row_count - row);
     let picked = slice_subrange(rows.positions, start, start + count);
-    let fewest_in_block = if open.is_fast_in_blocks() {
-        1
-    } else if open.is_fast_in_stretches() && have_long_stretches(picked) {
+    let fewest_in_block = if open.is_fast_in_stretches() && have_long_stretches(picked) {
         usize::MAX
     } else {
-        FEWEST_IN_BLOCK
+        open.find_fewest_in_block()
     };
     if writer.can_pick_rows(open, picked) {
         go_to_row(open, row)?;
