@@ -47,6 +47,7 @@ Three more facts are for chains that do not send the same rows every time, and f
 | `kit_scan.rs` | `scan_rows(dispatcher, table, columns)` | `project(table, read_columns(columns))` | the scan of `examples::scan_table` |
 | `kit_pick.rs` | `pick_columns_of(chain, columns, types)` | `project` / `project_in_order` of columns only; keeps the order | `RecordBatch::project` |
 | `kit_filter.rs` | `keep_rows(chain, conditions, types)` | `filter(rows, conditions)` | `pipeline::row_filter::filter` |
+| `kit_conditions.rs` | `compile_conditions(conditions, types)`; `ColumnCondition` with `check` and `is_true_on` | no node: conditions that only compare a column with a constant of the column's type (whole numbers of up to 64 bits, dates, decimals of the column's scale, text), and `AND` and `OR` of such, in a form that `keep_rows` checks on a row in the column's own type, without `ExecExpression::evaluate`. A plan does not call it: `keep_rows` does, and evaluates the expressions as they are if one of them has no such form | `pipeline::bytes::are_same_bytes` |
 | `kit_compute.rs` | `compute_rows(chain, outputs, types, result_types)` | `project` / `project_in_order` of any expressions; keeps the order. An output that is only a column is handed on as it is, whatever its type | `pipeline::map::project`, `ColumnBuilder` |
 | `kit_join.rs` | `join_on_equal_columns(probe, build, types, keys, outputs)`; `keys_are_compared`, `columns_are_kept`, `one_key_matches`, `two_keys_match` | `project(filter(product(probe, build), equal_columns(..)), joined_columns(..))`; what its conditions and outputs are on a row of each input | `pipeline::join::join`, inner |
 | `kit_join_sides.rs` | `join_keeping_first(first, second, types, keys, outputs)`; `swapped_join_returns_the_same`, `sides_of_join_can_be_swapped` | the same node as `join_on_equal_columns(first, second, ..)`, but the first input is the one kept in memory; a join returns the rows of the join with swapped sides, once its columns are put back in order | `join_on_equal_columns`, `pick_columns_of` |
@@ -202,7 +203,9 @@ what the plan says:
 - Rounding: floats of 64 bits.
 - `AND` and `OR` evaluate all their operands, and fail the query if one is no boolean. `CASE`
   and `COALESCE` stop at the first that counts. A plan has no `IN` and no `BETWEEN`: it has an
-  `OR` of comparisons and an `AND` of two.
+  `OR` of comparisons and an `AND` of two. In `keep_rows`, conditions that only compare columns
+  with constants are true, false or NULL on every row, so there an `AND` stops at the first
+  operand that is false and an `OR` at the first that is true (`kit_conditions.rs`).
 - A call of one of pivot's functions (`Expression::Call`) is a step of its own, with columns as
   its arguments; an expression of the kit cannot have one inside. No `FLOOR` and no `LIKE`.
 - `compute_rows` fails for a batch of more than 131072 rows if it has to calculate a column,
@@ -220,3 +223,42 @@ what the plan says:
   union: a join has to give `sends_exactly` first.
 - `unite_rows` takes two chains; a union of three is two calls.
 - No window. There is no limit without a sort: every `limit` of a plan is over a `sort`.
+
+## Reading pages
+
+The files `page_*.rs` are the scan that decodes only what a plan needs. A plan uses
+`select_rows_with_keys` of `page_select_for_plan.rs` (see "Fewer rows"); the other files are
+below it.
+
+| file | what it is |
+|---|---|
+| `page_select_for_plan.rs` | the step of a plan: chains with keys in, `sends_all_but` out |
+| `page_key_chains.rs` | the chains with the keys: one chain of all of them, the flags of each filter, `ends_after` |
+| `page_select_requested.rs`, `page_requested_ranges.rs` | the operator that asks for row groups, also late, and reads their ranges |
+| `page_prune_row_groups.rs` | leaves out row groups by the smallest and largest key of any filter |
+| `page_select_rows.rs` | `RowSelector`: the filters and the sent columns of one range, and the chain `select_rows_after` for a function without the kit |
+| `page_ranges.rs` | what a range of rows is in the table |
+| `page_key_rows.rs` | reader of the first filter: flags for each entry of a dictionary, one look at a run |
+| `page_sparse_keys.rs` | reader of a later filter or a sent column at some rows: 32-bit integers, and decimals of at most 18 digits stored as such |
+| `page_levels.rs`, `page_level_counts.rs`, `page_runs.rs` | under `page_sparse_keys.rs`: levels counted a run at a time |
+| `page_column_rows.rs` | the reader of the spec library, for every other column |
+| `page_columns.rs`, `page_cursor.rs`, `page_positions.rs` | an earlier reader of whole columns with cursors; only `weekly_store_sales_by_pages` uses it, and it is not for new functions |
+
+A function that uses `page_select_for_plan.rs` copies every file of the table but the last
+row, and has a `mod` line for each.
+
+What a column costs, by its place and by how the file stores it. A page is what one column has
+for one row group (131,072 rows). The times are of one core. They are estimates: the share of
+a reader in a profile, divided by the number of pages it read, on store sales with NULLs in
+4.5% of the rows of a column, spread over all rows:
+
+| place | page with a dictionary | page that stores differences |
+|---|---|---|
+| first filter | every run of positions is looked at once, a packed run key by key; with the marks of the rows about 0.18 ms a page | decoded whole, then every key is tested |
+| later filter, sent column | a page without a row that is left: nothing. Otherwise every run before the last row that is read is passed: about 0.03 ms for the levels, and for the positions up to 0.04 ms where values repeat over neighbouring rows (the columns that all rows of a ticket share), much less where they change from row to row | decoded whole when its first row is read, whatever the number of rows: roughly 0.15 ms a page |
+
+Runs have no index, so a row can only be reached by going past every run before it, and a
+value that is stored as a difference only by adding up all differences before it. The file
+stores differences where a column has too many distinct values in a row group for a dictionary.
+Such a column is the expensive one to send or to filter by later; as the first filter it costs
+the same decode and nothing more.
