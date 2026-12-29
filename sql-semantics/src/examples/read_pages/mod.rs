@@ -17,6 +17,7 @@ pub mod row_groups;
 pub mod row_marks;
 pub mod selected_rows;
 pub mod table;
+pub mod text_stretches;
 pub mod value_reader;
 pub mod variant_nodes;
 pub mod variants;

@@ -303,12 +303,6 @@ impl ValueReader {
         }
     }
 
-    /// Whether going on after a few left out values takes less time than copying the others. The
-    /// next text can be found with just the lengths of those before it.
-    pub fn is_fast_in_stretches(&self) -> bool {
-        matches!(self.kind, ReaderKind::Own(ValuePlace::Texts(_)))
-    }
-
     /// Whether `read_picked` can find each value without reading those before it, and takes less
     /// time for the rows at `picked` than reading all between them.
     pub fn can_pick<T: HeldValue>(

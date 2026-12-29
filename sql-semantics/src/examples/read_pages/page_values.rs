@@ -4,6 +4,8 @@ use super::held_values::{HeldNumber, ValueInColumn};
 #[cfg(verus_only)]
 use super::held_values::{fits, is_stored_as, read_held, value_of_long, value_of_short};
 use super::picked_numbers::{can_pick_numbers, read_picked_numbers};
+use super::selected_rows::have_long_stretches;
+use super::text_stretches::read_text_stretches;
 #[cfg(verus_only)]
 use crate::facts::packed_bits::number_is_a_bit;
 #[cfg(verus_only)]
@@ -1407,7 +1409,11 @@ impl HeldValue for u128 {
         column_type: &Type,
         picked: &[u32],
     ) -> bool {
-        matches!(place, ValuePlace::TextsAfterLengths { .. }) && are_few_picked(picked)
+        match place {
+            ValuePlace::Texts(_) => have_long_stretches(picked),
+            ValuePlace::TextsAfterLengths { .. } => are_few_picked(picked),
+            _ => false,
+        }
     }
 
     fn read_picked_values(
@@ -1420,11 +1426,23 @@ impl HeldValue for u128 {
         buffers: &mut Vec<Bytes>,
     ) -> Result<(), UnaryError> {
         reveal(value_of_page);
-        let ValuePlace::TextsAfterLengths { lengths, next } = place else {
-            return Err(create_error("the texts of a page can only be read in their order"));
-        };
-        let lengths = lengths.as_slice();
-        *next = pick_texts_after_lengths(values, lengths, *next, picked, places, buffers, first)?;
+        match place {
+            ValuePlace::Texts(next) => {
+                *next = read_text_stretches(values, *next, picked, places, buffers, first)?;
+            },
+            ValuePlace::TextsAfterLengths { lengths, next } => {
+                *next = pick_texts_after_lengths(
+                    values,
+                    lengths.as_slice(),
+                    *next,
+                    picked,
+                    places,
+                    buffers,
+                    first,
+                )?;
+            },
+            _ => return Err(create_error("a column of texts has other values")),
+        }
         Ok(())
     }
 
