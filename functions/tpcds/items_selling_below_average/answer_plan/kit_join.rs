@@ -2,7 +2,7 @@
 //! columns, and keeps some columns of each pair: a `project` of a `filter` of a `product`, with
 //! pivot's own join.
 
-use super::kit_rows::sends_exactly;
+use super::kit_rows::{sends_exactly, sends_joined};
 use arrow_array::RecordBatch;
 use arrow_schema::Field;
 use dispatch::{JoinKind, JoinSpec, RecordBatchOperatorSpec};
@@ -67,7 +67,7 @@ pub open spec fn can_be_keys(
 }
 
 /// Describes the columns of `types` at `columns`.
-fn create_fields(types: &Vec<Type>, columns: &Vec<usize>) -> (fields: Vec<Field>)
+pub fn create_fields(types: &Vec<Type>, columns: &Vec<usize>) -> (fields: Vec<Field>)
     requires
         has_columns(types@, columns@),
     ensures
@@ -112,6 +112,13 @@ pub fn join_on_equal_columns(
         sends_types(
             joined,
             pick_columns(probe_types@, probe_output@) + pick_columns(build_types@, build_output@),
+        ),
+        sends_joined(
+            joined,
+            probe,
+            build,
+            equal_columns(probe_keys@, probe_types.len() as int, build_keys@),
+            joined_columns(probe_output@, probe_types.len() as int, build_output@),
         ),
         forall|probe_rows: Rows, build_rows: Rows|
             #![trigger
@@ -186,6 +193,40 @@ pub fn join_on_equal_columns(
         ));
         assert(all_conditions =~= conditions);
         assert(output_columns(spec.kind, probe_read, build_read) =~= columns);
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] joined.can_send(sent, true) implies exists|
+            probe_sent: Seq<Seq<RecordBatch>>,
+            build_sent: Seq<Seq<RecordBatch>>,
+        |
+            {
+                &&& #[trigger] probe.can_send(probe_sent, true)
+                &&& #[trigger] build.can_send(build_sent, true)
+                &&& rows_of_workers(sent) == project(
+                    filter(
+                        product(rows_of_workers(probe_sent), rows_of_workers(build_sent)),
+                        conditions,
+                    ),
+                    columns,
+                )
+            } by {
+            let (probe_sent, build_sent) = choose|
+                probe_sent: Seq<Seq<RecordBatch>>,
+                build_sent: Seq<Seq<RecordBatch>>,
+            |
+                {
+                    &&& #[trigger] probe.can_send(probe_sent, true)
+                    &&& #[trigger] build.can_send(build_sent, true)
+                    &&& rows_of_workers(sent) == project(
+                        join_rows(
+                            spec.kind,
+                            (probe_read, rows_of_workers(probe_sent)),
+                            (build_read, rows_of_workers(build_sent)),
+                            all_conditions,
+                        ),
+                        columns,
+                    )
+                };
+            assert(probe.can_send(probe_sent, true) && build.can_send(build_sent, true));
+        }
         assert forall|probe_rows: Rows, build_rows: Rows|
             #![trigger
                 sends_exactly(probe, probe_rows, probe_types@),

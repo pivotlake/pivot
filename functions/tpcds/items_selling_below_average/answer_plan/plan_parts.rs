@@ -14,6 +14,20 @@ use vstd::prelude::*;
 
 verus! {
 
+/// The value of a column.
+pub open spec fn c(column: int) -> Expression {
+    Expression::Column(column)
+}
+
+/// Whether the column is equal to `other`.
+pub open spec fn is_equal(column: int, other: Expression) -> Expression {
+    Expression::Compare {
+        left: Box::new(Expression::Column(column)),
+        compare_type: CompareType::Equal,
+        right: Box::new(other),
+    }
+}
+
 /// Whether two columns of a row have the same value.
 pub open spec fn are_equal(left: int, right: int) -> Expression {
     Expression::Compare {

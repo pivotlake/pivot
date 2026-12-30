@@ -39,7 +39,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_online` | q74 | 7.65 s | 0.15 s | the same 100 rows in the same order; also for another year (7.67 s → 0.15 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 3.61 s → 4.40 s |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 0.30 s | the same 100 rows in the same order; also for another year (23.4 s → 0.40 s) and for a NULL year (no rows, 0.25 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 10.7 s → 16.5 s |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
-| `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
+| `items_selling_below_average` | q65 | 3.22 s | 0.105 s | the same 100 rows in the same order; also for another month (3.40 s → 0.11 s) and for a NULL month (no rows, 0.032 s). If the stores without a name have too few rows, it reads all stores: 3.65 s → 2.2 s with a limit of 200,000 rows |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 0.34 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.34 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.37 s | the same 100 rows in the same order; also for another month (3.01 s → 0.48 s) |
@@ -206,14 +206,13 @@ Notes:
   the query, which the function checks when it starts and fails on otherwise). The scans then
   read only the sales of the first customers on the days of the two years. The function before
   this one took 0.76 s.
-- `items_selling_below_average` reads the dates first and publishes the first and last date key
-  of the twelve months, so that the scans of the sales skip the other row groups. The scanning
-  workers split the rows by store into chunks of (item, price) entries of 8 bytes and send them to
-  the worker that owns the store, which adds them into one dense array of sums per store. A chunk
-  is not added when it arrives: 64 chunks of a store wait and are then added in the order of the
-  array, 4,096 slots at a time, which is what makes the adding fit the processor's cache. The
-  ending (joins with the stores and the items, sort) is written with `kit/`. The query names the
-  sales and the dates twice, so everything up to the sums runs twice.
+- `items_selling_below_average` first runs the plan for the stores without a name, which come
+  first in the order of the answer: a NULL name is before all others. They have more rows than
+  the query returns, so no other store is in the answer (`first_stores.rs`), and one sale in
+  130 is read whole. If they had too few rows, the plan would be run for all stores. The scan
+  looks at the store of a sale before its date, because every sale of the year passes the test
+  of the date: 0.168 s the other way round. The function before this one added up the sales of
+  all stores in 0.357 s.
 - `brand_sales_in_month` (q52) is a test of the kit, not a result: the whole plan, with its
   aggregate, is written with kit steps on pivot's own operators and a plain scan, in 437 lines.
   It returns the same 100 rows, in 0.73 s where pivot's plan takes 0.05 s, because pivot's plan
@@ -284,9 +283,8 @@ Notes:
   county's name and makes the comparisons and ratios. Only the three quarters of the year are
   read. Half of its samples are in pivot's scan.
 - `items_selling_below_average` reads the sales and the dates once for both of the query's
-  mentions of them (the definition says that they are the same tables) and keeps one set of sums,
-  from which the revenues of the items and the averages of the stores are both read. It took
-  0.82 s when it did everything up to the sums twice.
+  mentions of them (the definition says that they are the same tables): the revenues are shared
+  by the averages and by the join with them. It fails if the two mentions are of other months.
 - `stores_by_return_delay` is a plan on the kit: the returns of the month are selected by their
   day, the sales by the tickets of those returns, and the returns are read once for both. The
   plan's join on three columns is made as a join on two and a filter (`join_then_filter.rs`),
