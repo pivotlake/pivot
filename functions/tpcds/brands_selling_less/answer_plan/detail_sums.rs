@@ -2,10 +2,12 @@
 //! sum of their amounts. A detail that is added again changes nothing. The details of a slot,
 //! which are those of the groups of its two years, have to be added together.
 //!
-//! Most details have an amount and a small quantity. They wait in buckets by group, quantity
-//! and the last bits of the amount, as amounts only. When the slot is done, the amounts of each
-//! bucket are sorted, and each one that differs from the one before it is added to the sums.
-//! The few other details are looked up in an index as they come.
+//! The amount of most details is their small quantity times a price. There is a mark for each
+//! group, quantity and price, which says whether the detail was added: it is all that has to be
+//! looked at. Where a return left another amount, the detail waits in a bucket by group,
+//! quantity and the last bits of the amount, as an amount only. When the slot is done, the
+//! amounts of each bucket are sorted, and each one that differs from the one before it is added
+//! to the sums. The few other details are looked up in an index as they come.
 
 use super::entries::{amount_or_null, number_or_null};
 use super::hashes::{mix, mix_spec};
@@ -451,6 +453,151 @@ spec fn are_buckets_of_groups(
         }
 }
 
+/// How many prices have marks: those from 0 on, in hundredths.
+const PRICE_COUNT: usize = 32768;
+
+/// How many words of marks there are: a mark for each of the two groups of a slot, each of 128
+/// quantities and each price.
+const MARK_WORD_COUNT: usize = 131072;
+
+/// Whether the amount of a detail is its quantity times a price that has a mark.
+spec fn is_priced(detail: Detail) -> bool {
+    &&& detail.has_count
+    &&& detail.has_amount
+    &&& 1 <= detail.count < 128
+    &&& 0 <= detail.amount
+    &&& detail.amount as int % detail.count as int == 0
+    &&& (detail.amount as int / detail.count as int) < PRICE_COUNT
+}
+
+/// The mark of a detail with a price, of a slot whose first group is `first_group`.
+spec fn mark_of(detail: Detail, first_group: int) -> int {
+    ((detail.group - first_group) * 128 + detail.count) * 32768 + detail.amount as int
+        / detail.count as int
+}
+
+spec fn is_marked(marks: Seq<u64>, mark: int) -> bool {
+    (marks[mark / 64] >> ((mark % 64) as u64)) & 1 == 1
+}
+
+/// Whether the marks say of each detail with a price of the slot whether it is one of `details`.
+spec fn are_marks_of(marks: Seq<u64>, details: Seq<Detail>, first_group: int) -> bool {
+    &&& marks.len() == MARK_WORD_COUNT
+    &&& forall|detail: Detail|
+        is_priced(detail) && first_group <= detail.group < first_group + 2 ==> #[trigger] is_marked(
+            marks,
+            mark_of(detail, first_group),
+        ) == details.contains(detail)
+}
+
+/// Whether no detail with a price waits in a bucket.
+spec fn wait_without_price(amounts: Seq<Vec<i64>>, first_group: int) -> bool {
+    forall|bucket: int, place: int|
+        0 <= bucket < amounts.len() && 0 <= place < amounts[bucket]@.len() ==> !is_priced(
+            detail_of_bucket(bucket, #[trigger] amounts[bucket]@[place], first_group),
+        )
+}
+
+/// A detail with a price has a mark of its own.
+proof fn mark_is_of_one_detail(detail: Detail, other: Detail, first_group: int)
+    requires
+        is_priced(detail),
+        is_priced(other),
+        first_group <= detail.group < first_group + 2,
+        first_group <= other.group < first_group + 2,
+    ensures
+        0 <= mark_of(detail, first_group) < 64 * MARK_WORD_COUNT,
+        mark_of(detail, first_group) == mark_of(other, first_group) ==> detail == other,
+{
+    let (count, amount) = (detail.count as int, detail.amount as int);
+    let (other_count, other_amount) = (other.count as int, other.amount as int);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(amount, count);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(other_amount, other_count);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(amount, count);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(other_amount, other_count);
+    if mark_of(detail, first_group) == mark_of(other, first_group) {
+        assert(amount / count == other_amount / other_count);
+        assert(detail.group == other.group);
+        assert(count == other_count);
+        assert(amount == other_amount);
+    }
+}
+
+/// Dividing by the quantity says whether a detail has a price.
+proof fn price_is_found(count: u32, amount: u32)
+    requires
+        1 <= count < 128,
+    ensures
+        (amount / count) * count <= amount,
+        ((amount / count) * count == amount) == (amount as int % count as int == 0),
+{
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(amount as int, count as int);
+    assert((amount / count) * count == count * (amount / count)) by (nonlinear_arith);
+    vstd::arithmetic::div_mod::lemma_mod_bound(amount as int, count as int);
+}
+
+/// An amount that has a price is not more than the largest quantity times the largest price.
+proof fn priced_amount_is_small(detail: Detail)
+    requires
+        is_priced(detail),
+    ensures
+        detail.amount < 4194304,
+{
+    let (count, amount) = (detail.count as int, detail.amount as int);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(amount, count);
+    assert(count * (amount / count) <= 127 * 32767) by (nonlinear_arith)
+        requires
+            1 <= count <= 127,
+            amount / count <= 32767,
+    ;
+}
+
+/// A word with one more bit has that bit, and of the others those that it had.
+proof fn word_gets_a_bit(word: u64, bit: u64)
+    requires
+        bit < 64,
+    ensures
+        forall|other: u64|
+            other < 64 ==> ((#[trigger] ((word | (1u64 << bit)) >> other)) & 1 == 1) == (other == bit
+                || (word >> other) & 1 == 1),
+{
+    assert forall|other: u64| other < 64 implies ((#[trigger] ((word | (1u64 << bit)) >> other)) & 1
+        == 1) == (other == bit || (word >> other) & 1 == 1) by {
+        assert(((word | (1u64 << bit)) >> other) & 1 == 1 <==> (other == bit || (word >> other) & 1
+            == 1)) by (bit_vector)
+            requires
+                bit < 64,
+                other < 64,
+        ;
+    }
+}
+
+/// Marks that are all clear say that no detail of the slot is held.
+proof fn clear_marks_are_of_no_detail(marks: Seq<u64>, details: Seq<Detail>, first_group: int)
+    requires
+        marks.len() == MARK_WORD_COUNT,
+        forall|word: int| 0 <= word < marks.len() ==> #[trigger] marks[word] == 0,
+        forall|i: int| 0 <= i < details.len() ==> (#[trigger] details[i]).group < first_group,
+    ensures
+        are_marks_of(marks, details, first_group),
+{
+    assert forall|detail: Detail|
+        is_priced(detail) && first_group <= detail.group < first_group + 2 implies #[trigger] is_marked(
+        marks,
+        mark_of(detail, first_group),
+    ) == details.contains(detail) by {
+        mark_is_of_one_detail(detail, detail, first_group);
+        let mark = mark_of(detail, first_group);
+        let bit = (mark % 64) as u64;
+        assert(marks[mark / 64] == 0);
+        assert((0u64 >> bit) & 1 == 0) by (bit_vector);
+        if details.contains(detail) {
+            let i = details.index_of(detail);
+            assert(details[i].group < first_group);
+        }
+    }
+}
+
 /// A detail that waits in a bucket is the detail that its amount stands for there.
 proof fn detail_has_its_bucket(detail: Detail, first_group: int)
     requires
@@ -573,6 +720,8 @@ pub struct DetailSums {
     /// The amounts of the details of the slot that is being added which wait in buckets: the
     /// group, the quantity and the last bits of the amount of a detail say which is its bucket.
     amounts: Vec<Vec<i64>>,
+    /// The marks of the details of the slot that is being added which have a price.
+    marks: Vec<u64>,
     /// The other details of the slot that is being added, which the index finds.
     recent: Vec<Detail>,
     index: HashIndex,
@@ -653,8 +802,10 @@ impl DetailSums {
                 &&& (#[trigger] self.details@[i]).group < self.end_group
                 &&& self.details@[i].group >= self.first_group ==> self.recent@.contains(
                     self.details@[i],
-                )
+                ) || is_priced(self.details@[i])
             }
+        &&& are_marks_of(self.marks@, self.details@, self.first_group as int)
+        &&& wait_without_price(self.amounts@, self.first_group as int)
         &&& self.are_sums_of_details()
     }
 
@@ -769,8 +920,17 @@ impl DetailSums {
         {
             amounts.push(Vec::new());
         }
+        let mut marks: Vec<u64> = Vec::with_capacity(MARK_WORD_COUNT);
+        for word in 0..MARK_WORD_COUNT
+            invariant
+                marks@.len() == word,
+                forall|w: int| 0 <= w < word ==> #[trigger] marks@[w] == 0,
+        {
+            marks.push(0);
+        }
         let sums = DetailSums {
             amounts,
+            marks,
             recent: Vec::new(),
             index: HashIndex::new(allocator),
             first_group: 0,
@@ -781,6 +941,7 @@ impl DetailSums {
             details: Ghost(Seq::empty()),
         };
         proof {
+            clear_marks_are_of_no_detail(sums.marks@, sums.details@, 0);
             let no_rows = Multiset::<Row>::empty();
             assert(!has_values(Expression::Column(5), no_rows));
             assert(!has_values(Expression::Column(6), no_rows));
@@ -817,6 +978,7 @@ impl DetailSums {
                 &&& final(self).sums@.len() == old(self).sums@.len()
                 &&& final(self).row_of@ == old(self).row_of@
                 &&& final(self).amounts == old(self).amounts
+                &&& final(self).marks == old(self).marks
                 &&& final(self).recent == old(self).recent
                 &&& final(self).index == old(self).index
                 &&& final(self).first_group == old(self).first_group
@@ -886,6 +1048,27 @@ impl DetailSums {
         self.settle_slot(allocator)
     }
 
+    /// Takes every mark back.
+    fn clear_marks(&mut self)
+        requires
+            old(self).marks.len() == MARK_WORD_COUNT,
+        ensures
+            *final(self) == (DetailSums { marks: final(self).marks, ..*old(self) }),
+            final(self).marks@.len() == MARK_WORD_COUNT,
+            forall|word: int| 0 <= word < MARK_WORD_COUNT ==> #[trigger] final(self).marks@[word] == 0,
+    {
+        let mut marks: Vec<u64> = Vec::new();
+        core::mem::swap(&mut self.marks, &mut marks);
+        for word in 0..MARK_WORD_COUNT
+            invariant
+                marks@.len() == MARK_WORD_COUNT,
+                forall|w: int| 0 <= w < word ==> #[trigger] marks@[w] == 0,
+        {
+            marks[word] = 0;
+        }
+        self.marks = marks;
+    }
+
     /// Settles the details, as `settle` does. No group before the end of the slot that was
     /// being added can have a detail after this.
     fn settle_slot(&mut self, allocator: &mut SlabAllocator) -> (result: Result<(), UnaryError>)
@@ -900,6 +1083,8 @@ impl DetailSums {
                 &&& forall|detail: Detail| #[trigger] final(self).has(detail) == old(self).has(detail)
                 &&& final(self).first_group == old(self).end_group
                 &&& final(self).end_group == old(self).end_group
+                &&& forall|word: int|
+                    0 <= word < MARK_WORD_COUNT ==> #[trigger] final(self).marks@[word] == 0
             },
     {
         let ghost before = *self;
@@ -911,6 +1096,7 @@ impl DetailSums {
                 first == before.first_group,
                 start == before.details@.len(),
                 self.recent == before.recent,
+                self.marks == before.marks,
                 self.index == before.index,
                 self.first_group == before.first_group,
                 self.end_group == before.end_group,
@@ -958,6 +1144,7 @@ impl DetailSums {
                     first == before.first_group,
                     start == before.details@.len(),
                     self.recent == before.recent,
+                    self.marks == before.marks,
                     self.index == before.index,
                     self.first_group == before.first_group,
                     self.end_group == before.end_group,
@@ -1024,6 +1211,7 @@ impl DetailSums {
                             assert(held[i] == detail);
                             if i < start {
                                 assert(before.details@[i] == detail);
+                                assert(!is_priced(detail));
                                 let j = before.recent@.index_of(detail);
                                 assert(!is_bucketed(before.recent@[j]));
                             } else {
@@ -1094,6 +1282,7 @@ impl DetailSums {
             self.recent.clear();
             self.index = HashIndex::new(allocator);
         }
+        self.clear_marks();
         self.first_group = self.end_group;
         proof {
             assert forall|detail: Detail| !is_waiting(self.amounts@, self.first_group as int, detail) by {
@@ -1118,6 +1307,7 @@ impl DetailSums {
                     bucket_has_its_details(bucket, before.amounts@[bucket]@[place], first);
                 }
             }
+            clear_marks_are_of_no_detail(self.marks@, self.details@, self.first_group as int);
             assert forall|detail: Detail| #[trigger] self.has(detail) == before.has(detail) by {
                 if before.details@.contains(detail) {
                     let i = before.details@.index_of(detail);
@@ -1189,6 +1379,7 @@ impl DetailSums {
             } by {
                 assert(settled.details@[i].group < settled.end_group);
             }
+            clear_marks_are_of_no_detail(self.marks@, self.details@, self.first_group as int);
         }
         Ok(())
     }
@@ -1198,6 +1389,7 @@ impl DetailSums {
         requires
             old(self).is_consistent(),
             is_bucketed(detail),
+            !is_priced(detail),
             old(self).first_group <= detail.group < old(self).end_group,
             detail.group < old(self).sums@.len(),
         ensures
@@ -1241,7 +1433,98 @@ impl DetailSums {
                 }
             }
             one_more_detail_waits(old(self).amounts@, self.amounts@, bucket as int, first, detail);
+            assert forall|other: int, place: int|
+                0 <= other < self.amounts@.len() && 0 <= place < self.amounts@[other]@.len() implies !is_priced(
+                detail_of_bucket(other, #[trigger] self.amounts@[other]@[place], first),
+            ) by {
+                if other != bucket || place < waiting.len() {
+                    assert(self.amounts@[other]@[place] == old(self).amounts@[other]@[place]);
+                }
+            }
         }
+    }
+
+    /// Adds a detail with a price of the slot that is being added, if its mark says that it is
+    /// not held. Fails if a sum is too large for 64 bits.
+    #[inline(always)]
+    fn add_to_marks(&mut self, detail: Detail, price: u32) -> (result: Result<(), UnaryError>)
+        requires
+            old(self).is_consistent(),
+            is_priced(detail),
+            price == detail.amount as int / detail.count as int,
+            old(self).first_group <= detail.group < old(self).end_group,
+            detail.group < old(self).sums@.len(),
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_consistent()
+                &&& final(self).group_count() == old(self).group_count()
+                &&& final(self).row_function() == old(self).row_function()
+                &&& forall|other: Detail| #[trigger]
+                    final(self).has(other) == (old(self).has(other) || other == detail)
+            },
+    {
+        let ghost opened = *self;
+        let ghost first = self.first_group as int;
+        let offset = (detail.group as u64 - self.first_group) as usize;
+        let mark = (offset * 128 + detail.count as usize) * 32768 + price as usize;
+        proof {
+            mark_is_of_one_detail(detail, detail, first);
+            assert(mark == mark_of(detail, first));
+        }
+        let word = self.marks[mark / 64];
+        let bit = (mark % 64) as u64;
+        if (word >> bit) & 1 == 1 {
+            assert(is_marked(self.marks@, mark_of(detail, first)));
+            return Ok(());
+        }
+        assert(!is_marked(self.marks@, mark_of(detail, first)));
+        self.sum_detail(detail)?;
+        self.marks[mark / 64] = word | (1u64 << bit);
+        proof {
+            longer_list_has_the_details(opened.details@, detail);
+            word_gets_a_bit(word, bit);
+            assert forall|other: Detail|
+                is_priced(other) && first <= other.group < first + 2 implies #[trigger] is_marked(
+                self.marks@,
+                mark_of(other, first),
+            ) == self.details@.contains(other) by {
+                mark_is_of_one_detail(other, detail, first);
+                let at = mark_of(other, first);
+                assert(is_marked(opened.marks@, at) == opened.details@.contains(other));
+                let other_bit = (at % 64) as u64;
+                if at / 64 == mark as int / 64 {
+                    assert(((word | (1u64 << bit)) >> other_bit) & 1 == 1 <==> (other_bit == bit || (
+                    word >> other_bit) & 1 == 1));
+                }
+                if self.details@.contains(other) && other != detail {
+                    let i = self.details@.index_of(other);
+                    assert(opened.details@[i] == other);
+                }
+            }
+            assert forall|i: int| 0 <= i < self.recent@.len() implies self.details@.contains(
+                #[trigger] self.recent@[i],
+            ) && !is_bucketed(self.recent@[i]) by {
+                assert(opened.details@.contains(opened.recent@[i]));
+            }
+            assert forall|i: int| 0 <= i < self.details@.len() implies {
+                &&& (#[trigger] self.details@[i]).group < self.end_group
+                &&& self.details@[i].group >= self.first_group ==> self.recent@.contains(
+                    self.details@[i],
+                ) || is_priced(self.details@[i])
+            } by {
+                if i < opened.details@.len() {
+                    assert(self.details@[i] == opened.details@[i]);
+                }
+            }
+            assert forall|other: Detail| #[trigger]
+                self.has(other) == (opened.has(other) || other == detail) by {
+                if self.details@.contains(other) && other != detail {
+                    let i = self.details@.index_of(other);
+                    assert(opened.details@[i] == other);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Adds a detail, if it is not held. Fails if a sum is too large for 64 bits, or if pivot has
@@ -1271,6 +1554,21 @@ impl DetailSums {
             self.start_slot_of_group(allocator, detail.group)?;
         }
         if detail.has_count && detail.has_amount && detail.count >= 0 && detail.count < 128 {
+            if detail.count > 0 && detail.amount >= 0 && detail.amount < 4194304 {
+                let (count, amount) = (detail.count as u32, detail.amount as u32);
+                let price = amount / count;
+                proof {
+                    price_is_found(count, amount);
+                }
+                if price < 32768 && price * count == amount {
+                    return self.add_to_marks(detail, price);
+                }
+            }
+            proof {
+                if is_priced(detail) {
+                    priced_amount_is_small(detail);
+                }
+            }
             self.add_to_bucket(detail);
             Ok(())
         } else {
@@ -1330,16 +1628,32 @@ impl DetailSums {
                 &&& (#[trigger] self.details@[i]).group < self.end_group
                 &&& self.details@[i].group >= self.first_group ==> self.recent@.contains(
                     self.details@[i],
-                )
+                ) || is_priced(self.details@[i])
             } by {
                 if i < opened.details@.len() {
                     assert(self.details@[i] == opened.details@[i]);
-                    if opened.details@[i].group >= opened.first_group {
+                    if opened.details@[i].group >= opened.first_group && !is_priced(
+                        opened.details@[i],
+                    ) {
                         let at = opened.recent@.index_of(opened.details@[i]);
                         assert(self.recent@[at] == opened.details@[i]);
                     }
                 } else {
                     assert(self.recent@[opened.recent@.len() as int] == detail);
+                }
+            }
+            let first = self.first_group as int;
+            assert forall|other: Detail|
+                is_priced(other) && first <= other.group < first + 2 implies #[trigger] is_marked(
+                self.marks@,
+                mark_of(other, first),
+            ) == self.details@.contains(other) by {
+                assert(is_marked(opened.marks@, mark_of(other, first)) == opened.details@.contains(
+                    other,
+                ));
+                if self.details@.contains(other) {
+                    let i = self.details@.index_of(other);
+                    assert(opened.details@[i] == other);
                 }
             }
             assert forall|other: Detail| #[trigger]

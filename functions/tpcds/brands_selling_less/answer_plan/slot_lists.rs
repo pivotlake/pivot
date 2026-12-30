@@ -1,7 +1,7 @@
 //! The sales and returns that a worker got, by the slot of their item and by their kind, so that
 //! the rows of one slot can be worked on together.
 
-use super::entries::{Entry, EntryChunk, is_entry_of};
+use super::entries::{Entry, EntryChunk, PackedEntry, is_entry_of, is_packed, unpack};
 use super::slot_table::SlotTable;
 use super::wanted::{Wanted, is_row_for};
 use dispatch::UnaryError;
@@ -12,95 +12,7 @@ use vstd::prelude::*;
 verus! {
 
 /// How many entries a block has room for.
-const BLOCK_SIZE: usize = 64;
-
-/// An entry in 16 bytes.
-#[derive(Clone, Copy)]
-pub struct PackedEntry {
-    pub order: i32,
-    pub quantity: i32,
-    /// In hundredths.
-    pub amount: i32,
-    /// Sixteen times the key of the item, plus 1 if there is an order, 2 if there is a
-    /// quantity, 4 if there is an amount, and 8 for the earlier year.
-    pub item_and_marks: u32,
-}
-
-/// The entry that was packed.
-pub open spec fn unpack(packed: PackedEntry) -> Entry {
-    let marks = packed.item_and_marks % 16;
-    Entry {
-        amount: packed.amount as i64,
-        item: packed.item_and_marks / 16,
-        order: packed.order,
-        quantity: packed.quantity,
-        year: (marks / 8) as u8,
-        has_order: marks % 2 == 1,
-        has_quantity: (marks / 2) % 2 == 1,
-        has_amount: (marks / 4) % 2 == 1,
-    }
-}
-
-#[inline(always)]
-pub fn unpack_entry(packed: &PackedEntry) -> (entry: Entry)
-    ensures
-        entry == unpack(*packed),
-{
-    let marks = packed.item_and_marks % 16;
-    Entry {
-        amount: packed.amount as i64,
-        item: packed.item_and_marks / 16,
-        order: packed.order,
-        quantity: packed.quantity,
-        year: (marks / 8) as u8,
-        has_order: marks % 2 == 1,
-        has_quantity: (marks / 2) % 2 == 1,
-        has_amount: (marks / 4) % 2 == 1,
-    }
-}
-
-/// Packs an entry, or returns `None` if the key of its item needs more than 28 bits, its amount
-/// more than 32, or its year is not one of the two.
-#[inline(always)]
-fn pack_entry(entry: &Entry) -> (packed: Option<PackedEntry>)
-    ensures
-        packed matches Some(packed) ==> unpack(packed) == *entry,
-{
-    if entry.item >= 0x1000_0000 || entry.year > 1 || entry.amount < i32::MIN as i64 || entry.amount
-        > i32::MAX as i64 {
-        return None;
-    }
-    let order_mark: u32 = if entry.has_order {
-        1
-    } else {
-        0
-    };
-    let quantity_mark: u32 = if entry.has_quantity {
-        2
-    } else {
-        0
-    };
-    let amount_mark: u32 = if entry.has_amount {
-        4
-    } else {
-        0
-    };
-    let marks = order_mark + quantity_mark + amount_mark + 8 * entry.year as u32;
-    let packed = PackedEntry {
-        order: entry.order,
-        quantity: entry.quantity,
-        amount: entry.amount as i32,
-        item_and_marks: entry.item * 16 + marks,
-    };
-    assert(packed.item_and_marks % 16 == marks && packed.item_and_marks / 16 == entry.item);
-    Some(packed)
-}
-
-/// Whether these are the entries, packed.
-pub open spec fn is_packed(packed: Seq<PackedEntry>, entries: Seq<Entry>) -> bool {
-    &&& packed.len() == entries.len()
-    &&& forall|i: int| 0 <= i < packed.len() ==> unpack(#[trigger] packed[i]) == entries[i]
-}
+const BLOCK_SIZE: usize = 256;
 
 /// Entries of one kind, packed, and the row of each.
 pub struct EntryBlock {
@@ -595,8 +507,7 @@ impl SlotLists {
         }
     }
 
-    /// Adds the rows of a chunk. Fails if a row has an item that the slots do not have, or a
-    /// number that `pack_entry` has no room for.
+    /// Adds the rows of a chunk. Fails if a row has an item that the slots do not have.
     pub fn add_chunk(
         &mut self,
         chunk: &EntryChunk,
@@ -642,7 +553,7 @@ impl SlotLists {
                 }
             }
         }
-        for j in 0..chunk.entries.len()
+        for j in 0..chunk.packed.len()
             invariant
                 self.is_well_formed(*slots, wanted, more),
                 more == chunks.push(*chunk),
@@ -664,9 +575,11 @@ impl SlotLists {
                         #[trigger] chunk.rows@[i],
                     ),
         {
-            let entry = chunk.entries[j];
+            let packed = chunk.packed[j];
+            let ghost entry = chunk.entries@[j as int];
+            assert(unpack(packed) == entry);
             let ghost row = chunk.rows@[j as int];
-            let Some(slot) = slots.find(entry.item) else {
+            let Some(slot) = slots.find(packed.item_and_marks / 16) else {
                 return Err(create_error("a sale or a return has an item that is not of the category"));
             };
             proof {
@@ -676,9 +589,6 @@ impl SlotLists {
                 assert(more[chunks.len() as int] == *chunk);
                 assert(more[chunks.len() as int].rows@[j as int] == row);
             }
-            let Some(packed) = pack_entry(&entry) else {
-                return Err(create_error("a sale or a return has a number that the lists have no room for"));
-            };
             let ghost before = *self;
             self.add_entry(
                 slot,

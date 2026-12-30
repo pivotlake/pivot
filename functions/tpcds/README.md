@@ -50,7 +50,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.163 s | the same 100 rows in the same order; also for other households, years and cities (0.12 s to 0.19 s), and for a NULL city. With a limit of 60,000 the first run finds too few rows and the sales to all customers are read: 0.52 s, the same rows as the plan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.101 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 0.50 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.58 s) |
-| `brands_selling_less` | q75 | 5.40 s | 1.21 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.23 s) |
+| `brands_selling_less` | q75 | 5.40 s | 1.12 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.15 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.11 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.072 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.125 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
@@ -473,6 +473,13 @@ Notes:
   processor cannot guess when; the marks of a decimal column are written run by run; and where
   the marks of a page are one long run, as those of the days and the tickets are, the place of a
   value is counted from the start of the run.
+- `brands_selling_less` finds the details that repeat with one bit each instead of by sorting
+  (1.21 s to 1.12 s). The amount of a sale without a return is its quantity times a price in
+  cents, so year, quantity and price make up a number below 2^23 for the group that is being
+  added, and a table of 1 MB has a bit for each. Only a detail whose amount is not a multiple of
+  its quantity, or whose price is above 327.67, still waits to be sorted, so data without this
+  property is slower but not wrong. The sender now packs an entry into 16 bytes itself, and the
+  lists have blocks of 256 entries.
 - `items_in_stock_sold_in_stores` and `items_in_stock_sold_by_catalog` join all sales of a
   channel only to know which of a few items in stock were ever sold, and group by the item's
   columns without a function. The function reads the items in stock with the selective scan

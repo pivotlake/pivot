@@ -5,10 +5,12 @@
 //! set has no return in the list.
 
 use super::details::{are_same, is_return_of};
-use super::entries::{Entry, amount_or_null, is_entry_of, number_or_null};
+use super::entries::{
+    Entry, PackedEntry, amount_or_null, is_entry_of, is_packed, number_or_null, unpack_entry,
+};
 use super::hashes::{mix, mix_spec};
 use super::kind_details::dated_of;
-use super::slot_lists::{PackedEntry, are_block_entries, is_packed, unpack_entry};
+use super::slot_lists::are_block_entries;
 use super::wanted::Wanted;
 use dispatch::UnaryError;
 use sql_semantics::examples::hash_index::HashIndex;

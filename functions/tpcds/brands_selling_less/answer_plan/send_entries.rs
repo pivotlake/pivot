@@ -5,7 +5,8 @@
 
 use super::date_bounds::DateBounds;
 use super::entries::{
-    Entry, EntryChunk, amount_or_null, are_entries_for, is_entry_of, number_or_null, rows_in_chunk,
+    Entry, EntryChunk, PackedEntry, amount_or_null, are_entries_for, is_entry_of, is_packed,
+    number_or_null, pack_entry, rows_in_chunk, unpack,
 };
 use super::read_rows::{
     Lookups, digits_are_the_amount, is_read_row, is_return_row, is_sale_row, return_types,
@@ -80,7 +81,8 @@ pub open spec fn sends_entries(wanted: Wanted, kind: int) -> OperatorDefinition<
 
 /// The entries that wait to be sent to one worker.
 pub struct EntryBuffer {
-    pub entries: Vec<Entry>,
+    pub packed: Vec<PackedEntry>,
+    pub entries: Ghost<Seq<Entry>>,
     /// The row of each entry.
     pub rows: Ghost<Seq<Row>>,
 }
@@ -90,17 +92,17 @@ pub open spec fn rows_in_buffer() -> spec_fn(EntryBuffer) -> Rows {
     |buffer: EntryBuffer| buffer.rows@.to_multiset()
 }
 
+/// Whether a buffer has entries, packed, of rows that `owner` needs.
+pub open spec fn is_buffer_of(buffer: EntryBuffer, kind: int, owner: int, wanted: Wanted) -> bool {
+    &&& are_entries_for(buffer.entries@, buffer.rows@, kind, owner, wanted)
+    &&& is_packed(buffer.packed@, buffer.entries@)
+}
+
 /// Whether there is a buffer for each worker, with entries for rows that the worker needs.
 pub open spec fn are_buffers(buffers: Seq<EntryBuffer>, kind: int, wanted: Wanted) -> bool {
     &&& buffers.len() == wanted.worker_count
     &&& forall|w: int|
-        0 <= w < buffers.len() ==> are_entries_for(
-            (#[trigger] buffers[w]).entries@,
-            buffers[w].rows@,
-            kind,
-            w,
-            wanted,
-        )
+        0 <= w < buffers.len() ==> is_buffer_of(#[trigger] buffers[w], kind, w, wanted)
 }
 
 /// Buffers without entries have no rows.
@@ -137,10 +139,15 @@ fn create_buffers(worker_count: usize, Ghost(kind): Ghost<int>, Ghost(wanted): G
         invariant
             buffers@.len() == worker,
             forall|w: int|
-                0 <= w < buffers@.len() ==> (#[trigger] buffers@[w]).entries@.len() == 0
+                0 <= w < buffers@.len() ==> (#[trigger] buffers@[w]).packed@.len() == 0
+                    && buffers@[w].entries@.len() == 0
                     && buffers@[w].rows@.len() == 0,
     {
-        buffers.push(EntryBuffer { entries: Vec::new(), rows: Ghost(Seq::empty()) });
+        buffers.push(EntryBuffer {
+            packed: Vec::new(),
+            entries: Ghost(Seq::empty()),
+            rows: Ghost(Seq::empty()),
+        });
     }
     proof {
         empty_buffers_have_no_rows(buffers@);
@@ -187,7 +194,8 @@ proof fn chunks_of_both_are_right(
 fn put_entry(
     buffers: &mut Vec<EntryBuffer>,
     owner: usize,
-    entry: Entry,
+    packed: PackedEntry,
+    Ghost(entry): Ghost<Entry>,
     Ghost(row): Ghost<Row>,
     Ghost(kind): Ghost<int>,
     Ghost(wanted): Ghost<Wanted>,
@@ -195,6 +203,7 @@ fn put_entry(
     requires
         are_buffers(old(buffers)@, kind, wanted),
         owner < wanted.worker_count,
+        unpack(packed) == entry,
         is_entry_of(entry, kind, row, wanted),
         is_row_for(wanted, kind, owner as int, row),
     ensures
@@ -209,9 +218,10 @@ fn put_entry(
     let ghost given = before[owner as int];
     assert(are_entries_for(given.entries@, given.rows@, kind, owner as int, wanted));
     let buffer = &mut buffers[owner];
-    buffer.entries.push(entry);
+    buffer.packed.push(packed);
+    buffer.entries = Ghost(buffer.entries@.push(entry));
     buffer.rows = Ghost(buffer.rows@.push(row));
-    let count = buffer.entries.len();
+    let count = buffer.packed.len();
     proof {
         let after = buffers@;
         let more = Multiset::<Row>::empty().insert(row);
@@ -222,13 +232,7 @@ fn put_entry(
             before,
             rows_in_buffer(),
         ).insert(row));
-        assert forall|w: int| 0 <= w < after.len() implies are_entries_for(
-            (#[trigger] after[w]).entries@,
-            after[w].rows@,
-            kind,
-            w,
-            wanted,
-        ) by {
+        assert forall|w: int| 0 <= w < after.len() implies is_buffer_of(#[trigger] after[w], kind, w, wanted) by {
             if w != owner {
                 assert(after[w] == before[w]);
             } else {
@@ -240,6 +244,13 @@ fn put_entry(
                 ) && is_row_for(wanted, kind, w, after[w].rows@[i]) by {
                     if i < given.entries@.len() {
                         assert(is_entry_of(given.entries@[i], kind, given.rows@[i], wanted));
+                    }
+                }
+                assert forall|i: int| 0 <= i < after[w].packed@.len() implies unpack(
+                    #[trigger] after[w].packed@[i],
+                ) == after[w].entries@[i] by {
+                    if i < given.packed@.len() {
+                        assert(unpack(given.packed@[i]) == given.entries@[i]);
                     }
                 }
             }
@@ -279,9 +290,19 @@ fn send_chunk(
         },
 {
     let ghost before = buffers@;
-    let mut buffer = EntryBuffer { entries: Vec::with_capacity(capacity), rows: Ghost(Seq::empty()) };
+    let mut buffer = EntryBuffer {
+        packed: Vec::with_capacity(capacity),
+        entries: Ghost(Seq::empty()),
+        rows: Ghost(Seq::empty()),
+    };
     core::mem::swap(&mut buffers[owner], &mut buffer);
-    let chunk = EntryChunk { owner, kind, entries: buffer.entries, rows: buffer.rows };
+    let chunk = EntryChunk {
+        owner,
+        kind,
+        packed: buffer.packed,
+        entries: buffer.entries,
+        rows: buffer.rows,
+    };
     let ghost sent_chunk = chunk;
     proof {
         let after = buffers@;
@@ -293,20 +314,8 @@ fn send_chunk(
             more,
         ));
         one_item_gets_more(after, before, owner as int, rows_in_buffer(), more);
-        assert(are_entries_for(
-            before[owner as int].entries@,
-            before[owner as int].rows@,
-            kind as int,
-            owner as int,
-            wanted,
-        ));
-        assert forall|w: int| 0 <= w < after.len() implies are_entries_for(
-            (#[trigger] after[w]).entries@,
-            after[w].rows@,
-            kind as int,
-            w,
-            wanted,
-        ) by {
+        assert(is_buffer_of(before[owner as int], kind as int, owner as int, wanted));
+        assert forall|w: int| 0 <= w < after.len() implies is_buffer_of(#[trigger] after[w], kind as int, w, wanted) by {
             if w != owner {
                 assert(after[w] == before[w]);
             }
@@ -347,7 +356,18 @@ fn add_entry(
 {
     let ghost nothing = Multiset::<Row>::empty();
     let ghost sent_before = sender.sent();
-    let count = put_entry(buffers, owner, entry, Ghost(row), Ghost(kind as int), Ghost(wanted));
+    let Some(packed) = pack_entry(&entry) else {
+        return Err(create_error("a sale or a return has a number that an entry has no room for"));
+    };
+    let count = put_entry(
+        buffers,
+        owner,
+        packed,
+        Ghost(entry),
+        Ghost(row),
+        Ghost(kind as int),
+        Ghost(wanted),
+    );
     let ghost waiting = rows_of_items(buffers@, rows_in_buffer());
     if count < CHUNK_SIZE {
         proof {
@@ -841,14 +861,8 @@ fn send_all_chunks(
             forall|w: int| 0 <= w < owner ==> (#[trigger] buffers[w]).rows@.len() == 0,
     {
         let ghost before = buffers@;
-        assert(are_entries_for(
-            before[owner as int].entries@,
-            before[owner as int].rows@,
-            kind as int,
-            owner as int,
-            wanted,
-        ));
-        if buffers[owner].entries.len() > 0 {
+        assert(is_buffer_of(before[owner as int], kind as int, owner as int, wanted));
+        if buffers[owner].packed.len() > 0 {
             let chunk = send_chunk(buffers, owner, kind, 0, sender, Ghost(wanted))?;
             proof {
                 let sent_rows = rows_of_items(sent, rows_in_chunk());

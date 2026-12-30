@@ -9,8 +9,9 @@ use super::details::are_same;
 use super::entries::{EntryChunk, is_entry_of};
 use super::returned::ReturnList;
 use super::slot_lists::{
-    EntryBlock, SlotLists, has_row, is_block_of, is_row_of_chunks, unpack_entry,
+    EntryBlock, SlotLists, has_row, is_block_of, is_row_of_chunks,
 };
+use super::entries::unpack_entry;
 use super::sale_details::{
     SaleSource, add_details_of_sale, are_known_details, detail_row, detail_rows_differ,
     has_details_of, held_rows_stay, holds_all_of,
