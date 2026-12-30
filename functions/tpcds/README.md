@@ -47,7 +47,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_by_coupon_and_profit` | q79 | 1.47 s | 0.18 s | the same 100 rows in the same order; also for other values (1.93 s → 0.23 s), for a NULL value (1.34 s → 0.18 s) and for values that no household has (no rows, 0.11 s) |
 | `bulk_shoppers` | q34 | 0.55 s | 0.135 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_away_from_home` | q46 | 0.91 s | 0.225 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_away_from_home` | q46 | 0.91 s | 0.163 s | the same 100 rows in the same order; also for other households, years and cities (0.12 s to 0.19 s), and for a NULL city. With a limit of 60,000 the first run finds too few rows and the sales to all customers are read: 0.52 s, the same rows as the plan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.124 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 0.55 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.64 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
@@ -106,6 +106,12 @@ Notes:
   Both runs use the same chain (`count_groups.rs`): it reads the four small tables into dense
   lookups, each worker counts into six counters per group, and one worker merges them. It took
   0.22 s when it counted the sales of all warehouses.
+- `shoppers_away_from_home` first runs the plan for the customers with neither a last nor a first
+  name, which come first in the order of the answer (`no_names.rs`). The scan of the sales is
+  given these customers as well, right after the stores, and so reads the other columns only for
+  the sales to them. A ticket is of one customer, so their tickets are added up from all of
+  their sales (`plan_for_customers.rs`). If the first run has too few rows, the plan is run for
+  all customers; if not, the second run is given no day and reads no sale. It took 0.20 s before.
 - `web_shipping_delays` counts the web sales with the same operators, for all warehouses at once.
 - `customers_returning_most_by_catalog` needs the sums of all returns of the year only for the
   average of each state, and the sums of customers only for those in one state. Two operators of
