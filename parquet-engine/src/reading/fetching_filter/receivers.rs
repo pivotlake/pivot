@@ -39,6 +39,19 @@ pub(super) struct InMemoryInjectorWithNextReads<Injector> {
     /// How many row groups of the scan are unfinished, over all workers
     /// (see `FetchingFilterState::unfinished_row_groups`).
     pub(super) unfinished_row_groups: Arc<AtomicUsize>,
+    /// How many more row groups nobody has read `try_recv` hands this
+    /// worker. It starts at the worker's share of the table's row groups:
+    /// their number divided by the number of workers.
+    ///
+    /// A row group stays with the worker that took it, and only that
+    /// worker checks its conditions. A worker whose row groups wait for a
+    /// read has little to do for them yet, so without this limit it would
+    /// take many more row groups than the others and check them alone at
+    /// the end, while the others idle.
+    ///
+    /// Past its share, a worker takes a row group only through `steal`,
+    /// which a worker calls when it has nothing else to do.
+    pub(super) unread_row_groups_left_in_share: AtomicUsize,
 }
 
 impl<Factory: RootChannelFactory<ScanClaim>> RootChannelFactory<ScanClaim>
@@ -51,6 +64,7 @@ impl<Factory: RootChannelFactory<ScanClaim>> RootChannelFactory<ScanClaim>
             in_memory_injector: self.in_memory_injector.build(context),
             row_groups_due_next_read: self.row_groups_due_next_read,
             unfinished_row_groups: self.unfinished_row_groups,
+            unread_row_groups_left_in_share: self.unread_row_groups_left_in_share,
         }
     }
 }
@@ -72,11 +86,20 @@ impl<Injector: Receiver<ScanClaim>> Receiver<ScanClaim>
     /// Hands out a row group due its next read before one nobody has
     /// read. The rows kept from its earlier reads hold memory until the
     /// row group is finished.
+    ///
+    /// Hands out a row group nobody has read only while this worker has
+    /// not taken its share of them.
     fn try_recv(&self) -> Option<ScanClaim> {
-        let due_next_read = self.row_groups_due_next_read.try_recv();
-        due_next_read
-            .map(ScanClaim::of_row_group)
-            .or_else(|| self.in_memory_injector.try_recv())
+        if let Some(row_group_index) = self.row_groups_due_next_read.try_recv() {
+            return Some(ScanClaim::of_row_group(row_group_index));
+        }
+        if self.unread_row_groups_left_in_share.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let unread_row_group = self.in_memory_injector.try_recv()?;
+        self.unread_row_groups_left_in_share
+            .fetch_sub(1, Ordering::Relaxed);
+        Some(unread_row_group)
     }
 
     /// Only a row group nobody has read can be stolen. A row group due its

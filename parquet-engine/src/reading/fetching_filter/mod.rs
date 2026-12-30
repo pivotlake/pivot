@@ -226,6 +226,7 @@ fn create_fetchers(
         &[],
     );
     let siblings = Arc::new(AtomicUsize::new(states.len()));
+    let share_of_row_groups = plan.table.row_groups.len().div_ceil(states.len());
     let mut fetchers = Vec::with_capacity(states.len());
     for (state, row_groups_due_next_read) in states.iter().zip(row_groups_due_next_read) {
         // A row group expected to be in memory may turn out to need a read
@@ -240,6 +241,7 @@ fn create_fetchers(
             in_memory_injector: in_memory_injector.clone(),
             row_groups_due_next_read,
             unfinished_row_groups: unfinished_row_groups.clone(),
+            unread_row_groups_left_in_share: AtomicUsize::new(share_of_row_groups),
         };
         let fetcher = RowGroupFetcherFactory::new(
             plan.table.get_read_medium(),

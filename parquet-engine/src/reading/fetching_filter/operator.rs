@@ -99,34 +99,36 @@ pub struct FetchingFilter {
     /// One bit for each row of the batch being checked. A bit is set while
     /// the row has passed every condition checked so far.
     passing_row_bits: Vec<u64>,
-    /// The indices, within the batch being checked, of the rows that
-    /// passed.
+    /// The indices of the rows that passed, among the rows the last
+    /// condition group was checked on.
     passing_row_indices: Vec<u32>,
 }
 
 impl FetchingFilter {
-    /// Checks the rows of `rows` against the condition groups in
-    /// `condition_groups`. Returns how many rows pass all of them.
+    /// Returns the rows of `rows` that pass every condition group in
+    /// `condition_groups`. The rows keep their order.
     ///
-    /// When some rows pass and some do not, `self.passing_row_indices` holds the
-    /// indices of the passing ones. It is not filled when all rows pass or
-    /// none does.
+    /// The groups are checked in order. After the last group, the rows
+    /// that failed are left out of a copy of the rest. They are also left
+    /// out after an earlier group that at most half of the rows passed, so
+    /// that the next group is not evaluated on rows that have already
+    /// failed.
     ///
     /// For each group, the number of rows checked and passed is added to
     /// `pass_counts`.
-    fn check_conditions(
+    fn select_passing_rows(
         &mut self,
-        rows: &RecordBatch,
+        mut rows: RecordBatch,
         condition_groups: Range<usize>,
         pass_counts: &mut [PassCount],
-    ) -> UnaryResult<usize> {
-        let row_count = rows.num_rows();
-        let mut passing_row_count = row_count;
+    ) -> UnaryResult<RecordBatch> {
         let mut mask = ConditionMask::over(&mut self.passing_row_bits);
-        for condition_group in condition_groups {
+        let mut passing_row_count = rows.num_rows();
+        for condition_group in condition_groups.clone() {
+            let row_count = rows.num_rows();
             let rows_checked = passing_row_count;
             for evaluate in &mut self.conditions[condition_group] {
-                let result = evaluate(rows);
+                let result = evaluate(&rows);
                 let (result, _) = result.as_datum().get();
                 let passes = result.as_boolean_opt().ok_or_else(|| {
                     let message = format!(
@@ -138,25 +140,23 @@ impl FetchingFilter {
                 passing_row_count = mask.intersect(passes, row_count);
             }
             pass_counts[condition_group].record(rows_checked, passing_row_count);
+            if passing_row_count == 0 {
+                return Ok(rows.slice(0, 0));
+            }
+            let is_last_group = condition_group + 1 == condition_groups.end;
+            let have_most_rows_failed = passing_row_count <= row_count / 2;
+            if passing_row_count < row_count && (is_last_group || have_most_rows_failed) {
+                mask.collect_indices(&mut self.passing_row_indices);
+                let columns = rows.columns().iter().map(|column| {
+                    take(&mut self.allocator, column, &self.passing_row_indices)
+                        .expect("the rows are in bounds")
+                });
+                rows = RecordBatch::try_new(rows.schema(), columns.collect())
+                    .expect("taken columns keep their types");
+                mask = ConditionMask::over(&mut self.passing_row_bits);
+            }
         }
-        if 0 < passing_row_count && passing_row_count < row_count {
-            mask.collect_indices(&mut self.passing_row_indices);
-        }
-        Ok(passing_row_count)
-    }
-
-    /// Returns copies of the rows of `rows` whose indices are in
-    /// `self.passing_row_indices`.
-    fn copy_passing_rows(&mut self, rows: &RecordBatch) -> RecordBatch {
-        let columns = rows
-            .columns()
-            .iter()
-            .map(|column| {
-                take(&mut self.allocator, column, &self.passing_row_indices)
-                    .expect("the rows are in bounds")
-            })
-            .collect();
-        RecordBatch::try_new(rows.schema(), columns).expect("taken columns keep their types")
+        Ok(rows)
     }
 }
 
@@ -183,14 +183,10 @@ impl Unary<DecodedBatch, RecordBatch> for FetchingFilter {
         let read = state.reads.get_mut(&row_group_index);
         let read = read.expect("a batch belongs to a read this worker has under way");
 
-        let passing_row_count =
-            self.check_conditions(&rows, read.condition_groups.clone(), &mut state.pass_counts)?;
-        if passing_row_count > 0 {
-            let passing_rows = if passing_row_count == row_count {
-                rows
-            } else {
-                self.copy_passing_rows(&rows)
-            };
+        let condition_groups = read.condition_groups.clone();
+        let passing_rows =
+            self.select_passing_rows(rows, condition_groups, &mut state.pass_counts)?;
+        if passing_rows.num_rows() > 0 {
             if read.is_last {
                 // The rows have every column. Emit the columns in the
                 // scan's order, without the row position column.
