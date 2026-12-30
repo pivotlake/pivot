@@ -1,11 +1,9 @@
 //! The operator that sums up the sales a worker gets, once all dates are there: it looks up the
 //! date of each sale, and adds the price to the sums of its week and store.
 
-use super::date_bounds::DateBounds;
 use super::date_lookup::{DateEntry, DateLookup, DayNames, are_dates_of};
 use super::day_sales::DaySales;
 use super::group_sums::{PartialSums, price_value};
-use super::key_bounds::publish_bounds_of_dates;
 use super::sale_rows::{
     are_date_rows, are_day_names, is_sale_row, more_sales_add_their_days, no_sales_are_on_no_days,
     sale_types, sales_on_days,
@@ -650,40 +648,30 @@ pub struct SumSales {
     /// `None` until the first batch, and after the sums were sent.
     sums: Option<(DateLookup, PartialSums, DaySales)>,
     is_sent: bool,
-    /// Why the first and the last date could not be published, until a call fails with it.
-    failure: Option<UnaryError>,
     dates: Ghost<Rows>,
     history: Ghost<Seq<Taken<RecordBatch, PartialSums>>>,
 }
 
 impl SumSales {
-    /// Publishes the first and the last of the dates for the scan of the sales, and starts
-    /// without sums.
+    /// Starts without sums.
     pub fn create(
         date_batches: AllSent<RecordBatch>,
         day_names: DayNames,
-        bounds: DateBounds,
         dates: Ghost<Rows>,
     ) -> (operator: Self)
         requires
             are_dates_of(date_batches@, dates@),
             day_names.is_right(),
-            bounds.are_of(dates@),
         ensures
             operator.invariant(),
             operator.definition() == sums_sales(dates@, day_names.values()),
             operator.history() == Seq::<Taken<RecordBatch, PartialSums>>::empty(),
     {
-        let failure = match publish_bounds_of_dates(date_batches.as_slice(), &bounds, dates) {
-            Ok(()) => None,
-            Err(error) => Some(error),
-        };
         SumSales {
             date_batches,
             day_names,
             sums: None,
             is_sent: false,
-            failure,
             dates,
             history: Ghost(Seq::empty()),
         }
@@ -755,9 +743,6 @@ impl Unary<RecordBatch, PartialSums> for SumSales {
         sender: &mut dyn Sender<PartialSums>,
         io: &mut OperatorIO,
     ) -> UnaryResult<()> {
-        if let Some(error) = self.failure.take() {
-            return Err(error);
-        }
         let ghost before = *self;
         let ghost taken = items_taken(before.history@);
         let ghost days = self.day_names.values();
@@ -803,9 +788,6 @@ impl Unary<RecordBatch, PartialSums> for SumSales {
                 true,
             ),
     {
-        if let Some(error) = self.failure.take() {
-            return Err(error);
-        }
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {

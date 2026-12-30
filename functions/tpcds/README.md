@@ -35,7 +35,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 8.03 s | 0.118 s | the same 2,513 rows in the same order; also for the first and the last year of sales (8.1 s → 0.22 s, 8.2 s → 0.14 s) |
-| `weekly_store_sales_growth` | q59 | 12.16 s | 0.35 s | the same 100 rows in the same order; also for another month (12.10 s → 0.37 s), and for the first and the last year of sales |
+| `weekly_store_sales_growth` | q59 | 12.16 s | 0.058 s | the same 100 rows in the same order; also for another month (12.10 s → 0.060 s), and for the first and the last year of sales. For the last month that the query can ask for, and for one before the first sales, the first run finds too few rows and all stores are read: 0.35 s and 0.36 s |
 | `customers_growing_online` | q74 | 7.65 s | 0.15 s | the same 100 rows in the same order; also for another year (7.67 s → 0.15 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 3.61 s → 4.40 s |
 | `customers_growing_in_catalog` | q04 | 23.4 s | 0.30 s | the same 100 rows in the same order; also for another year (23.4 s → 0.40 s) and for a NULL year (no rows, 0.25 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 10.7 s → 16.5 s |
 | `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
@@ -322,12 +322,15 @@ Notes:
   other years. With the days first they were no faster than pivot's plans. What is left is the
   reading of seven more columns at the rows that pass, and pivot's joins and GROUP BY on several
   million rows.
-- `weekly_store_sales_growth` reads only the weeks that the plan's two joins with the weeks keep
-  (two years of five): the dates given to the summing operator are the dates of those weeks, and
-  the scan of the sales leaves out the row groups before the first and after the last of them.
-  A sum of another week is dropped by the plan's join whatever its value
-  (`group_lost_rows.rs`, `lost_rows_of_join.rs`). It took 1.02 s when it summed all five years. `weekly_remote_sales_growth` does the same for
-  the weeks of its two years (0.24 s before).
+- `weekly_store_sales_growth` first runs the plan for the first four weeks of one store: of the
+  stores without a name, which come first in the order of the answer, the one with the smallest
+  id. A week is in the join of the plan once for every pair of its dates, 49 times, so these
+  weeks have more rows than the query returns, and every other row of the plan comes after all
+  of them (`first_weeks_of_store.rs`). The scan of the sales reads eight weeks of about two
+  hundred, and in them only the sales of the stores with this id. If the first run has too few
+  rows, the plan is run for all stores and for the weeks that its two joins with the weeks keep.
+  It took 0.35 s when it summed up these weeks for all stores, and 1.02 s when it summed up all
+  weeks. `weekly_remote_sales_growth` reads only the weeks of its two years (0.24 s before).
   All sales of a date count for the same week and day, so a worker sums up the date it is at by
   store in one array (`day_sales.rs`), without a branch on a store or a price that is NULL.
 - `customers_returning_most_to_stores` is a plan on the kit. The plan keeps only the sums of the

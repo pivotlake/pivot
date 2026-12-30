@@ -10,10 +10,12 @@
 //!   passes returns the rows of the plan,
 //! - `aggregate_has_all_but`: if `kept` has no row at all of a group that counts as lost, the
 //!   aggregate over it has all rows of the plan's but for those of lost groups,
+//! - `selection_drops_lost_groups` is `filter_drops_lost_groups` for a plan that has a
+//!   projection between the aggregate and the filter,
 //! - `selection_has_all_but` is the step for a filter with a projection after it.
 
 use super::kit_join_order::project_both;
-use super::kit_lost_rows::has_all_but;
+use super::kit_lost_rows::{has_all_but, is_never_lost};
 use sql_semantics::sql::aggregate::{
     AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
 };
@@ -378,6 +380,97 @@ pub proof fn selection_has_all_but(
         assert(all.count(source) > kept.count(source));
         assert(is_lost(source));
     }
+}
+
+/// A projection, and then a filter and a projection, over rows of which some are lost: they
+/// return the rows of the plan if no row passes the filter that is made of a lost row.
+proof fn rows_that_fail_later_can_be_lost(
+    kept: Rows,
+    all: Rows,
+    is_lost: spec_fn(Row) -> bool,
+    columns: Seq<Expression>,
+    (conditions, outputs): (Seq<Expression>, Seq<Expression>),
+)
+    requires
+        has_all_but(kept, all, is_lost),
+        forall|row: Row| #[trigger]
+            passes_all(conditions, evaluate_each(columns, row)) ==> !is_lost(row),
+    ensures
+        project(filter(project(kept, columns), conditions), outputs) == project(
+            filter(project(all, columns), conditions),
+            outputs,
+        ),
+{
+    let fails = |row: Row| !passes_all(conditions, row);
+    let no_conditions = Seq::<Expression>::empty();
+    assert(filter(kept, no_conditions) =~= kept);
+    assert(filter(all, no_conditions) =~= all);
+    selection_has_all_but(kept, all, no_conditions, columns, is_lost, fails);
+    let selected_of_kept = project(filter(project(kept, columns), conditions), outputs);
+    let selected_of_all = project(filter(project(all, columns), conditions), outputs);
+    selection_has_all_but(
+        project(kept, columns),
+        project(all, columns),
+        conditions,
+        outputs,
+        fails,
+        is_never_lost(),
+    );
+    assert forall|row: Row| selected_of_kept.count(row) == selected_of_all.count(row) by {
+        if selected_of_all.count(row) > selected_of_kept.count(row) {
+            assert(is_never_lost()(row));
+        }
+    }
+    assert(selected_of_kept =~= selected_of_all);
+}
+
+/// A projection, a filter and a projection after an aggregate return the rows of the plan,
+/// although the aggregate ran without the lost rows, if no row of a lost group passes the
+/// filter. `columns` are those of the projection before the filter.
+pub proof fn selection_drops_lost_groups(
+    kept: Rows,
+    all: Rows,
+    (groups, functions): (Seq<Expression>, Seq<AggregateFunction>),
+    is_lost: spec_fn(Row) -> bool,
+    is_lost_group: spec_fn(Row) -> bool,
+    columns: Seq<Expression>,
+    (conditions, outputs): (Seq<Expression>, Seq<Expression>),
+)
+    requires
+        groups.len() > 0,
+        has_all_but(kept, all, is_lost),
+        loses_only_lost_groups(all, groups, is_lost, is_lost_group),
+        forall|row: Row| #[trigger]
+            passes_all(conditions, evaluate_each(columns, row)) ==> !is_lost_group(row),
+    ensures
+        project(
+            filter(project(aggregate(kept, groups, functions), columns), conditions),
+            outputs,
+        ) == project(
+            filter(project(aggregate(all, groups, functions), columns), conditions),
+            outputs,
+        ),
+{
+    let of_kept = aggregate(kept, groups, functions);
+    let of_all = aggregate(all, groups, functions);
+    let is_whole = |row: Row| !is_lost_group(row);
+    let whole = of_all.filter(is_whole);
+    assert forall|row: Row| of_kept.filter(is_whole).count(row) == whole.count(row) by {
+        if is_whole(row) {
+            aggregates_have_the_same_rows_never_lost(
+                kept,
+                all,
+                groups,
+                functions,
+                is_lost,
+                is_lost_group,
+                row,
+            );
+        }
+    }
+    assert(of_kept.filter(is_whole) =~= whole);
+    rows_that_fail_later_can_be_lost(whole, of_kept, is_lost_group, columns, (conditions, outputs));
+    rows_that_fail_later_can_be_lost(whole, of_all, is_lost_group, columns, (conditions, outputs));
 }
 
 } // verus!

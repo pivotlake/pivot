@@ -1,35 +1,28 @@
-//! The dates whose week is one of some weeks. If only the sales on these dates are summed up,
-//! the sums by week and store are those of the plan, but for the sums of other weeks.
+//! The dates whose week is one of some weeks, and the sales on these dates.
 
-use super::date_bounds::is_on_one_of;
-use super::group_lost_rows::aggregate_has_all_but;
 use super::kit_join::{equal_columns, keys_are_compared, one_key_matches, values_match};
 use super::kit_join_kinds::keep_rows_with_match;
 use super::kit_lost_rows::has_all_but;
 use super::kit_rows::sends_exactly;
 use super::kit_scan::scan_rows;
-use super::lost_rows_of_join::{find_pair_of_joined_row, join_has_all_but};
+use super::lost_rows_of_join::find_pair_of_joined_row;
 use super::sale_rows::{
-    are_date_rows, by_week_and_store, date_columns, date_types, has_same_date, is_date_row,
-    is_sale_row, key_is_week_and_store, more_sales_add_their_days, sale_on_day,
-    sale_on_day_columns, sales_on_days, same_date_is_the_same_key, sums_by_day,
+    are_date_rows, date_columns, date_types, has_same_date, is_date_row, is_sale_row, sale_on_day,
+    sale_on_day_columns, sales_on_days, same_date_is_the_same_key,
 };
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use parquet_engine::ParquetTable;
 use planner::types::Type;
 use sql_semantics::examples::scan_table::{a_scan_is_a_projection, rows_with_columns};
-use sql_semantics::facts::joined_rows::{have_a_match, join, nothing_matches};
 use sql_semantics::facts::projected_rows::all_columns_are_the_row;
 use sql_semantics::pipeline::batch::pick_columns;
 use sql_semantics::pipeline::chain::{Chain, worker_count};
 use sql_semantics::scan::parquet_table::{Table, has_readable_columns};
-use sql_semantics::sql::aggregate::{aggregate, evaluate_group_key};
 use sql_semantics::sql::expression::Expression;
 use sql_semantics::sql::join::{has_match, semi_join};
-use sql_semantics::sql::operator::{evaluate_each, passes_all, project, read_columns};
-use sql_semantics::sql::value::{Row, Rows, Value};
+use sql_semantics::sql::operator::{evaluate_each, passes_all, read_columns};
+use sql_semantics::sql::value::{Row, Rows};
 use std::sync::Arc;
-use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
@@ -60,7 +53,7 @@ pub open spec fn is_of_no_week(weeks: Rows) -> spec_fn(Row) -> bool {
 }
 
 /// A date and a week match if the week of the date is that week.
-proof fn week_of_date_is_compared(date: Row, week: Row)
+pub proof fn week_of_date_is_compared(date: Row, week: Row)
     requires
         date.len() == 3,
         week.len() == 1,
@@ -72,7 +65,7 @@ proof fn week_of_date_is_compared(date: Row, week: Row)
 }
 
 /// The dates of some weeks are all dates but those of other weeks.
-proof fn dates_of_other_weeks_are_lost(dates: Rows, weeks: Rows)
+pub proof fn dates_of_other_weeks_are_lost(dates: Rows, weeks: Rows)
     ensures
         has_all_but(dates_of_weeks(dates, weeks), dates, is_in_no_week(weeks)),
 {
@@ -86,52 +79,8 @@ proof fn dates_of_other_weeks_are_lost(dates: Rows, weeks: Rows)
         dates.count(date) > kept.count(date) implies is_in_no_week(weeks)(date) by {}
 }
 
-/// The sales on the dates of some weeks, each with the week and the day name of its date, are
-/// those of all sales but for the ones in other weeks.
-proof fn sales_of_other_weeks_are_lost(dates: Rows, weeks: Rows, sales: Rows)
-    requires
-        are_date_rows(dates),
-        are_week_rows(weeks),
-        forall|sale: Row| #[trigger] sales.count(sale) > 0 ==> is_sale_row(sale),
-    ensures
-        has_all_but(
-            sales_on_days(dates_of_weeks(dates, weeks), sales),
-            sales_on_days(dates, sales),
-            is_of_no_week(weeks),
-        ),
-{
-    let is_lost = is_in_no_week(weeks);
-    let is_lost_after = is_of_no_week(weeks);
-    dates_of_other_weeks_are_lost(dates, weeks);
-    assert forall|date: Row, sale: Row|
-        #![trigger dates.count(date), sales.count(sale)]
-        dates.count(date) > 0 && is_lost(date) && sales.count(sale) > 0 && passes_all(
-            has_same_date(),
-            date + sale,
-        ) implies is_lost_after(evaluate_each(sale_on_day_columns(), date + sale)) by {
-        same_date_is_the_same_key(date, sale);
-        let row = sale_on_day(date, sale);
-        assert(row[0] == date[1]);
-        assert forall|week: Row| #[trigger] weeks.count(week) > 0 implies !values_match(
-            row[0],
-            week[0],
-        ) by {
-            week_of_date_is_compared(date, week);
-        }
-    }
-    join_has_all_but(
-        dates_of_weeks(dates, weeks),
-        dates,
-        sales,
-        has_same_date(),
-        sale_on_day_columns(),
-        is_lost,
-        is_lost_after,
-    );
-}
-
 /// A sale on a date of some weeks is in one of these weeks.
-proof fn sale_on_date_of_weeks_is_of_a_week(dates: Rows, weeks: Rows, sales: Rows, row: Row)
+pub proof fn sale_on_date_of_weeks_is_of_a_week(dates: Rows, weeks: Rows, sales: Rows, row: Row)
     requires
         are_date_rows(dates),
         are_week_rows(weeks),
@@ -158,86 +107,6 @@ proof fn sale_on_date_of_weeks_is_of_a_week(dates: Rows, weeks: Rows, sales: Row
     same_date_is_the_same_key(date, sale);
     assert(row == sale_on_day(date, sale));
     assert(row[0] == date[1]);
-}
-
-/// The sums by week and store of the sales on the dates of some weeks are the sums of all
-/// sales, but for the sums of other weeks.
-pub proof fn sums_of_other_weeks_are_lost(dates: Rows, weeks: Rows, sales: Rows, days: Seq<Value>)
-    requires
-        are_date_rows(dates),
-        are_week_rows(weeks),
-        forall|sale: Row| #[trigger] sales.count(sale) > 0 ==> is_sale_row(sale),
-    ensures
-        has_all_but(
-            aggregate(
-                sales_on_days(dates_of_weeks(dates, weeks), sales),
-                by_week_and_store(),
-                sums_by_day(days),
-            ),
-            aggregate(sales_on_days(dates, sales), by_week_and_store(), sums_by_day(days)),
-            is_of_no_week(weeks),
-        ),
-{
-    let kept = sales_on_days(dates_of_weeks(dates, weeks), sales);
-    let all = sales_on_days(dates, sales);
-    let groups = by_week_and_store();
-    let is_lost = is_of_no_week(weeks);
-    sales_of_other_weeks_are_lost(dates, weeks, sales);
-    assert forall|row: Row, values: Row| all.count(row) > 0 && is_lost(row) implies #[trigger] is_lost(
-        evaluate_group_key(groups, row) + values,
-    ) by {
-        key_is_week_and_store(row);
-        assert((evaluate_group_key(groups, row) + values)[0] == row[0]);
-    }
-    assert forall|row: Row, values: Row| kept.count(row) > 0 implies !#[trigger] is_lost(
-        evaluate_group_key(groups, row) + values,
-    ) by {
-        key_is_week_and_store(row);
-        assert((evaluate_group_key(groups, row) + values)[0] == row[0]);
-        sale_on_date_of_weeks_is_of_a_week(dates, weeks, sales, row);
-    }
-    aggregate_has_all_but(kept, all, groups, sums_by_day(days), is_lost, is_lost);
-}
-
-/// Sales that are on none of `dates` add nothing to the sales on these dates: reading only
-/// `arrived`, which has every sale on one of them, gives the same.
-pub proof fn sales_on_other_dates_add_nothing(dates: Rows, sales: Rows, arrived: Rows)
-    requires
-        are_date_rows(dates),
-        forall|sale: Row| #[trigger] sales.count(sale) > 0 ==> is_sale_row(sale),
-        arrived.subset_of(sales),
-        sales.filter(is_on_one_of(dates, 0)).subset_of(arrived),
-    ensures
-        sales_on_days(dates, arrived) == sales_on_days(dates, sales),
-{
-    broadcast use vstd::multiset::group_multiset_axioms;
-
-    let others = sales.sub(arrived);
-    let conditions = has_same_date();
-    assert(sales =~= arrived.add(others));
-    more_sales_add_their_days(dates, arrived, others);
-    assert(!have_a_match(dates, others, conditions)) by {
-        assert forall|date: Row, sale: Row|
-            #![trigger dates.count(date), others.count(sale)]
-            dates.count(date) > 0 && others.count(sale) > 0 implies !passes_all(
-            conditions,
-            date + sale,
-        ) by {
-            assert(sales.count(sale) > arrived.count(sale));
-            same_date_is_the_same_key(date, sale);
-            if passes_all(conditions, date + sale) {
-                assert(is_on_one_of(dates, 0)(sale));
-                assert(sales.filter(is_on_one_of(dates, 0)).count(sale) <= arrived.count(sale));
-            }
-        }
-    }
-    nothing_matches(dates, others, conditions);
-    assert(project(Multiset::<Row>::empty(), sale_on_day_columns()) =~= Multiset::<Row>::empty());
-    assert(sales_on_days(dates, others) =~= Multiset::<Row>::empty());
-    assert(sales_on_days(dates, arrived).add(Multiset::<Row>::empty()) =~= sales_on_days(
-        dates,
-        arrived,
-    ));
 }
 
 /// Sends the key, the week and the day name of the dates of `table` whose week is one of those
