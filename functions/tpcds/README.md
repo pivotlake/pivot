@@ -48,6 +48,33 @@ reads the rest. The proof says that a row that was left out comes after all that
 | `shoppers_by_coupon_and_profit` | q79 | 1.47 | 0.87 | 0.091 | customers without names, in stores without a city |
 | `customers_by_sales_after_returns` | q93 | 1.45 | 2.77 | 0.307 | customers with the smallest keys |
 
+### Large tables are read by the keys that the joins keep
+
+The small tables are read first. The scan of a large table then only decodes the rows that have one
+of their keys, and a join that would only check such a key again can be left out.
+
+| Function | Query | Plain SQL | First call | Warm | What is read or done first |
+| --- | --- | --- | --- | --- | --- |
+| `big_spenders_on_a_color` | q24 | 2.52 | 2.87 | 0.488 | sales by customer, store and the pair of both; returns by ticket |
+| `items_sold_again_next_year` | q64 | 1.34 | 4.41 | 0.508 | sales and returns by the few items; store sales also by the tickets of the returns |
+| `stores_by_return_delay` | q50 | 1.57 | 1.84 | 0.317 | sales by the tickets of the returns of the month |
+| `best_and_worst_items` | q44 | 2.23 | 2.14 | 0.278 | sales of the one store, read once for both rankings |
+| `bulk_shoppers` | q34 | 0.55 | 0.93 | 0.097 | sales by store, day and household |
+| `frequent_shoppers` | q73 | 0.52 | 0.67 | 0.053 | sales by day, store and household |
+| `shoppers_away_from_home_by_tax` | q68 | 0.91 | 0.66 | 0.082 | sales by day, store and household |
+| `evening_store_visits_by_selection` | q96 | 0.85 | 0.83 | 0.263 | sales by time, household and store, counted without a join |
+| `store_averages_for_shopper_groups` | q13 | 0.48 | 1.15 | 0.170 | sales by shopper group, address and day |
+| `store_quantity_for_shopper_groups` | q48 | 0.38 | 0.82 | 0.173 | sales by shopper group, address and day |
+| `store_item_averages_by_state` | q27 | 0.33 | 0.83 | 0.101 | sales by shopper group, store and day |
+| `brand_sales_by_year_for_maker` | q03 | 0.36 | 0.39 | 0.046 | sales by item and day |
+| `brand_sales_by_minute_at_meals` | q71 | 0.19 | 0.40 | 0.167 | sales by item and day, in three channels |
+| `maker_sales_across_channels` | q33 | 0.12 | 0.20 | 0.082 | sales by day and address, in three channels |
+| `customer_counts_by_store_revenue` | q54 | 0.29 | 0.74 | 0.059 | sales by item and day, then by the customers found |
+| `states_buying_costly_items` | q06 | 0.23 | 0.27 | 0.053 | the costly items are found first; sales by item and day |
+| `catalog_sales_by_zip` | q15 | 0.45 | 0.36 | 0.067 | two parts without a common row: listed addresses, and high prices |
+| `web_sales_by_zip_and_city` | q45 | 0.41 | 0.28 | 0.038 | two parts without a common row: listed addresses, and listed items |
+| `customers_returning_most_to_stores` | q01 | 0.29 | 0.29 | 0.066 | returns by store and day |
+
 ## What to know
 
 - The time depends on the data, the answer does not. If the first rows are not where a function
