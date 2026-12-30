@@ -1,0 +1,1 @@
+SELECT * FROM items_in_stock_sold_in_stores(68, '2000-02-01', '2000-04-01', 677, 940, 694, 808);

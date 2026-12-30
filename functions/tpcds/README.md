@@ -27,6 +27,9 @@ Scale factor 1000 on S3, on a c8gn.8xlarge (32 cores, 61 GB) with nothing else r
 is pivot's own plan on the same server, warm. "First call" starts with empty caches, and "warm" is the
 better of the two calls after it. All times are in seconds.
 
+The 55 queries that were measured take 7.1 s warm and 45.7 s with empty caches, where plain SQL takes
+97.4 s warm. 42 of them have a function here; the other 13 run as plain SQL in both.
+
 ### The first rows of the answer come from a small part of the tables
 
 The query sorts and returns a hundred rows. The plan is first run for the part of the tables that
@@ -74,6 +77,24 @@ of their keys, and a join that would only check such a key again can be left out
 | `catalog_sales_by_zip` | q15 | 0.45 | 0.36 | 0.067 | two parts without a common row: listed addresses, and high prices |
 | `web_sales_by_zip_and_city` | q45 | 0.41 | 0.28 | 0.038 | two parts without a common row: listed addresses, and listed items |
 | `customers_returning_most_to_stores` | q01 | 0.29 | 0.29 | 0.066 | returns by store and day |
+
+### Rows are added up before they are joined, or by operators of the function
+
+The sums are made while the large table is read, by a small number, and only the sums are joined.
+
+| Function | Query | Plain SQL | First call | Warm | What is read or done first |
+| --- | --- | --- | --- | --- | --- |
+| `brands_selling_less` | q75 | 5.40 | 2.78 | 0.926 | rows go to the worker that owns their brand, which works group by group in its cache |
+| `weekly_remote_sales_growth` | q02 | 8.03 | 0.53 | 0.097 | sums by week and day; only the weeks of the two years are read |
+| `store_sales_by_day` | q43 | 1.55 | 0.42 | 0.144 | sums by store and day of the week |
+| `web_shipping_delays` | q62 | 1.03 | 0.46 | 0.201 | counts by the three names |
+| `counties_growing_on_web` | q31 | 1.22 | 0.51 | 0.200 | sums by address, then by county |
+| `customers_returning_most_by_catalog` | q81 | 0.31 | 0.64 | 0.133 | sums of the customers of the state, and one total for each state |
+| `customers_returning_most_on_web` | q30 | 0.18 | 0.40 | 0.081 | the same for the returns on the web |
+| `items_selling_alike_across_channels` | q58 | 0.19 | 0.90 | 0.086 | sums by the key of the item before the join |
+| `item_revenue_shares_by_class` | q98 | 0.20 | 0.27 | 0.077 | sums by the key of the item before the join |
+| `items_in_stock_sold_in_stores` | q82 | 0.25 | 0.74 | 0.016 | the sales are only read until every wanted item was seen |
+| `items_in_stock_sold_by_catalog` | q37 | 0.17 | 0.36 | 0.012 | the sales are only read until every wanted item was seen |
 
 ## What to know
 
