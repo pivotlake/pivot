@@ -1,13 +1,14 @@
 //! The chain that runs in place of the plan. The query returns the first hundred rows by the
-//! last name of the customer, with NULL first, so the plan is first run for the customers
-//! without a last name alone. If they have enough rows, those are the answer. If not, the plan
-//! runs for all customers.
+//! last name, the first name and the short city, with NULL first, so the plan is first run for
+//! the stores without a short city and the customers without names alone. If they have enough
+//! rows, those are the answer (`no_names_or_city.rs`). If not, it is run for the customers
+//! without a last name in all stores (`no_last_name.rs`), and if these have too few rows as well,
+//! for all customers. A run that is not needed is given no day, and so reads no sale.
 //!
-//! The plan for some customers: the stores, days and households that are asked for are found
-//! first, each from its own small table, and each of them twice: once for its join, and once
-//! for `scan_wanted_sales`, which in place of the plan's scan of all sales only sends the sales
-//! that have the key of a day, a store, a household and one of the customers. The rest joins the
-//! sales with the stores, adds up the amounts of each ticket and adds the names of the customers.
+//! The scan of the sales only sends the sales that have the key of a day, a store and a
+//! household that are asked for, and in the first two runs also of one of the customers. The
+//! rest joins the sales with the stores, adds up the amounts of each ticket and adds the names
+//! of the customers.
 
 mod column_values;
 mod fallback_gate;
@@ -38,6 +39,7 @@ mod kit_union;
 mod kit_value;
 mod lost_by_column;
 mod no_last_name;
+mod no_names_or_city;
 mod page_column_rows;
 mod page_differences;
 mod page_key_chains;
@@ -56,31 +58,41 @@ mod page_sparse_keys;
 mod plan_for_customers;
 mod plan_parts;
 mod sales_joined_once;
+mod share_with_two;
 mod sort_columns;
 
 use self::kit_call::{
     call_function, columns_and_call, columns_with_call, picked_columns_have_the_call,
 };
-use self::column_values::{all_are_wide, all_have, projected_are_wide, projected_have};
+use self::column_values::{
+    aggregated_are_wide, all_are_wide, all_have, projected_are_wide, projected_have,
+};
 use self::fallback_gate::{
-    count_found_rows, count_of, create_gate, gate_for, has_mark_of_gate, let_through_gate,
-    mark_types, with_mark,
+    count_found_rows, count_of, create_gate, gate_for, let_through_gate, rows_through_gate,
+    with_mark,
 };
 use self::found_answer::{
-    customers_to_read_again, found_first, rows_to_sort, six_columns, sorted_rows_give_the_answer,
-    three_columns,
+    days_go_through_gate_if_needed, found_early, found_first, found_last, found_second,
+    one_column, rows_to_sort, six_columns, sorted_rows_give_the_answer, tables_if,
 };
 use self::kit_expression::{
     and, arithmetic, column, compare, constant, expression_views, is_null, or,
 };
 use self::kit_fail::fail_plan;
-use self::kit_share::{run_with_source, share_rows};
+use self::kit_share::run_with_source;
+use self::kit_lost_rows::{all_rows_are_sent, join_with_lost_misses_no_row, sends_all_but};
+use self::share_with_two::share_with_two;
 use self::kit_union::unite_rows;
 use self::kit_value::ExecValue;
 use self::no_last_name::{customers_without_last_name, has_no_last_name};
+use self::no_names_or_city::{
+    customers_without_names, has_no_third, nameless_stores, nameless_stores_are_wanted,
+    tables_of_nameless_stores, two_columns,
+};
 use self::plan_for_customers::{
-    keys_of_scan_for, sales_to, sales_to_customers_in_stores_are_wanted, shoppers_among,
-    tickets_of, tickets_of_customers_get_the_same_names, wanted_sales_to,
+    keys_of_scan_for, keys_with_stores_first, sales_to, sales_to_customers_in_stores_are_wanted,
+    shoppers_among, stores_can_come_first, tickets_of, tickets_of_customers_get_the_same_names,
+    wanted_sales_to,
 };
 use self::sort_columns::{can_sort_columns_be_compared, is_integer_or_null, is_text_or_null};
 use self::kit_filter::keep_rows;
@@ -94,7 +106,11 @@ use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
 use self::kit_scalar::int32_numbers;
 use self::kit_scan::scan_rows;
 use self::kit_value::{read_count_constant, read_int32_constant};
-use self::page_select_for_plan::select_rows_with_distinct_keys;
+use self::page_key_chains::are_equal;
+use self::page_select_for_plan::{
+    equal_values_have_a_key, has_key_of_no_row, select_rows_with_distinct_keys,
+    select_rows_with_keys,
+};
 use self::plan_parts::{
     all_customers, all_sales, by_names_city_and_profit, first_shoppers, has_wanted_employees,
     is_customer_of_ticket, is_wanted_day, is_wanted_household, key_and_city, key_and_names,
@@ -122,11 +138,11 @@ use sql_semantics::query::{
     arrive_in_order, is_an_answer, rows_of_tables, rows_of_workers, table_rows,
 };
 use sql_semantics::scan::parquet_table::Table;
-use sql_semantics::sql::expression::{CompareType, Expression};
+use sql_semantics::sql::expression::{CompareType, Expression, evaluate};
 use sql_semantics::sql::function::PivotFunction;
 use sql_semantics::sql::number::ArithmeticOperator;
 use sql_semantics::sql::join::product;
-use sql_semantics::sql::operator::{filter, project, read_columns};
+use sql_semantics::sql::operator::{filter, passes_all, project, read_columns};
 use sql_semantics::sql::order::{limit, sort};
 use sql_semantics::sql::aggregate::aggregate;
 use sql_semantics::sql::value::{Row, Rows, Value};
@@ -339,125 +355,6 @@ spec fn shopper_types() -> Seq<Type> {
     ]
 }
 
-/// The sales that have the key of one of the days, one of the stores, one of the households and
-/// one of the customers: day, store, household, ticket, customer, address, coupon amount and
-/// profit. The customers come first, because the fewest sales have the key of one of them. The
-/// sales are stored by their day, so the row groups without a day that is asked for are still
-/// left out as a whole. The scan fails the query if two days or two households have the same
-/// key, so once it has finished each of them is there once.
-fn scan_wanted_sales(
-    dispatcher: &DataFlowDispatcher,
-    tables: &[Arc<ParquetTable>],
-    (days, stores, households): (
-        RecordBatchOperatorSpec,
-        RecordBatchOperatorSpec,
-        RecordBatchOperatorSpec,
-    ),
-    customers: RecordBatchOperatorSpec,
-    Ghost(given): Ghost<Row>,
-    Ghost(customer_rows): Ghost<Rows>,
-) -> (sales: RecordBatchOperatorSpec)
-    requires
-        are_tables_of_plan(tables@),
-        days.worker_count() == worker_count(*dispatcher),
-        stores.worker_count() == worker_count(*dispatcher),
-        households.worker_count() == worker_count(*dispatcher),
-        customers.worker_count() == worker_count(*dispatcher),
-        sends_exactly(days, wanted_days(rows_of_tables(tables@), given), seq![Type::Int32]),
-        sends_exactly(
-            stores,
-            wanted_stores(rows_of_tables(tables@), given),
-            seq![Type::Int32, Type::Utf8],
-        ),
-        sends_exactly(
-            households,
-            wanted_households(rows_of_tables(tables@), given),
-            seq![Type::Int32],
-        ),
-        sends_exactly(customers, customer_rows, customer_types()),
-    ensures
-        sales.worker_count() == worker_count(*dispatcher),
-        sends_exactly(
-            sales,
-            sales_to(rows_of_tables(tables@), given, customer_rows),
-            types_of_sale(),
-        ),
-        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            sales.can_send(sent, true) ==> {
-                &&& has_each_key_once(wanted_days(rows_of_tables(tables@), given), 0)
-                &&& has_each_key_once(wanted_households(rows_of_tables(tables@), given), 0)
-            },
-{
-    let ghost all_tables = rows_of_tables(tables@);
-    proof {
-        assert(accepts_table_types(1, tables[1].column_types()));
-        assert(all_tables[1] == table_rows(tables[1].rows_by_row_group()));
-    }
-    let columns = vec![0, 7, 5, 9, 3, 6, 19, 22];
-    let types = vec![
-        Type::Int32,
-        Type::Int32,
-        Type::Int32,
-        Type::Int32,
-        Type::Int32,
-        Type::Int32,
-        Type::Decimal { precision: 7, scale: 2 },
-        Type::Decimal { precision: 7, scale: 2 },
-    ];
-    proof {
-        assert(read_columns(columns@) =~= keys_and_amounts_of_sale());
-        assert(types@ =~= types_of_sale());
-        assert(pick_columns(tables[1].column_types(), columns@) =~= types@);
-    }
-    let ghost key_rows = seq![
-        customer_rows,
-        wanted_days(all_tables, given),
-        wanted_households(all_tables, given),
-        wanted_stores(all_tables, given),
-    ];
-    let ghost types_of_days = seq![Type::Int32];
-    let ghost types_of_stores = seq![Type::Int32, Type::Utf8];
-    let ghost types_of_households = seq![Type::Int32];
-    let ghost key_types = seq![
-        customer_types(),
-        types_of_days,
-        types_of_households,
-        types_of_stores,
-    ];
-    let ghost key_chains = seq![customers, days, households, stores];
-    let chains_with_keys = vec![customers, days, households, stores];
-    let (key_columns, filter_columns) = (vec![0, 0, 0, 0], vec![4, 0, 2, 1]);
-    let distinct_keys = vec![false, true, true, false];
-    proof {
-        assert(chains_with_keys@ =~= key_chains);
-        assert(key_columns@ =~= seq![0usize, 0usize, 0usize, 0usize]);
-        assert(filter_columns@ =~= seq![4usize, 0usize, 2usize, 1usize]);
-        assert(key_rows =~= keys_of_scan_for(all_tables, given, customer_rows));
-    }
-    let sales = select_rows_with_distinct_keys(
-        dispatcher,
-        &tables[1],
-        columns,
-        &types,
-        chains_with_keys,
-        key_columns,
-        filter_columns,
-        distinct_keys,
-        Ghost(key_rows),
-        Ghost(key_types),
-    );
-    proof {
-        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] sales.can_send(sent, true) implies {
-            &&& has_each_key_once(wanted_days(all_tables, given), 0)
-            &&& has_each_key_once(wanted_households(all_tables, given), 0)
-        } by {
-            assert(has_each_key_once(key_rows[1], 0));
-            assert(has_each_key_once(key_rows[2], 0));
-        }
-    }
-    sales
-}
-
 /// Every customer: key, last name and first name.
 fn scan_customers(dispatcher: &DataFlowDispatcher, tables: &[Arc<ParquetTable>]) -> (customers:
     RecordBatchOperatorSpec)
@@ -479,65 +376,341 @@ fn scan_customers(dispatcher: &DataFlowDispatcher, tables: &[Arc<ParquetTable>])
     scan_rows(dispatcher, &tables[4], columns)
 }
 
-/// The rows of the plan, before they are sorted, for the customers that `customers` sends.
-/// The scan of the sales is given these customers too, so it only sends their sales.
-fn find_shoppers_among(
-    dispatcher: &DataFlowDispatcher,
-    constants: &RecordBatch,
-    tables: &[Arc<ParquetTable>],
-    functions: &[PivotFunction],
-    customers: RecordBatchOperatorSpec,
-    Ghost(customer_rows): Ghost<Rows>,
-) -> (found: RecordBatchOperatorSpec)
-    requires
-        constants.rows().len() == 1,
-        accepts_constant_types(constants.column_types()),
-        accepts_functions(functions@),
-        are_tables_of_plan(tables@),
-        customers.worker_count() == worker_count(*dispatcher),
-        sends_exactly(customers, customer_rows, customer_types()),
-        all_are_wide(customer_rows, 3),
-    ensures
-        found.worker_count() == worker_count(*dispatcher),
-        sends_exactly(
-            found,
-            shoppers_among(
-                rows_of_tables(tables@),
-                constants.rows()[0],
-                functions@,
-                customer_rows,
-            ),
-            shopper_types(),
-        ),
-{
-    let ghost all_tables = rows_of_tables(tables@);
-    let ghost given = constants.rows()[0];
-    let (mut readers, shared_customers) = share_rows(customers, 2);
-    let ghost both_readers = readers@;
-    let customers_to_join = readers.pop().unwrap();
-    let customer_keys = readers.pop().unwrap();
-    assert(customers_to_join == both_readers[1] && customer_keys == both_readers[0]);
-    let stores = find_wanted_stores(dispatcher, constants, tables);
-    let store_types = vec![Type::Int32, Type::Utf8];
-    assert(store_types@ =~= seq![Type::Int32, Type::Utf8]);
+/// The types of the wanted sales: city, ticket, customer, address, the two amounts and the
+/// household.
+spec fn types_of_wanted_sale() -> Seq<Type> {
+    seq![
+        Type::Utf8,
+        Type::Int32,
+        Type::Int32,
+        Type::Int32,
+        Type::Decimal { precision: 7, scale: 2 },
+        Type::Decimal { precision: 7, scale: 2 },
+        Type::Int32,
+    ]
+}
 
-    // The sales, of which the scan only sends those with the key of a day, a store, a household
-    // and a customer: for that the stores are found a second time.
-    let keys_of_sales = (
-        find_wanted_days(dispatcher, constants, tables),
-        find_wanted_stores(dispatcher, constants, tables),
-        find_wanted_households(dispatcher, constants, tables),
+/// The types of a ticket: ticket, customer, address, city and the two sums.
+spec fn types_of_ticket() -> Seq<Type> {
+    seq![
+        Type::Int32,
+        Type::Int32,
+        Type::Int32,
+        Type::Utf8,
+        Type::Decimal { precision: 38, scale: 2 },
+        Type::Decimal { precision: 38, scale: 2 },
+    ]
+}
+
+/// The sales with their stores.
+spec fn scanned_in_stores(stores: Rows, sales: Rows) -> Rows {
+    project(filter(product(stores, sales), is_store_of_scanned_sale()), city_and_scanned_sale())
+}
+
+/// The tickets of these sales.
+spec fn tickets_from(sales: Rows) -> Rows {
+    aggregate(sales, ticket_customer_address_and_city(), sums_of_amounts())
+}
+
+/// Whether the sales of `plan_tables` are the table of sales.
+spec fn have_the_sales(plan_tables: Seq<Rows>, tables: Seq<Arc<ParquetTable>>) -> bool {
+    &&& plan_tables.len() == 5
+    &&& plan_tables[1] == rows_of_tables(tables)[1]
+}
+
+/// The columns and the types of a sale that a scan reads: day, store, household, ticket,
+/// customer, address, coupon amount and profit.
+fn create_sale_columns(table: &ParquetTable) -> (read: (Vec<usize>, Vec<Type>))
+    requires
+        accepts_table_types(1, table.column_types()),
+    ensures
+        read_columns(read.0@) == keys_and_amounts_of_sale(),
+        read.0.len() == 8,
+        read.1@ == types_of_sale(),
+        pick_columns(table.column_types(), read.0@) == types_of_sale(),
+        forall|i: int| 0 <= i < read.0.len() ==> read.0[i] < table.column_types().len(),
+{
+    let columns = vec![0, 7, 5, 9, 3, 6, 19, 22];
+    let types = vec![
+        Type::Int32,
+        Type::Int32,
+        Type::Int32,
+        Type::Int32,
+        Type::Int32,
+        Type::Int32,
+        Type::Decimal { precision: 7, scale: 2 },
+        Type::Decimal { precision: 7, scale: 2 },
+    ];
+    proof {
+        assert(read_columns(columns@) =~= keys_and_amounts_of_sale());
+        assert(types@ =~= types_of_sale());
+        assert(pick_columns(table.column_types(), columns@) =~= types@);
+    }
+    (columns, types)
+}
+
+/// The day and the household of a sale that is read are numbers of 32 bits or NULL.
+proof fn sales_are_read(tables: Seq<Arc<ParquetTable>>)
+    requires
+        are_tables_of_plan(tables),
+    ensures
+        forall|sale: Row| #[trigger]
+            all_sales(rows_of_tables(tables)).count(sale) > 0 ==> is_read_sale(sale),
+{
+    let all_tables = rows_of_tables(tables);
+    assert forall|sale: Row| #[trigger] all_sales(all_tables).count(sale) > 0 implies is_read_sale(
+        sale,
+    ) by {
+        assert(accepts_table_types(1, tables[1].column_types()));
+        assert(all_tables[1] == table_rows(tables[1].rows_by_row_group()));
+        let read = seq![0usize, 7usize, 5usize, 9usize, 3usize, 6usize, 19usize, 22usize];
+        assert(read_columns(read) =~= keys_and_amounts_of_sale());
+        scanned_numbers_are_numbers(&*tables[1], read, sale);
+        assert(read[0] == 0 && read[2] == 5);
+    }
+}
+
+/// The sales that have the key of one of the days, one of the stores, one of the households and
+/// one of the customers. The stores or the customers come first, whichever fewer sales have the
+/// key of. The sales are stored by their day, so the row groups without a day that is asked for
+/// are left out as a whole either way. The scan fails the query if two days or two households
+/// have the same key, so once it has finished each of them is there once.
+fn scan_sales_to(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    (days, stores, households): (
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+    ),
+    customers: RecordBatchOperatorSpec,
+    are_stores_first: bool,
+    Ghost(plan_tables): Ghost<Seq<Rows>>,
+    Ghost(given): Ghost<Row>,
+    Ghost(customer_rows): Ghost<Rows>,
+) -> (sales: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        have_the_sales(plan_tables, tables@),
+        days.worker_count() == worker_count(*dispatcher),
+        stores.worker_count() == worker_count(*dispatcher),
+        households.worker_count() == worker_count(*dispatcher),
+        customers.worker_count() == worker_count(*dispatcher),
+        sends_exactly(days, wanted_days(plan_tables, given), seq![Type::Int32]),
+        sends_exactly(stores, wanted_stores(plan_tables, given), seq![Type::Int32, Type::Utf8]),
+        sends_exactly(households, wanted_households(plan_tables, given), seq![Type::Int32]),
+        sends_exactly(customers, customer_rows, customer_types()),
+    ensures
+        sales.worker_count() == worker_count(*dispatcher),
+        sends_exactly(sales, sales_to(plan_tables, given, customer_rows), types_of_sale()),
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            sales.can_send(sent, true) ==> scanned_in_stores(
+                wanted_stores(plan_tables, given),
+                sales_to(plan_tables, given, customer_rows),
+            ) == wanted_sales_to(plan_tables, given, customer_rows),
+{
+    proof {
+        assert(accepts_table_types(1, tables[1].column_types()));
+        assert(plan_tables[1] == table_rows(tables[1].rows_by_row_group()));
+        sales_are_read(tables@);
+        assert(all_sales(plan_tables) == all_sales(rows_of_tables(tables@)));
+    }
+    let (columns, types) = create_sale_columns(&tables[1]);
+    let ghost (day_rows, store_rows, household_rows) = (
+        wanted_days(plan_tables, given),
+        wanted_stores(plan_tables, given),
+        wanted_households(plan_tables, given),
     );
-    let ghost store_rows = wanted_stores(all_tables, given);
-    let sales = scan_wanted_sales(
+    let ghost one_key = seq![Type::Int32];
+    let ghost key_and_city_types = seq![Type::Int32, Type::Utf8];
+    let sales = if are_stores_first {
+        let ghost key_rows = seq![store_rows, customer_rows, day_rows, household_rows];
+        let ghost key_types = seq![key_and_city_types, customer_types(), one_key, one_key];
+        let ghost key_chains = seq![stores, customers, days, households];
+        let chains_with_keys = vec![stores, customers, days, households];
+        let (key_columns, filter_columns) = (vec![0, 0, 0, 0], vec![1, 4, 0, 2]);
+        let distinct_keys = vec![false, false, true, true];
+        proof {
+            assert(chains_with_keys@ =~= key_chains);
+            assert(key_columns@ =~= seq![0usize, 0usize, 0usize, 0usize]);
+            assert(filter_columns@ =~= seq![1usize, 4usize, 0usize, 2usize]);
+            assert(key_rows =~= keys_with_stores_first(plan_tables, given, customer_rows));
+            stores_can_come_first(plan_tables, given, customer_rows);
+        }
+        let sales = select_rows_with_distinct_keys(
+            dispatcher,
+            &tables[1],
+            columns,
+            &types,
+            chains_with_keys,
+            key_columns,
+            filter_columns,
+            distinct_keys,
+            Ghost(key_rows),
+            Ghost(key_types),
+        );
+        proof {
+            assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] sales.can_send(sent, true) implies {
+                &&& has_each_key_once(day_rows, 0)
+                &&& has_each_key_once(household_rows, 0)
+            } by {
+                assert(has_each_key_once(key_rows[2], 0));
+                assert(has_each_key_once(key_rows[3], 0));
+            }
+        }
+        sales
+    } else {
+        let ghost key_rows = seq![customer_rows, day_rows, household_rows, store_rows];
+        let ghost key_types = seq![customer_types(), one_key, one_key, key_and_city_types];
+        let ghost key_chains = seq![customers, days, households, stores];
+        let chains_with_keys = vec![customers, days, households, stores];
+        let (key_columns, filter_columns) = (vec![0, 0, 0, 0], vec![4, 0, 2, 1]);
+        let distinct_keys = vec![false, true, true, false];
+        proof {
+            assert(chains_with_keys@ =~= key_chains);
+            assert(key_columns@ =~= seq![0usize, 0usize, 0usize, 0usize]);
+            assert(filter_columns@ =~= seq![4usize, 0usize, 2usize, 1usize]);
+            assert(key_rows =~= keys_of_scan_for(plan_tables, given, customer_rows));
+        }
+        let sales = select_rows_with_distinct_keys(
+            dispatcher,
+            &tables[1],
+            columns,
+            &types,
+            chains_with_keys,
+            key_columns,
+            filter_columns,
+            distinct_keys,
+            Ghost(key_rows),
+            Ghost(key_types),
+        );
+        proof {
+            assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger] sales.can_send(sent, true) implies {
+                &&& has_each_key_once(day_rows, 0)
+                &&& has_each_key_once(household_rows, 0)
+            } by {
+                assert(has_each_key_once(key_rows[1], 0));
+                assert(has_each_key_once(key_rows[2], 0));
+            }
+        }
+        sales
+    };
+    proof {
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            sales.can_send(sent, true) implies scanned_in_stores(
+            store_rows,
+            sales_to(plan_tables, given, customer_rows),
+        ) == wanted_sales_to(plan_tables, given, customer_rows) by {
+            assert(has_each_key_once(day_rows, 0) && has_each_key_once(household_rows, 0));
+            sales_to_customers_in_stores_are_wanted(plan_tables, given, customer_rows);
+        }
+    }
+    sales
+}
+
+/// The sales that have the key of one of the days, one of the households and one of the stores,
+/// to any customer.
+fn scan_sales_to_all(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    (days, stores, households): (
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+    ),
+    Ghost(plan_tables): Ghost<Seq<Rows>>,
+    Ghost(given): Ghost<Row>,
+) -> (sales: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        have_the_sales(plan_tables, tables@),
+        days.worker_count() == worker_count(*dispatcher),
+        stores.worker_count() == worker_count(*dispatcher),
+        households.worker_count() == worker_count(*dispatcher),
+        sends_exactly(days, wanted_days(plan_tables, given), seq![Type::Int32]),
+        sends_exactly(stores, wanted_stores(plan_tables, given), seq![Type::Int32, Type::Utf8]),
+        sends_exactly(households, wanted_households(plan_tables, given), seq![Type::Int32]),
+    ensures
+        sales.worker_count() == worker_count(*dispatcher),
+        sends_exactly(sales, sales_with_keys(plan_tables, given), types_of_sale()),
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            sales.can_send(sent, true) ==> scanned_in_stores(
+                wanted_stores(plan_tables, given),
+                sales_with_keys(plan_tables, given),
+            ) == wanted_sales(plan_tables, given),
+{
+    proof {
+        assert(accepts_table_types(1, tables[1].column_types()));
+        assert(plan_tables[1] == table_rows(tables[1].rows_by_row_group()));
+        sales_are_read(tables@);
+        assert(all_sales(plan_tables) == all_sales(rows_of_tables(tables@)));
+    }
+    let (columns, types) = create_sale_columns(&tables[1]);
+    let ghost key_rows = seq![
+        wanted_days(plan_tables, given),
+        wanted_households(plan_tables, given),
+        wanted_stores(plan_tables, given),
+    ];
+    let ghost one_key = seq![Type::Int32];
+    let ghost key_and_city_types = seq![Type::Int32, Type::Utf8];
+    let ghost key_types = seq![one_key, one_key, key_and_city_types];
+    let ghost key_chains = seq![days, households, stores];
+    let chains_with_keys = vec![days, households, stores];
+    let (key_columns, filter_columns) = (vec![0, 0, 0], vec![0, 2, 1]);
+    let distinct_keys = vec![true, true, false];
+    proof {
+        assert(chains_with_keys@ =~= key_chains);
+        assert(key_columns@ =~= seq![0usize, 0usize, 0usize]);
+        assert(filter_columns@ =~= seq![0usize, 2usize, 1usize]);
+        assert(key_rows =~= keys_of_scan(plan_tables, given));
+    }
+    let sales = select_rows_with_distinct_keys(
         dispatcher,
-        tables,
-        keys_of_sales,
-        customer_keys,
-        Ghost(given),
-        Ghost(customer_rows),
+        &tables[1],
+        columns,
+        &types,
+        chains_with_keys,
+        key_columns,
+        filter_columns,
+        distinct_keys,
+        Ghost(key_rows),
+        Ghost(key_types),
     );
-    let ghost sale_rows = sales_to(all_tables, given, customer_rows);
+    proof {
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            sales.can_send(sent, true) implies scanned_in_stores(
+            wanted_stores(plan_tables, given),
+            sales_with_keys(plan_tables, given),
+        ) == wanted_sales(plan_tables, given) by {
+            assert(has_each_key_once(key_rows[0], 0));
+            assert(has_each_key_once(key_rows[1], 0));
+            sales_with_keys_in_stores_are_wanted(plan_tables, given);
+        }
+    }
+    sales
+}
+
+/// The tickets of the sales that `sales` sends, with the city of their stores. The stores are
+/// the side of the join that is kept in memory. Whenever the scan of the sales has finished,
+/// the join returns `wanted_rows`: each day and each household is there once then.
+fn add_up_tickets(
+    stores: RecordBatchOperatorSpec,
+    sales: RecordBatchOperatorSpec,
+    Ghost(store_rows): Ghost<Rows>,
+    Ghost(sale_rows): Ghost<Rows>,
+    Ghost(wanted_rows): Ghost<Rows>,
+) -> (tickets: RecordBatchOperatorSpec)
+    requires
+        stores.worker_count() == sales.worker_count(),
+        sends_exactly(stores, store_rows, seq![Type::Int32, Type::Utf8]),
+        sends_exactly(sales, sale_rows, types_of_sale()),
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            sales.can_send(sent, true) ==> scanned_in_stores(store_rows, sale_rows) == wanted_rows,
+    ensures
+        tickets.worker_count() == sales.worker_count(),
+        sends_exactly(tickets, tickets_from(wanted_rows), types_of_ticket()),
+{
+    let store_types = vec![Type::Int32, Type::Utf8];
     let sale_types = vec![
         Type::Int32,
         Type::Int32,
@@ -548,13 +721,6 @@ fn find_shoppers_among(
         Type::Decimal { precision: 7, scale: 2 },
         Type::Decimal { precision: 7, scale: 2 },
     ];
-    assert(sale_types@ =~= types_of_sale());
-
-    // Of these, the sales in the stores, which are the sales to the customers that the plan
-    // joins with the days, the stores and the households: the scan has left out the others, and
-    // each day and each household is there once. The stores are the side that is kept in memory.
-    let (keys, keys_of_sales) = (vec![0], vec![1]);
-    let (kept, kept_of_sales) = (vec![1], vec![3, 4, 5, 6, 7, 2]);
     let wanted_types = vec![
         Type::Utf8,
         Type::Int32,
@@ -564,7 +730,12 @@ fn find_shoppers_among(
         Type::Decimal { precision: 7, scale: 2 },
         Type::Int32,
     ];
+    let (keys, keys_of_sales) = (vec![0], vec![1]);
+    let (kept, kept_of_sales) = (vec![1], vec![3, 4, 5, 6, 7, 2]);
     proof {
+        assert(store_types@ =~= seq![Type::Int32, Type::Utf8]);
+        assert(sale_types@ =~= types_of_sale());
+        assert(wanted_types@ =~= types_of_wanted_sale());
         assert(equal_columns(keys@, 2, keys_of_sales@) =~= is_store_of_scanned_sale());
         assert(joined_columns(kept@, 2, kept_of_sales@) =~= city_and_scanned_sale());
         assert(pick_columns(store_types@, kept@) + pick_columns(sale_types@, kept_of_sales@)
@@ -577,13 +748,8 @@ fn find_shoppers_among(
         (keys, keys_of_sales),
         (kept, kept_of_sales),
     );
-    let ghost wanted_rows = wanted_sales_to(all_tables, given, customer_rows);
     proof {
-        let joined_rows = project(
-            filter(product(store_rows, sale_rows), is_store_of_scanned_sale()),
-            city_and_scanned_sale(),
-        );
-        assert(sends_exactly(wanted, joined_rows, wanted_types@));
+        assert(sends_exactly(wanted, scanned_in_stores(store_rows, sale_rows), wanted_types@));
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             wanted.can_send(sent, true) implies rows_of_workers(sent) == wanted_rows by {
             let (from_stores, from_sales) = choose|
@@ -594,25 +760,90 @@ fn find_shoppers_among(
                     &&& #[trigger] stores.can_send(from_stores, true)
                     &&& #[trigger] sales.can_send(from_sales, true)
                 };
-            assert(has_each_key_once(wanted_days(all_tables, given), 0));
-            assert(has_each_key_once(wanted_households(all_tables, given), 0));
-            assert forall|sale: Row| #[trigger] all_sales(all_tables).count(sale) > 0 implies
-                is_read_sale(sale) by {
-                assert(accepts_table_types(1, tables[1].column_types()));
-                assert(all_tables[1] == table_rows(tables[1].rows_by_row_group()));
-                let columns = seq![0usize, 7usize, 5usize, 9usize, 3usize, 6usize, 19usize, 22usize];
-                assert(read_columns(columns) =~= keys_and_amounts_of_sale());
-                scanned_numbers_are_numbers(&*tables[1], columns, sale);
-                assert(columns[0] == 0 && columns[2] == 5);
-            }
-            sales_to_customers_in_stores_are_wanted(all_tables, given, customer_rows);
+            assert(sales.can_send(from_sales, true));
         }
     }
     assert(sends_exactly(wanted, wanted_rows, wanted_types@));
-
-    // The sums of the amounts of each of their tickets.
     let keys = vec![1, 2, 3, 0];
     let sums = vec![GroupFunction::Sum(4), GroupFunction::Sum(5)];
+    proof {
+        assert(read_columns(keys@) =~= ticket_customer_address_and_city());
+        assert(group_functions(sums@, wanted_types@) =~= sums_of_amounts());
+        assert(group_types(wanted_types@, keys@, sums@) =~= types_of_ticket());
+    }
+    group_rows(wanted, keys, sums, &wanted_types)
+}
+
+/// Whether a customer has the key of none of these tickets.
+spec fn is_of_no_ticket(tickets: Rows) -> spec_fn(Row) -> bool {
+    has_key_of_no_row(seq![tickets], seq![1usize], seq![0usize])
+}
+
+/// The types of a ticket with the names of its customer.
+spec fn types_of_named_ticket() -> Seq<Type> {
+    seq![
+        Type::Int32,
+        Type::Utf8,
+        Type::Decimal { precision: 38, scale: 2 },
+        Type::Decimal { precision: 38, scale: 2 },
+        Type::Utf8,
+        Type::Utf8,
+    ]
+}
+
+/// The join of these tickets with these customers.
+spec fn with_names(tickets: Rows, customers: Rows) -> Rows {
+    project(filter(product(tickets, customers), is_customer_of_ticket()), ticket_and_names())
+}
+
+/// The join has nothing for a customer with the key of no ticket.
+proof fn customers_without_ticket_do_not_match(tickets: Rows, customers: Rows)
+    requires
+        all_are_wide(tickets, 6),
+        all_are_wide(customers, 3),
+    ensures
+        forall|ticket: Row, customer: Row|
+            #![trigger tickets.count(ticket), customers.count(customer)]
+            customers.count(customer) > 0 && is_of_no_ticket(tickets)(customer) && tickets.count(
+                ticket,
+            ) > 0 ==> !passes_all(is_customer_of_ticket(), ticket + customer),
+{
+    assert forall|ticket: Row, customer: Row|
+        #![trigger tickets.count(ticket), customers.count(customer)]
+        customers.count(customer) > 0 && is_of_no_ticket(tickets)(customer) && tickets.count(
+            ticket,
+        ) > 0 implies !passes_all(is_customer_of_ticket(), ticket + customer) by {
+        let pair = ticket + customer;
+        if passes_all(is_customer_of_ticket(), pair) {
+            assert(ticket.len() == 6 && customer.len() == 3);
+            assert(pair[1] == ticket[1] && pair[6] == customer[0]);
+            reveal_with_fuel(evaluate, 2);
+            assert(evaluate(is_customer_of_ticket()[0], pair) == Value::Boolean(true));
+            assert(are_equal(ticket[1], customer[0]));
+            equal_values_have_a_key(tickets, 1, ticket, customer[0]);
+            assert(seq![tickets][0] == tickets);
+        }
+    }
+}
+
+/// These tickets with the names of these customers. The chain of the customers can leave out
+/// those without a ticket.
+fn add_names(
+    tickets: RecordBatchOperatorSpec,
+    customers: RecordBatchOperatorSpec,
+    Ghost(ticket_rows): Ghost<Rows>,
+    Ghost(customer_rows): Ghost<Rows>,
+) -> (named: RecordBatchOperatorSpec)
+    requires
+        tickets.worker_count() == customers.worker_count(),
+        sends_exactly(tickets, ticket_rows, types_of_ticket()),
+        sends_all_but(customers, customer_rows, is_of_no_ticket(ticket_rows), customer_types()),
+        all_are_wide(ticket_rows, 6),
+        all_are_wide(customer_rows, 3),
+    ensures
+        named.worker_count() == tickets.worker_count(),
+        sends_exactly(named, with_names(ticket_rows, customer_rows), types_of_named_ticket()),
+{
     let ticket_types = vec![
         Type::Int32,
         Type::Int32,
@@ -621,34 +852,13 @@ fn find_shoppers_among(
         Type::Decimal { precision: 38, scale: 2 },
         Type::Decimal { precision: 38, scale: 2 },
     ];
-    proof {
-        assert(read_columns(keys@) =~= ticket_customer_address_and_city());
-        assert(group_functions(sums@, wanted_types@) =~= sums_of_amounts());
-        assert(group_types(wanted_types@, keys@, sums@) =~= ticket_types@);
-    }
-    let summed = group_rows(wanted, keys, sums, &wanted_types);
-    let ghost ticket_rows = aggregate(
-        wanted_rows,
-        ticket_customer_address_and_city(),
-        sums_of_amounts(),
-    );
-    assert(sends_exactly(summed, ticket_rows, ticket_types@));
-
-    // The names of their customers. The tickets of the plan that are missing here are of
-    // customers that this join is not given.
     let customer_types = vec![Type::Int32, Type::Utf8, Type::Utf8];
-    assert(customer_types@ =~= self::customer_types());
     let (keys, keys_of_customers) = (vec![1], vec![0]);
     let (kept, kept_of_customers) = (vec![0, 3, 4, 5], vec![1, 2]);
-    let ghost named_types = seq![
-        Type::Int32,
-        Type::Utf8,
-        Type::Decimal { precision: 38, scale: 2 },
-        Type::Decimal { precision: 38, scale: 2 },
-        Type::Utf8,
-        Type::Utf8,
-    ];
+    let ghost named_types = types_of_named_ticket();
     proof {
+        assert(ticket_types@ =~= types_of_ticket());
+        assert(customer_types@ =~= self::customer_types());
         assert(equal_columns(keys@, 6, keys_of_customers@) =~= is_customer_of_ticket());
         assert(joined_columns(kept@, 6, kept_of_customers@) =~= ticket_and_names());
         assert(pick_columns(ticket_types@, kept@) + pick_columns(
@@ -657,19 +867,48 @@ fn find_shoppers_among(
         ) =~= named_types);
     }
     let named = join_on_equal_columns(
-        summed,
-        customers_to_join,
+        tickets,
+        customers,
         (&ticket_types, &customer_types),
         (keys, keys_of_customers),
         (kept, kept_of_customers),
     );
-    let ghost named_rows = tickets_of(all_tables, given, customer_rows);
+    let ghost named_rows = with_names(ticket_rows, customer_rows);
     proof {
-        tickets_of_customers_get_the_same_names(all_tables, given, customer_rows);
+        let is_lost = is_of_no_ticket(ticket_rows);
+        customers_without_ticket_do_not_match(ticket_rows, customer_rows);
+        join_with_lost_misses_no_row(
+            named,
+            (tickets, ticket_rows, ticket_types@),
+            (customers, customer_rows, is_lost, customer_types@),
+            is_customer_of_ticket(),
+            ticket_and_names(),
+            named_types,
+        );
     }
     assert(sends_exactly(named, named_rows, named_types));
+    named
+}
 
-    // What the function of the query makes of the city, between the names and the rest.
+/// The rows of the answer from tickets with the names of their customers: the names, what the
+/// function of the query makes of the city, the ticket and the sums.
+fn add_short_cities(
+    functions: &[PivotFunction],
+    named: RecordBatchOperatorSpec,
+    Ghost(named_rows): Ghost<Rows>,
+) -> (found: RecordBatchOperatorSpec)
+    requires
+        accepts_functions(functions@),
+        sends_exactly(named, named_rows, types_of_named_ticket()),
+    ensures
+        found.worker_count() == named.worker_count(),
+        sends_exactly(
+            found,
+            project(named_rows, names_city_and_sums(functions@)),
+            shopper_types(),
+        ),
+{
+    let ghost named_types = types_of_named_ticket();
     let arguments = vec![1];
     let ghost city = arguments@;
     assert(functions[0].argument_types() =~= pick_columns(named_types, arguments@));
@@ -684,13 +923,536 @@ fn find_shoppers_among(
         ));
         assert(pick_columns(called_types, columns@) =~= shopper_types());
     }
-    let found = pick_columns_of(called, columns, Ghost(called_types));
-    assert(sends_exactly(
+    pick_columns_of(called, columns, Ghost(called_types))
+}
+
+/// The tickets of any sales have six columns.
+proof fn tickets_are_wide(sales: Rows)
+    ensures
+        all_are_wide(tickets_from(sales), 6),
+{
+    aggregated_are_wide(sales, ticket_customer_address_and_city(), sums_of_amounts());
+}
+
+/// The rows of the plan on `plan_tables`, before they are sorted, for the customers that
+/// `customers` sends. The scan of the sales is given these customers too.
+fn find_shoppers_among(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    functions: &[PivotFunction],
+    (days, all_stores, households): (
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+    ),
+    customers: RecordBatchOperatorSpec,
+    are_stores_first: bool,
+    Ghost(plan_tables): Ghost<Seq<Rows>>,
+    Ghost(given): Ghost<Row>,
+    Ghost(customer_rows): Ghost<Rows>,
+) -> (found: RecordBatchOperatorSpec)
+    requires
+        accepts_functions(functions@),
+        are_tables_of_plan(tables@),
+        have_the_sales(plan_tables, tables@),
+        days.worker_count() == worker_count(*dispatcher),
+        all_stores.worker_count() == worker_count(*dispatcher),
+        households.worker_count() == worker_count(*dispatcher),
+        customers.worker_count() == worker_count(*dispatcher),
+        sends_exactly(days, wanted_days(plan_tables, given), seq![Type::Int32]),
+        sends_exactly(
+            all_stores,
+            wanted_stores(plan_tables, given),
+            seq![Type::Int32, Type::Utf8],
+        ),
+        sends_exactly(households, wanted_households(plan_tables, given), seq![Type::Int32]),
+        sends_exactly(customers, customer_rows, customer_types()),
+        all_are_wide(customer_rows, 3),
+    ensures
+        found.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            found,
+            shoppers_among(plan_tables, given, functions@, customer_rows),
+            shopper_types(),
+        ),
+{
+    let (store_keys, stores, shared_stores) = share_with_two(all_stores);
+    let (customer_keys, customers_to_join, shared_customers) = share_with_two(customers);
+    let sales = scan_sales_to(
+        dispatcher,
+        tables,
+        (days, store_keys, households),
+        customer_keys,
+        are_stores_first,
+        Ghost(plan_tables),
+        Ghost(given),
+        Ghost(customer_rows),
+    );
+    let ghost wanted_rows = wanted_sales_to(plan_tables, given, customer_rows);
+    let tickets = add_up_tickets(
+        stores,
+        sales,
+        Ghost(wanted_stores(plan_tables, given)),
+        Ghost(sales_to(plan_tables, given, customer_rows)),
+        Ghost(wanted_rows),
+    );
+    proof {
+        tickets_are_wide(wanted_rows);
+        all_rows_are_sent(
+            customers_to_join,
+            customer_rows,
+            is_of_no_ticket(tickets_from(wanted_rows)),
+            customer_types(),
+        );
+        // The tickets of the plan that are missing are of customers that the join is not given.
+        tickets_of_customers_get_the_same_names(plan_tables, given, customer_rows);
+    }
+    let named = add_names(
+        tickets,
+        customers_to_join,
+        Ghost(tickets_from(wanted_rows)),
+        Ghost(customer_rows),
+    );
+    let ghost named_rows = tickets_of(plan_tables, given, customer_rows);
+    let found = add_short_cities(functions, named, Ghost(named_rows));
+    let with_customers = run_with_source(shared_customers, found);
+    run_with_source(shared_stores, with_customers)
+}
+
+/// The rows of the plan on `plan_tables`, before they are sorted, for all customers. The
+/// customers are read by the keys that the tickets have.
+fn find_all_shoppers(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    functions: &[PivotFunction],
+    (days, all_stores, households): (
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+        RecordBatchOperatorSpec,
+    ),
+    Ghost(plan_tables): Ghost<Seq<Rows>>,
+    Ghost(given): Ghost<Row>,
+) -> (found: RecordBatchOperatorSpec)
+    requires
+        accepts_functions(functions@),
+        are_tables_of_plan(tables@),
+        have_the_sales(plan_tables, tables@),
+        days.worker_count() == worker_count(*dispatcher),
+        all_stores.worker_count() == worker_count(*dispatcher),
+        households.worker_count() == worker_count(*dispatcher),
+        sends_exactly(days, wanted_days(plan_tables, given), seq![Type::Int32]),
+        sends_exactly(
+            all_stores,
+            wanted_stores(plan_tables, given),
+            seq![Type::Int32, Type::Utf8],
+        ),
+        sends_exactly(households, wanted_households(plan_tables, given), seq![Type::Int32]),
+    ensures
+        found.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            found,
+            shoppers_among(
+                plan_tables,
+                given,
+                functions@,
+                all_customers(rows_of_tables(tables@)),
+            ),
+            shopper_types(),
+        ),
+{
+    let ghost customer_rows = all_customers(rows_of_tables(tables@));
+    let (store_keys, stores, shared_stores) = share_with_two(all_stores);
+    let sales = scan_sales_to_all(
+        dispatcher,
+        tables,
+        (days, store_keys, households),
+        Ghost(plan_tables),
+        Ghost(given),
+    );
+    let ghost wanted_rows = wanted_sales(plan_tables, given);
+    let tickets = add_up_tickets(
+        stores,
+        sales,
+        Ghost(wanted_stores(plan_tables, given)),
+        Ghost(sales_with_keys(plan_tables, given)),
+        Ghost(wanted_rows),
+    );
+    let ghost ticket_rows = tickets_from(wanted_rows);
+    let (ticket_keys, tickets_to_join, shared_tickets) = share_with_two(tickets);
+    let customers = select_customers(dispatcher, tables, ticket_keys, Ghost(ticket_rows));
+    proof {
+        tickets_are_wide(wanted_rows);
+        projected_are_wide(rows_of_tables(tables@)[4], key_and_names());
+        assert(ticket_rows == self::plan_parts::tickets(plan_tables, given));
+    }
+    let named = add_names(tickets_to_join, customers, Ghost(ticket_rows), Ghost(customer_rows));
+    let ghost named_rows = tickets_of(plan_tables, given, customer_rows);
+    let found = add_short_cities(functions, named, Ghost(named_rows));
+    let with_tickets = run_with_source(shared_tickets, found);
+    run_with_source(shared_stores, with_tickets)
+}
+
+/// The customers of these tickets, from the table of customers.
+fn select_customers(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    tickets: RecordBatchOperatorSpec,
+    Ghost(ticket_rows): Ghost<Rows>,
+) -> (customers: RecordBatchOperatorSpec)
+    requires
+        are_tables_of_plan(tables@),
+        tickets.worker_count() == worker_count(*dispatcher),
+        sends_exactly(tickets, ticket_rows, types_of_ticket()),
+    ensures
+        customers.worker_count() == worker_count(*dispatcher),
+        sends_all_but(
+            customers,
+            all_customers(rows_of_tables(tables@)),
+            is_of_no_ticket(ticket_rows),
+            customer_types(),
+        ),
+{
+    proof {
+        assert(accepts_table_types(4, tables[4].column_types()));
+        assert(rows_of_tables(tables@)[4] == table_rows(tables[4].rows_by_row_group()));
+    }
+    let columns = vec![0, 9, 8];
+    let types = vec![Type::Int32, Type::Utf8, Type::Utf8];
+    let (key_columns, filter_columns) = (vec![1], vec![0]);
+    let ghost key_rows = seq![ticket_rows];
+    let ghost key_types = seq![types_of_ticket()];
+    proof {
+        assert(read_columns(columns@) =~= key_and_names());
+        assert(types@ =~= customer_types());
+        assert(pick_columns(tables[4].column_types(), columns@) =~= types@);
+        assert(key_columns@ =~= seq![1usize]);
+        assert(filter_columns@ =~= seq![0usize]);
+    }
+    select_rows_with_keys(
+        dispatcher,
+        &tables[4],
+        columns,
+        &types,
+        vec![tickets],
+        key_columns,
+        filter_columns,
+        Ghost(key_rows),
+        Ghost(key_types),
+    )
+}
+
+/// The stores that are asked for and have a city of which the function of the query makes NULL.
+fn find_nameless_stores(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    tables: &[Arc<ParquetTable>],
+    functions: &[PivotFunction],
+) -> (stores: RecordBatchOperatorSpec)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        accepts_functions(functions@),
+        are_tables_of_plan(tables@),
+    ensures
+        stores.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            stores,
+            wanted_stores(
+                tables_of_nameless_stores(rows_of_tables(tables@), functions[0]),
+                constants.rows()[0],
+            ),
+            seq![Type::Int32, Type::Utf8],
+        ),
+{
+    let ghost store_rows = wanted_stores(rows_of_tables(tables@), constants.rows()[0]);
+    let stores = find_wanted_stores(dispatcher, constants, tables);
+    let ghost store_types = seq![Type::Int32, Type::Utf8];
+    let arguments = vec![1];
+    proof {
+        assert(arguments@ =~= seq![1usize]);
+        assert(functions[0].argument_types() =~= pick_columns(store_types, arguments@));
+    }
+    let called = call_function(stores, &functions[0], arguments, Ghost(store_types));
+    let called_types = vec![Type::Int32, Type::Utf8, Type::Utf8];
+    assert(called_types@ =~= store_types.push(Type::Utf8));
+    let conditions = vec![is_null(column(2))];
+    assert(expression_views(conditions@) =~= has_no_third());
+    let kept = keep_rows(called, conditions, &called_types);
+    let columns = vec![0, 1];
+    proof {
+        assert(read_columns(columns@) =~= two_columns());
+        assert(pick_columns(called_types@, columns@) =~= store_types);
+        nameless_stores_are_wanted(
+            rows_of_tables(tables@),
+            constants.rows()[0],
+            functions[0],
+        );
+    }
+    let found = pick_columns_of(kept, columns, Ghost(called_types@));
+    assert(sends_exactly(found, nameless_stores(store_rows, functions[0]), store_types));
+    found
+}
+
+/// The rows that were found if there are enough, from the count of them.
+fn let_rows_through(
+    found: RecordBatchOperatorSpec,
+    counted: RecordBatchOperatorSpec,
+    least: usize,
+    types: &Vec<Type>,
+    Ghost(found_rows): Ghost<Rows>,
+) -> (passed: RecordBatchOperatorSpec)
+    requires
+        counted.worker_count() == found.worker_count(),
+        types@ == shopper_types(),
+        sends_exactly(found, found_rows, shopper_types()),
+        sends_exactly(counted, count_of(found_rows), seq![Type::Int64]),
+        least <= i64::MAX,
+    ensures
+        passed.worker_count() == found.worker_count(),
+        sends_exactly(
+            passed,
+            rows_through_gate(found_rows, six_columns(), gate_for(found_rows, least as int, true)),
+            shopper_types(),
+        ),
+{
+    let gate = create_gate(counted, least, true, Ghost(count_of(found_rows)));
+    let outputs = vec![
+        column(0),
+        column(1),
+        column(2),
+        column(3),
+        column(4),
+        column(5),
+        constant(ExecValue::Integer(0)),
+    ];
+    let kept = vec![0, 1, 2, 3, 4, 5];
+    proof {
+        assert(!types@.contains(Type::Variant));
+        assert(read_columns(kept@) =~= six_columns());
+        assert(expression_views(outputs@) =~= with_mark(six_columns()));
+    }
+    let_through_gate(
         found,
-        shoppers_among(all_tables, given, functions@, customer_rows),
+        gate,
+        types,
+        outputs,
+        kept,
+        Ghost(found_rows),
+        Ghost(gate_for(found_rows, least as int, true)),
+    )
+}
+
+/// All of `days` if the first run has too few rows, and else none.
+fn let_days_through(
+    days: RecordBatchOperatorSpec,
+    counted: RecordBatchOperatorSpec,
+    least: usize,
+    Ghost(day_rows): Ghost<Rows>,
+    Ghost(found_rows): Ghost<Rows>,
+) -> (passed: RecordBatchOperatorSpec)
+    requires
+        counted.worker_count() == days.worker_count(),
+        sends_exactly(days, day_rows, seq![Type::Int32]),
+        sends_exactly(counted, count_of(found_rows), seq![Type::Int64]),
+        least <= i64::MAX,
+    ensures
+        passed.worker_count() == days.worker_count(),
+        sends_exactly(
+            passed,
+            rows_through_gate(day_rows, one_column(), gate_for(found_rows, least as int, false)),
+            seq![Type::Int32],
+        ),
+{
+    let gate = create_gate(counted, least, false, Ghost(count_of(found_rows)));
+    let types = vec![Type::Int32];
+    let outputs = vec![column(0), constant(ExecValue::Integer(0))];
+    let kept = vec![0];
+    proof {
+        assert(types@ =~= seq![Type::Int32]);
+        assert(!types@.contains(Type::Variant));
+        assert(read_columns(kept@) =~= one_column());
+        assert(expression_views(outputs@) =~= with_mark(one_column()));
+    }
+    let_through_gate(
+        days,
+        gate,
+        &types,
+        outputs,
+        kept,
+        Ghost(day_rows),
+        Ghost(gate_for(found_rows, least as int, false)),
+    )
+}
+
+/// The rows to sort: those of the first run that finds enough, and else all rows of the plan.
+fn find_rows_to_sort(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    tables: &[Arc<ParquetTable>],
+    functions: &[PivotFunction],
+    least: usize,
+) -> (rows: RecordBatchOperatorSpec)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        accepts_functions(functions@),
+        are_tables_of_plan(tables@),
+        least <= i64::MAX,
+    ensures
+        rows.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            rows,
+            rows_to_sort(
+                rows_of_tables(tables@),
+                constants.rows()[0],
+                functions@,
+                least as int,
+            ),
+            shopper_types(),
+        ),
+{
+    let ghost all_tables = rows_of_tables(tables@);
+    let ghost given = constants.rows()[0];
+    let ghost all_rows = all_customers(all_tables);
+    let types = vec![
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Int32,
+        Type::Decimal { precision: 38, scale: 2 },
+        Type::Decimal { precision: 38, scale: 2 },
+    ];
+    let types_of_customers = vec![Type::Int32, Type::Utf8, Type::Utf8];
+    proof {
+        assert(types@ =~= shopper_types());
+        assert(types_of_customers@ =~= customer_types());
+    }
+
+    // The customers without a last name, and those of them without a first name either.
+    let every_customer = scan_customers(dispatcher, tables);
+    let conditions = vec![is_null(column(1))];
+    assert(expression_views(conditions@) =~= has_no_last_name());
+    let without_last_name = keep_rows(every_customer, conditions, &types_of_customers);
+    let ghost second_rows = customers_without_last_name(all_rows);
+    let (to_filter, second_customers, shared_customers) = share_with_two(without_last_name);
+    let conditions = vec![is_null(column(2))];
+    assert(expression_views(conditions@) =~= has_no_third());
+    let first_customers = keep_rows(to_filter, conditions, &types_of_customers);
+    let ghost first_rows = customers_without_names(all_rows);
+    proof {
+        projected_are_wide(all_tables[4], key_and_names());
+        assert forall|row: Row| #[trigger] second_rows.count(row) > 0 implies row.len() == 3 by {
+            assert(all_rows.count(row) > 0);
+        }
+        assert forall|row: Row| #[trigger] first_rows.count(row) > 0 implies row.len() == 3 by {
+            assert(second_rows.count(row) > 0);
+        }
+    }
+
+    // The first run, for the customers without names in the stores without a short city.
+    let ghost first_tables = tables_of_nameless_stores(all_tables, functions[0]);
+    let keys = (
+        find_wanted_days(dispatcher, constants, tables),
+        find_nameless_stores(dispatcher, constants, tables, functions),
+        find_wanted_households(dispatcher, constants, tables),
+    );
+    let first_found = find_shoppers_among(
+        dispatcher,
+        tables,
+        functions,
+        keys,
+        first_customers,
+        true,
+        Ghost(first_tables),
+        Ghost(given),
+        Ghost(first_rows),
+    );
+    let ghost found_rows = found_first(all_tables, given, functions@);
+    assert(sends_exactly(first_found, found_rows, shopper_types()));
+    let (found_to_pass, found_to_count, shared_found) = share_with_two(first_found);
+    let counted = count_found_rows(found_to_count, &types, Ghost(found_rows));
+    let (count_of_rows, count_for_days, shared_count) = share_with_two(counted);
+    let passed = let_rows_through(found_to_pass, count_of_rows, least, &types, Ghost(found_rows));
+
+    // The second run, for the customers without a last name in all stores.
+    let ghost second_tables = tables_if(all_tables, found_rows.len() < least);
+    let all_days = find_wanted_days(dispatcher, constants, tables);
+    let days_left = let_days_through(
+        all_days,
+        count_for_days,
+        least,
+        Ghost(wanted_days(all_tables, given)),
+        Ghost(found_rows),
+    );
+    proof {
+        days_go_through_gate_if_needed(all_tables, given, found_rows, least as int);
+    }
+    let keys = (
+        days_left,
+        find_wanted_stores(dispatcher, constants, tables),
+        find_wanted_households(dispatcher, constants, tables),
+    );
+    let second_found = find_shoppers_among(
+        dispatcher,
+        tables,
+        functions,
+        keys,
+        second_customers,
+        false,
+        Ghost(second_tables),
+        Ghost(given),
+        Ghost(second_rows),
+    );
+    assert(sends_exactly(
+        second_found,
+        found_second(all_tables, given, functions@, least as int),
         shopper_types(),
     ));
-    run_with_source(shared_customers, found)
+    let early = unite_rows(passed, second_found, &types);
+    let ghost early_rows = found_early(all_tables, given, functions@, least as int);
+    assert(sends_exactly(early, early_rows, shopper_types()));
+
+    // The last run, for all customers.
+    let (early_to_pass, early_to_count, shared_early) = share_with_two(early);
+    let counted = count_found_rows(early_to_count, &types, Ghost(early_rows));
+    let (count_of_early, count_for_last, shared_early_count) = share_with_two(counted);
+    let passed = let_rows_through(early_to_pass, count_of_early, least, &types, Ghost(early_rows));
+    let ghost last_tables = tables_if(all_tables, early_rows.len() < least);
+    let all_days = find_wanted_days(dispatcher, constants, tables);
+    let days_left = let_days_through(
+        all_days,
+        count_for_last,
+        least,
+        Ghost(wanted_days(all_tables, given)),
+        Ghost(early_rows),
+    );
+    proof {
+        days_go_through_gate_if_needed(all_tables, given, early_rows, least as int);
+    }
+    let keys = (
+        days_left,
+        find_wanted_stores(dispatcher, constants, tables),
+        find_wanted_households(dispatcher, constants, tables),
+    );
+    let last_found = find_all_shoppers(
+        dispatcher,
+        tables,
+        functions,
+        keys,
+        Ghost(last_tables),
+        Ghost(given),
+    );
+    assert(sends_exactly(
+        last_found,
+        found_last(all_tables, given, functions@, least as int),
+        shopper_types(),
+    ));
+    let rows = unite_rows(passed, last_found, &types);
+    let with_early_count = run_with_source(shared_early_count, rows);
+    let with_early = run_with_source(shared_early, with_early_count);
+    let with_count = run_with_source(shared_count, with_early);
+    let with_found = run_with_source(shared_found, with_count);
+    run_with_source(shared_customers, with_found)
 }
 
 /// The columns that the query sorts by can be compared, where the tables have them.
@@ -745,217 +1507,6 @@ proof fn sort_columns_can_be_compared(tables: &[Arc<ParquetTable>], functions: S
     projected_are_wide(all_tables[4], key_and_names());
 }
 
-/// The first rows of what the chain sorts: the rows of the plan for the customers without a
-/// last name if they are at least as many as the query returns, and else the rows of the plan
-/// for all customers, which a second pass behind a gate finds.
-fn find_first_shoppers(
-    dispatcher: &DataFlowDispatcher,
-    constants: &RecordBatch,
-    tables: &[Arc<ParquetTable>],
-    functions: &[PivotFunction],
-    row_count: usize,
-    offset: usize,
-) -> (sorted: RecordBatchOperatorSpec)
-    requires
-        constants.rows().len() == 1,
-        accepts_constant_types(constants.column_types()),
-        accepts_functions(functions@),
-        are_tables_of_plan(tables@),
-        row_count + offset <= i64::MAX,
-    ensures
-        sends_in_order(
-            sorted,
-            limit(
-                sort(
-                    rows_to_sort(
-                        rows_of_tables(tables@),
-                        constants.rows()[0],
-                        functions@,
-                        row_count + offset,
-                    ),
-                    by_names_city_and_profit(),
-                ),
-                Value::Integer(row_count as int),
-                Value::Integer(offset as int),
-            ),
-            shopper_types(),
-        ),
-{
-    let ghost all_tables = rows_of_tables(tables@);
-    let ghost given = constants.rows()[0];
-    let ghost all_rows = all_customers(all_tables);
-    let least = row_count + offset;
-    let types_of_shoppers = vec![
-        Type::Utf8,
-        Type::Utf8,
-        Type::Utf8,
-        Type::Int32,
-        Type::Decimal { precision: 38, scale: 2 },
-        Type::Decimal { precision: 38, scale: 2 },
-    ];
-    let types_of_customers = vec![Type::Int32, Type::Utf8, Type::Utf8];
-    proof {
-        assert(types_of_shoppers@ =~= shopper_types());
-        assert(types_of_customers@ =~= customer_types());
-        assert(!types_of_shoppers@.contains(Type::Variant));
-        assert(!types_of_customers@.contains(Type::Variant));
-    }
-
-    // The customers without a last name, and the rows of the plan for them.
-    let customers = scan_customers(dispatcher, tables);
-    let conditions = vec![is_null(column(1))];
-    assert(expression_views(conditions@) =~= has_no_last_name());
-    let first = keep_rows(customers, conditions, &types_of_customers);
-    let ghost first_rows = customers_without_last_name(all_rows);
-    assert(sends_exactly(first, first_rows, customer_types()));
-    proof {
-        projected_are_wide(all_tables[4], key_and_names());
-        assert forall|row: Row| #[trigger] first_rows.count(row) > 0 implies row.len() == 3 by {
-            assert(all_rows.count(row) > 0);
-        }
-    }
-    let found = find_shoppers_among(
-        dispatcher,
-        constants,
-        tables,
-        functions,
-        first,
-        Ghost(first_rows),
-    );
-    let ghost found_rows = found_first(all_tables, given, functions@);
-    assert(sends_exactly(found, found_rows, shopper_types()));
-
-    // Whether they are enough: one gate for yes, and one for no.
-    let (mut readers, shared_found) = share_rows(found, 2);
-    let ghost both_readers = readers@;
-    let found_to_pass = readers.pop().unwrap();
-    let found_to_count = readers.pop().unwrap();
-    assert(found_to_pass == both_readers[1] && found_to_count == both_readers[0]);
-    let counted = count_found_rows(found_to_count, &types_of_shoppers, Ghost(found_rows));
-    let ghost count_rows = count_of(found_rows);
-    let (mut readers, shared_count) = share_rows(counted, 2);
-    let ghost both_readers = readers@;
-    let count_for_too_few = readers.pop().unwrap();
-    let count_for_enough = readers.pop().unwrap();
-    assert(count_for_too_few == both_readers[1] && count_for_enough == both_readers[0]);
-    let enough = create_gate(count_for_enough, least, true, Ghost(count_rows));
-    let too_few = create_gate(count_for_too_few, least, false, Ghost(count_rows));
-    let ghost enough_rows = gate_for(found_rows, least as int, true);
-    let ghost too_few_rows = gate_for(found_rows, least as int, false);
-    assert(sends_exactly(enough, enough_rows, mark_types()));
-    assert(sends_exactly(too_few, too_few_rows, mark_types()));
-    let (mut readers, shared_gate) = share_rows(too_few, 2);
-    let ghost both_readers = readers@;
-    let gate_of_rows = readers.pop().unwrap();
-    let gate_of_customers = readers.pop().unwrap();
-    assert(gate_of_rows == both_readers[1] && gate_of_customers == both_readers[0]);
-
-    // The rows that were found, if they are enough.
-    let outputs = vec![
-        column(0),
-        column(1),
-        column(2),
-        column(3),
-        column(4),
-        column(5),
-        constant(ExecValue::Integer(0)),
-    ];
-    let kept = vec![0, 1, 2, 3, 4, 5];
-    proof {
-        assert(read_columns(kept@) =~= six_columns());
-        assert(expression_views(outputs@) =~= with_mark(six_columns()));
-    }
-    let passed = let_through_gate(
-        found_to_pass,
-        enough,
-        &types_of_shoppers,
-        outputs,
-        kept,
-        Ghost(found_rows),
-        Ghost(enough_rows),
-    );
-
-    // The plan for all customers, if they are too few. It reads no sale otherwise.
-    let every_customer = scan_customers(dispatcher, tables);
-    let outputs = vec![column(0), column(1), column(2), constant(ExecValue::Integer(0))];
-    let kept = vec![0, 1, 2];
-    proof {
-        assert(read_columns(kept@) =~= three_columns());
-        assert(expression_views(outputs@) =~= with_mark(three_columns()));
-    }
-    let again = let_through_gate(
-        every_customer,
-        gate_of_customers,
-        &types_of_customers,
-        outputs,
-        kept,
-        Ghost(all_rows),
-        Ghost(too_few_rows),
-    );
-    let ghost again_rows = customers_to_read_again(all_tables, given, functions@, least as int);
-    assert(sends_exactly(again, again_rows, customer_types()));
-    proof {
-        projected_are_wide(
-            filter(
-                product(project(all_rows, with_mark(three_columns())), too_few_rows),
-                has_mark_of_gate(3),
-            ),
-            three_columns(),
-        );
-    }
-    let found_again = find_shoppers_among(
-        dispatcher,
-        constants,
-        tables,
-        functions,
-        again,
-        Ghost(again_rows),
-    );
-    let outputs = vec![
-        column(0),
-        column(1),
-        column(2),
-        column(3),
-        column(4),
-        column(5),
-        constant(ExecValue::Integer(0)),
-    ];
-    let kept = vec![0, 1, 2, 3, 4, 5];
-    proof {
-        assert(read_columns(kept@) =~= six_columns());
-        assert(expression_views(outputs@) =~= with_mark(six_columns()));
-    }
-    let passed_again = let_through_gate(
-        found_again,
-        gate_of_rows,
-        &types_of_shoppers,
-        outputs,
-        kept,
-        Ghost(shoppers_among(all_tables, given, functions@, again_rows)),
-        Ghost(too_few_rows),
-    );
-
-    // Both together are the rows to sort: one of the two has no rows.
-    let both = unite_rows(passed, passed_again, &types_of_shoppers);
-    assert(sends_exactly(
-        both,
-        rows_to_sort(all_tables, given, functions@, least as int),
-        shopper_types(),
-    ));
-    let order = vec![
-        OrderBy::new(0, false, true),
-        OrderBy::new(1, false, true),
-        OrderBy::new(2, false, true),
-        OrderBy::new(5, false, true),
-        OrderBy::new(3, false, false),
-    ];
-    assert(sort_keys(order@) =~= by_names_city_and_profit());
-    let sorted = sort_and_limit_rows(both, order, row_count, offset, Ghost(shopper_types()));
-    let with_gate = run_with_source(shared_gate, sorted);
-    let with_count = run_with_source(shared_count, with_gate);
-    run_with_source(shared_found, with_count)
-}
-
 pub fn answer_plan(
     dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
@@ -998,7 +1549,16 @@ pub fn answer_plan(
     if offset > i64::MAX as usize - row_count {
         return fail_plan(dispatcher, "the limit and the offset are too large together");
     }
-    let sorted = find_first_shoppers(dispatcher, constants, tables, functions, row_count, offset);
+    let rows = find_rows_to_sort(dispatcher, constants, tables, functions, row_count + offset);
+    let order = vec![
+        OrderBy::new(0, false, true),
+        OrderBy::new(1, false, true),
+        OrderBy::new(2, false, true),
+        OrderBy::new(5, false, true),
+        OrderBy::new(3, false, false),
+    ];
+    assert(sort_keys(order@) =~= by_names_city_and_profit());
+    let sorted = sort_and_limit_rows(rows, order, row_count, offset, Ghost(shopper_types()));
     let ghost found_answers = limit(
         sort(
             rows_to_sort(all_tables, given, functions@, row_count + offset),

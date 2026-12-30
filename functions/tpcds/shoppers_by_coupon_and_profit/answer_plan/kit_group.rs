@@ -525,7 +525,7 @@ proof fn groups_are_aggregated(
 }
 
 /// Whether every sum of `functions` has room, over the rows that `chain` has sent at any time.
-spec fn sums_always_have_room(
+pub open spec fn sums_always_have_room(
     chain: RecordBatchOperatorSpec,
     functions: Seq<GroupFunction>,
     types: Seq<Type>,
@@ -544,7 +544,7 @@ spec fn sums_always_have_room(
 /// The rows of `chain` as they are, with a count of the rows in front if `functions` add up
 /// decimals: the query fails if there are so many rows that a sum could need more than 38
 /// digits, or if a decimal of a column with more than 18 digits is not small.
-fn make_room_for_sums(
+pub fn make_room_for_sums(
     chain: RecordBatchOperatorSpec,
     functions: &Vec<GroupFunction>,
     types: &Vec<Type>,

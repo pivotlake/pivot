@@ -45,7 +45,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `stores_by_return_delay` | q50 | 1.57 s | 0.37 s | the same 100 rows in the same order; also for another month (3.01 s → 0.48 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 | `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
-| `shoppers_by_coupon_and_profit` | q79 | 1.47 s | 0.18 s | the same 100 rows in the same order; also for other values (1.93 s → 0.23 s), for a NULL value (1.34 s → 0.18 s) and for values that no household has (no rows, 0.11 s) |
+| `shoppers_by_coupon_and_profit` | q79 | 1.47 s | 0.107 s | the same 100 rows in the same order; also for other values (1.93 s → 0.13 s), for a NULL value (1.34 s → 0.107 s) and for values that no household has (no rows, 0.062 s). For more than four vehicles the first run finds too few rows and the second is needed: 0.156 s. With a limit of 3,000 it takes 0.23 s, and with one of 300,000, which needs all three runs, 2.26 s (2.94 s in plain SQL), with the same rows |
 | `bulk_shoppers` | q34 | 0.55 s | 0.135 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.163 s | the same 100 rows in the same order; also for other households, years and cities (0.12 s to 0.19 s), and for a NULL city. With a limit of 60,000 the first run finds too few rows and the sales to all customers are read: 0.52 s, the same rows as the plan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.124 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
@@ -196,17 +196,13 @@ Notes:
   year. With the kinds of shoppers as the first filter and every item joined it took 0.255 s.
 - `catalog_item_averages_by_shopper` is the same function for the sales by catalog, with the
   same proof. It took 0.15 s with the kinds of shoppers as the first filter.
-- `shoppers_by_coupon_and_profit` answers from the customers without a last name. The query
-  returns the first 100 rows by `c_last_name` with NULL first, so the function runs the plan
-  for the customers whose last name is NULL (about one in thirty), and its scan of the sales is
-  given their keys as its first filter, so it only sends their sales. A ticket is of one
-  customer, so their tickets are added up from all of their sales;
-  `answer_plan/plan_for_customers.rs` proves that the tickets that are missing are of customers
-  that the last join is not given. `no_last_name.rs` proves that the rows that are left out
-  have a last name and so come after every row that was found, and `sort_columns.rs` that the
-  columns of the order can be compared. If fewer rows are found than the query returns, a
-  second pass behind a gate runs the plan for all customers, as in `customers_growing_online`.
-  The function before this one added up every ticket and took 0.72 s.
+- `shoppers_by_coupon_and_profit` sorts by the last name, the first name and the short city, with
+  NULL first. So it first runs the plan for the customers with neither name in the stores whose
+  short city is NULL: every other row comes after theirs (`no_names_or_city.rs`). The scan of the
+  sales looks for these few stores first. If the first run has too few rows, the plan is run for
+  the customers without a last name in all stores (`no_last_name.rs`), and then for all customers.
+  A run that is not needed is given no day, and so reads no sale: its proof is the one of the plan
+  on tables without days (`found_answer.rs`). It took 0.17 s when it began with the second run.
 - `customers_growing_on_web` answers from the customers with the first ids in the same way.
   Its plan adds up the sales of every year and only then keeps the two years of the query, so
   the function also needs `answer_plan/two_years.rs`: the totals of the two years alone are the

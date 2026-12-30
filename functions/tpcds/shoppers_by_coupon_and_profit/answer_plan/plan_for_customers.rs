@@ -308,4 +308,90 @@ pub proof fn tickets_of_customers_get_the_same_names(
     assert(joined =~= all_joined);
 }
 
+/// The rows with the keys that the scan looks for, with the stores first and then the
+/// customers. That is the order if there are few stores.
+pub open spec fn keys_with_stores_first(
+    tables: Seq<Rows>,
+    constants: Row,
+    customers: Rows,
+) -> Seq<Rows> {
+    seq![
+        wanted_stores(tables, constants),
+        customers,
+        wanted_days(tables, constants),
+        wanted_households(tables, constants),
+    ]
+}
+
+/// The scan sends the same sales whichever keys it looks for first.
+pub proof fn stores_can_come_first(tables: Seq<Rows>, constants: Row, customers: Rows)
+    ensures
+        rows_with_keys(
+            all_sales(tables),
+            keys_with_stores_first(tables, constants, customers),
+            seq![0usize, 0usize, 0usize, 0usize],
+            seq![1usize, 4usize, 0usize, 2usize],
+        ) == sales_to(tables, constants, customers),
+{
+    let sales = all_sales(tables);
+    let keys = keys_of_scan_for(tables, constants, customers);
+    let moved_keys = keys_with_stores_first(tables, constants, customers);
+    let key_columns = seq![0usize, 0usize, 0usize, 0usize];
+    let filter_columns = seq![4usize, 0usize, 2usize, 1usize];
+    let moved_filter_columns = seq![1usize, 4usize, 0usize, 2usize];
+    let lacks_a_key = has_key_of_no_row(keys, key_columns, filter_columns);
+    let lacks_a_moved_key = has_key_of_no_row(moved_keys, key_columns, moved_filter_columns);
+    assert(keys[0] == moved_keys[1]);
+    assert(keys[1] == moved_keys[2]);
+    assert(keys[2] == moved_keys[3]);
+    assert(keys[3] == moved_keys[0]);
+    assert forall|sale: Row| #[trigger] lacks_a_moved_key(sale) == lacks_a_key(sale) by {
+        let lacks = |f: int|
+            !is_equal_to_a_key(
+                sale[filter_columns[f] as int],
+                keys[f],
+                key_columns[f] as int,
+            );
+        assert(lacks_a_key(sale) == (lacks(0) || lacks(1) || lacks(2) || lacks(3))) by {
+            if lacks_a_key(sale) {
+                let f = choose|f: int|
+                    0 <= f < keys.len() && !is_equal_to_a_key(
+                        sale[filter_columns[f] as int],
+                        #[trigger] keys[f],
+                        key_columns[f] as int,
+                    );
+                assert(lacks(f));
+                assert(f == 0 || f == 1 || f == 2 || f == 3);
+            }
+        }
+        assert(lacks_a_moved_key(sale) == (lacks(0) || lacks(1) || lacks(2) || lacks(3))) by {
+            let is_moved_missing = |f: int|
+                !is_equal_to_a_key(
+                    sale[moved_filter_columns[f] as int],
+                    moved_keys[f],
+                    key_columns[f] as int,
+                );
+            assert(is_moved_missing(0) == lacks(3));
+            assert(is_moved_missing(1) == lacks(0));
+            assert(is_moved_missing(2) == lacks(1));
+            assert(is_moved_missing(3) == lacks(2));
+            if lacks_a_moved_key(sale) {
+                let f = choose|f: int|
+                    0 <= f < moved_keys.len() && !is_equal_to_a_key(
+                        sale[moved_filter_columns[f] as int],
+                        #[trigger] moved_keys[f],
+                        key_columns[f] as int,
+                    );
+                assert(is_moved_missing(f));
+                assert(f == 0 || f == 1 || f == 2 || f == 3);
+            }
+        }
+    }
+    assert(rows_with_keys(sales, moved_keys, key_columns, moved_filter_columns) =~= sales_to(
+        tables,
+        constants,
+        customers,
+    ));
+}
+
 } // verus!

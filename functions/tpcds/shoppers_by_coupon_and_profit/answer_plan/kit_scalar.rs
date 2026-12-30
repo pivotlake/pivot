@@ -339,6 +339,35 @@ fn add_zeros_to(digits: i128, count: i64) -> (result: Result<i128, UnaryError>)
     Ok(digits * power)
 }
 
+/// The remainder of a division of the digits of two decimals, where `None` stands for NULL. It
+/// has the sign of `left`. Fails for a negative `right`.
+fn calculate_remainder(left: i128, right: i128) -> (result: Result<Option<i128>, UnaryError>)
+    ensures
+        result matches Ok(exact) ==> calculate_exactly(
+            left as int,
+            ArithmeticOperator::Remainder,
+            right as int,
+        ) == match exact {
+            Some(exact) => Some(exact as int),
+            None => None,
+        },
+{
+    if right == 0 {
+        return Ok(None);
+    }
+    if right < 0 || left == i128::MIN {
+        return Err(create_error("the kit does not divide by a negative number"));
+    }
+    if left >= 0 {
+        let rest = left % right;
+        assert(rest as int == (left as int) % (right as int));
+        return Ok(Some(rest));
+    }
+    let rest = (-left) % right;
+    assert(rest as int == (-(left as int)) % (right as int));
+    Ok(Some(-rest))
+}
+
 /// The exact result of a calculation with the digits of decimals, where `None` stands for
 /// NULL. Fails for more digits than the kit calculates with, and for the remainder of a
 /// division by a negative number.
@@ -367,6 +396,7 @@ fn calculate_digits(left: i128, operator: &ArithmeticOperator, right: i128) -> (
                 > MANY_DIGITS {
                 return Err(create_error("a decimal has too many digits for the kit to subtract"));
             }
+            assert(calculate_exactly(left as int, *operator, right as int) == Some(left - right));
             Ok(Some(left - right))
         },
         ArithmeticOperator::Multiply => {
@@ -382,27 +412,10 @@ fn calculate_digits(left: i128, operator: &ArithmeticOperator, right: i128) -> (
             ;
             assert(FEW_DIGITS * FEW_DIGITS == 0x1000_0000_0000_0000_0000_0000_0000_0000)
                 by (compute);
+            assert(calculate_exactly(left as int, *operator, right as int) == Some(left * right));
             Ok(Some(left * right))
         },
-        ArithmeticOperator::Remainder => {
-            if right == 0 {
-                Ok(None)
-            } else if right < 0 || left == i128::MIN {
-                Err(create_error("the kit does not divide by a negative number"))
-            } else if left < 0 {
-                let rest = (-left) % right;
-                assert(rest == (-(left as int)) % (right as int));
-                assert(calculate_exactly(left as int, *operator, right as int) == Some(
-                    -(rest as int),
-                ));
-                Ok(Some(-rest))
-            } else {
-                assert(calculate_exactly(left as int, *operator, right as int) == Some(
-                    (left % right) as int,
-                ));
-                Ok(Some(left % right))
-            }
-        },
+        ArithmeticOperator::Remainder => calculate_remainder(left, right),
         ArithmeticOperator::Divide => Err(create_error("decimals are not divided")),
     }
 }
