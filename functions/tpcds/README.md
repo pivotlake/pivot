@@ -42,7 +42,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `items_selling_below_average` | q65 | 3.22 s | 0.105 s | the same 100 rows in the same order; also for another month (3.40 s → 0.11 s) and for a NULL month (no rows, 0.032 s). If the stores without a name have too few rows, it reads all stores: 3.65 s → 2.2 s with a limit of 200,000 rows |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 0.34 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.34 s) |
-| `stores_by_return_delay` | q50 | 1.57 s | 0.37 s | the same 100 rows in the same order; also for another month (3.01 s → 0.48 s) |
+| `stores_by_return_delay` | q50 | 1.57 s | 0.31 s | the same 100 rows in the same order; also for another month (3.01 s → 0.47 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 | `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_by_coupon_and_profit` | q79 | 1.47 s | 0.107 s | the same 100 rows in the same order; also for other values (1.93 s → 0.13 s), for a NULL value (1.34 s → 0.107 s) and for values that no household has (no rows, 0.062 s). For more than four vehicles the first run finds too few rows and the second is needed: 0.156 s. With a limit of 3,000 it takes 0.23 s, and with one of 300,000, which needs all three runs, 2.26 s (2.94 s in plain SQL), with the same rows |
@@ -295,8 +295,13 @@ Notes:
   day, the sales by the tickets of those returns, and the returns are read once for both. The
   plan's join on three columns is made as a join on two and a filter (`join_then_filter.rs`),
   because pivot's join on three whole numbers takes a slow path. `customers_by_sales_after_returns`
-  reads its returns once in the same way. In both, a third of the time is the look-up of each
-  ticket in flags that every worker builds for itself.
+  reads its returns once in the same way. In both, the flags of the tickets do not fit in the
+  memory next to the processor, and few tickets are in the set. So each ticket is first looked
+  up in a table with one flag for each eight tickets (`groups_with_keys` in
+  `page_select_rows.rs`), which turns most of them down. The kit has one flag for each 64
+  tickets instead: with 2.7 million of 240 million tickets, about half of those are set. The
+  finer table made `big_spenders_on_a_color` slower and did not help
+  `items_sold_again_next_year`, so these keep the kit's.
 - `big_spenders_on_a_color` is a plan on the kit. pivot joins the sales of the market's stores
   with all returns before the customer's zip leaves few of them. The function first finds the
   customers who live in a zip of one of the stores, and selects the sales by store and by

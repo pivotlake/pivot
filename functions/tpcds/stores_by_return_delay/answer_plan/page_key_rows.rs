@@ -328,7 +328,7 @@ impl EntryFlags {
                 if place + ENTRIES_AHEAD < count {
                     let later_key = read_entry(dictionary, place + ENTRIES_AHEAD);
                     let offset = later_key as i64 - filter.first_key as i64;
-                    if offset >= 0 && filter.words_with_keys.has((offset / 64) as usize) {
+                    if offset >= 0 && filter.groups_with_keys.has((offset / 8) as usize) {
                         prefetch(filter.flags.words.as_slice(), (offset / 64) as usize);
                     }
                 }

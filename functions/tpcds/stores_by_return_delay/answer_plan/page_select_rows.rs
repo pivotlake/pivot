@@ -460,10 +460,11 @@ impl KeyFlags {
 pub struct AllowedKeys {
     pub first_key: i32,
     pub flags: KeyFlags,
-    /// One flag for each word of `flags`, set where that word has a flag that is set. These are
-    /// 64 times fewer, so they stay in the memory next to the processor where the flags do
-    /// not, and a set of few keys that are far from each other has few such words.
-    pub words_with_keys: KeyFlags,
+    /// One flag for each eight flags of `flags`, set where one of them is set. These are eight
+    /// times fewer, and a set of few keys that are far from each other has a key in few of
+    /// these groups, so most keys that are not in the set are turned down here, without the
+    /// flags themselves, which do not stay in the memory next to the processor.
+    pub groups_with_keys: KeyFlags,
     /// The words of `flags`, laid on top of each other every `FOLDED_WORDS` words. A key whose
     /// bit is not set here is not in the set. There are always as many words as this, so
     /// finding one takes no comparison.
@@ -532,17 +533,157 @@ fn fold_words(words: &Vec<u64>) -> (folded: Box<[u64; FOLDED_WORDS]>)
     folded
 }
 
+/// One bit for each of the eight bytes of `word`, set if the byte has a bit that is set.
+#[inline(always)]
+fn find_bytes_with_bits(word: u64) -> (bytes: u64)
+    ensures
+        bytes < 256,
+        forall|place: int|
+            0 <= place < 64 && #[trigger] has_bit(word, place) ==> has_bit(bytes, place / 8),
+{
+    let halves = word | (word >> 4);
+    let quarters = halves | (halves >> 2);
+    let lowest = (quarters | (quarters >> 1)) & 0x0101_0101_0101_0101;
+    let pairs = (lowest | (lowest >> 7)) & 0x0003_0003_0003_0003;
+    let fours = (pairs | (pairs >> 14)) & 0x0000_000f_0000_000f;
+    let bytes = (fours | (fours >> 28)) & 0xff;
+    proof {
+        assert(bytes < 256) by (bit_vector)
+            requires
+                bytes == (fours | (fours >> 28)) & 0xff,
+        ;
+        assert forall|place: int| 0 <= place < 64 && #[trigger] has_bit(word, place) implies has_bit(
+            bytes,
+            place / 8,
+        ) by {
+            let shift = place as u64;
+            let byte = (place / 8) as u64;
+            assert((bytes >> byte) & 1 == 1) by (bit_vector)
+                requires
+                    shift < 64,
+                    byte == shift / 8,
+                    (word >> shift) & 1 == 1,
+                    halves == word | (word >> 4),
+                    quarters == halves | (halves >> 2),
+                    lowest == (quarters | (quarters >> 1)) & 0x0101_0101_0101_0101,
+                    pairs == (lowest | (lowest >> 7)) & 0x0003_0003_0003_0003,
+                    fours == (pairs | (pairs >> 14)) & 0x0000_000f_0000_000f,
+                    bytes == (fours | (fours >> 28)) & 0xff,
+            ;
+        }
+    }
+    bytes
+}
+
+/// Eight bits that are added to a word at byte `byte` are set there, and no bit is lost.
+proof fn byte_is_added(word: u64, bytes: u64, byte: int, added: u64)
+    requires
+        0 <= byte < 8,
+        bytes < 256,
+        added == word | (bytes << ((byte * 8) as u64)),
+    ensures
+        forall|place: int| 0 <= place < 64 && #[trigger] has_bit(word, place) ==> has_bit(added, place),
+        forall|place: int|
+            0 <= place < 8 && #[trigger] has_bit(bytes, place) ==> has_bit(added, byte * 8 + place),
+{
+    let start = (byte * 8) as u64;
+    assert forall|place: int| 0 <= place < 64 && #[trigger] has_bit(word, place) implies has_bit(
+        added,
+        place,
+    ) by {
+        let shift = place as u64;
+        assert((added >> shift) & 1 == 1) by (bit_vector)
+            requires
+                (word >> shift) & 1 == 1,
+                added == word | (bytes << start),
+        ;
+    }
+    assert forall|place: int| 0 <= place < 8 && #[trigger] has_bit(bytes, place) implies has_bit(
+        added,
+        byte * 8 + place,
+    ) by {
+        let shift = place as u64;
+        let moved = (byte * 8 + place) as u64;
+        assert((added >> moved) & 1 == 1) by (bit_vector)
+            requires
+                shift < 8,
+                start <= 56,
+                moved == start + shift,
+                (bytes >> shift) & 1 == 1,
+                added == word | (bytes << start),
+        ;
+    }
+}
+
+/// One flag for each eight of `flags`, set if one of them is.
+fn mark_groups(flags: &KeyFlags) -> (groups: KeyFlags)
+    ensures
+        forall|place: int|
+            0 <= place < flags@.len() && #[trigger] flags@[place] ==> place / 8 < groups@.len()
+                && groups@[place / 8],
+{
+    let group_words = flags.words.len() / 8 + 1;
+    let mut words: Vec<u64> = Vec::with_capacity(group_words);
+    for index in 0..group_words
+        invariant
+            words.len() == index,
+    {
+        words.push(0u64);
+    }
+    let mut groups = KeyFlags { words };
+    for index in 0..flags.words.len()
+        invariant
+            groups.words.len() == group_words,
+            group_words == flags.words.len() / 8 + 1,
+            forall|word: int, place: int|
+                0 <= word < index && 0 <= place < 64 && #[trigger] has_bit(flags.words[word], place)
+                    ==> has_bit(groups.words[word / 8], (word % 8) * 8 + place / 8),
+    {
+        let bytes = find_bytes_with_bits(flags.words[index]);
+        let marked = groups.words[index / 8];
+        let added = marked | (bytes << (((index % 8) * 8) as u64));
+        let ghost before = groups.words@;
+        proof {
+            byte_is_added(marked, bytes, index as int % 8, added);
+        }
+        groups.words.set(index / 8, added);
+        proof {
+            assert forall|word: int, place: int|
+                0 <= word < index + 1 && 0 <= place < 64 && #[trigger] has_bit(
+                    flags.words[word],
+                    place,
+                ) implies has_bit(groups.words[word / 8], (word % 8) * 8 + place / 8) by {
+                if word < index {
+                    assert(has_bit(before[word / 8], (word % 8) * 8 + place / 8));
+                } else {
+                    assert(has_bit(bytes, place / 8));
+                }
+            }
+        }
+    }
+    proof {
+        assert forall|place: int| 0 <= place < flags@.len() && #[trigger] flags@[place] implies place
+            / 8 < groups@.len() && groups@[place / 8] by {
+            let (word, bit) = (place / 64, place % 64);
+            assert(has_bit(flags.words[word], bit));
+            assert((place / 8) / 64 == word / 8);
+            assert((place / 8) % 64 == (word % 8) * 8 + bit / 8);
+        }
+    }
+    groups
+}
+
 impl AllowedKeys {
     pub open spec fn has(&self, key: int) -> bool {
         &&& self.first_key <= key < self.first_key + self.flags@.len()
         &&& self.flags@[key - self.first_key]
     }
 
-    /// Whether every word of the flags that has a flag set is marked in `words_with_keys`.
-    pub open spec fn marks_words_with_keys(&self) -> bool {
-        forall|word: int|
-            0 <= word < self.flags.words.len() && (#[trigger] self.flags.words[word]) != 0 ==> word
-                < self.words_with_keys@.len() && self.words_with_keys@[word]
+    /// Whether the group of every flag that is set is marked in `groups_with_keys`.
+    pub open spec fn marks_groups_with_keys(&self) -> bool {
+        forall|place: int|
+            0 <= place < self.flags@.len() && #[trigger] self.flags@[place] ==> place / 8
+                < self.groups_with_keys@.len() && self.groups_with_keys@[place / 8]
     }
 
     /// Whether every flag that is set is set in the folded flags too.
@@ -552,7 +693,7 @@ impl AllowedKeys {
 
     /// Whether these are `keys`, as far as 32 bits can tell.
     pub open spec fn are_keys(&self, keys: KeySet) -> bool {
-        &&& self.marks_words_with_keys()
+        &&& self.marks_groups_with_keys()
         &&& self.folds_all_flags()
         &&& forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
     }
@@ -562,25 +703,12 @@ impl AllowedKeys {
         ensures
             allowed.first_key == first_key,
             allowed.flags == flags,
-            allowed.marks_words_with_keys(),
+            allowed.marks_groups_with_keys(),
             allowed.folds_all_flags(),
     {
-        let word_count = flags.words.len();
-        let mut words_with_keys = KeyFlags::create(word_count);
-        for word in 0..word_count
-            invariant
-                word_count == flags.words.len(),
-                words_with_keys@.len() >= word_count,
-                forall|earlier: int|
-                    0 <= earlier < word && (#[trigger] flags.words[earlier]) != 0
-                        ==> words_with_keys@[earlier],
-        {
-            if flags.words[word] != 0 {
-                words_with_keys.set(word);
-            }
-        }
+        let groups_with_keys = mark_groups(&flags);
         let folded = fold_words(&flags.words);
-        AllowedKeys { first_key, flags, words_with_keys, folded }
+        AllowedKeys { first_key, flags, groups_with_keys, folded }
     }
 
     /// The folded word of a key, moved so that the bit of the key is the lowest.
@@ -664,11 +792,11 @@ impl AllowedKeys {
     }
 
     /// The same as `has_key`, for a set whose flags do not stay in the memory next to the
-    /// processor: the flag of a key is only looked up if its word has a key at all.
+    /// processor: the flag of a key is only looked up if its group has a key at all.
     #[inline(always)]
     pub fn has_far_key(&self, key: i32) -> (has: bool)
         requires
-            self.marks_words_with_keys(),
+            self.marks_groups_with_keys(),
         ensures
             has == self.has(key as int),
     {
@@ -677,18 +805,7 @@ impl AllowedKeys {
             return false;
         }
         let place = offset as usize;
-        let word = place / 64;
-        if !self.words_with_keys.has(word) {
-            proof {
-                if word < self.flags.words.len() {
-                    assert(self.flags.words[word as int] == 0);
-                    zero_has_no_bit(place as int % 64);
-                    assert(!self.flags@[place as int]);
-                }
-            }
-            return false;
-        }
-        self.flags.has(place)
+        self.groups_with_keys.has(place / 8) && self.flags.has(place)
     }
 
     #[inline(always)]
