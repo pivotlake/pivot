@@ -403,6 +403,129 @@ impl Expression {
         }
     }
 
+    /// Whether this expression and `other` are known to be the same, part by part, so that they
+    /// have the same value on every row. Two calls of functions are not compared, so an
+    /// expression that has a call is not known to be the same as any other.
+    ///
+    /// Each kind lists all of its parts, so that a new part has to be compared here as well.
+    pub(crate) fn is_same_as(&self, other: &Expression) -> bool {
+        let are_same = |first: &[Expression], second: &[Expression]| {
+            first.len() == second.len()
+                && first
+                    .iter()
+                    .zip(second)
+                    .all(|(first, second)| first.is_same_as(second))
+        };
+        match (self, other) {
+            (Expression::Ref(first), Expression::Ref(second)) => {
+                // The name is only there to be shown.
+                let Ref {
+                    column_idx,
+                    return_type,
+                    name: _,
+                } = first;
+                *column_idx == second.column_idx && *return_type == second.return_type
+            }
+            (Expression::Constant(first), Expression::Constant(second)) => {
+                first.get().0.to_data() == second.get().0.to_data()
+            }
+            (Expression::Parameter(first), Expression::Parameter(second)) => {
+                let Parameter {
+                    index,
+                    parameter_type,
+                } = first;
+                *index == second.index && *parameter_type == second.parameter_type
+            }
+            (Expression::Compare(first), Expression::Compare(second)) => {
+                let Compare {
+                    left,
+                    right,
+                    compare_type,
+                    return_type,
+                } = first;
+                *compare_type == second.compare_type
+                    && *return_type == second.return_type
+                    && left.is_same_as(&second.left)
+                    && right.is_same_as(&second.right)
+            }
+            (Expression::Between(first), Expression::Between(second)) => {
+                let Between {
+                    input,
+                    lower,
+                    upper,
+                    lower_inclusive,
+                    upper_inclusive,
+                } = first;
+                *lower_inclusive == second.lower_inclusive
+                    && *upper_inclusive == second.upper_inclusive
+                    && input.is_same_as(&second.input)
+                    && lower.is_same_as(&second.lower)
+                    && upper.is_same_as(&second.upper)
+            }
+            (Expression::InList(first), Expression::InList(second)) => {
+                let InList { input, values } = first;
+                input.is_same_as(&second.input) && are_same(values, &second.values)
+            }
+            (Expression::Conjunction(first), Expression::Conjunction(second)) => {
+                let Conjunction { op, children } = first;
+                *op == second.op && are_same(children, &second.children)
+            }
+            (Expression::Case(first), Expression::Case(second)) => {
+                let Case { checks, else_expr } = first;
+                checks.len() == second.checks.len()
+                    && checks.iter().zip(&second.checks).all(|(first, second)| {
+                        let CaseCheck { when, then } = first;
+                        when.is_same_as(&second.when) && then.is_same_as(&second.then)
+                    })
+                    && else_expr.is_same_as(&second.else_expr)
+            }
+            (Expression::MaybeError(first), Expression::MaybeError(second)) => {
+                let MaybeError {
+                    check,
+                    message,
+                    value,
+                } = first;
+                check.is_same_as(&second.check)
+                    && message.is_same_as(&second.message)
+                    && value.is_same_as(&second.value)
+            }
+            (Expression::Not(first), Expression::Not(second)) => {
+                let Not { input } = first;
+                input.is_same_as(&second.input)
+            }
+            (Expression::IsNull(first), Expression::IsNull(second)) => {
+                let IsNull { negated, input } = first;
+                *negated == second.negated && input.is_same_as(&second.input)
+            }
+            (Expression::Cast(first), Expression::Cast(second)) => {
+                let Cast {
+                    target,
+                    target_arrow,
+                    source,
+                } = first;
+                *target == second.target
+                    && *target_arrow == second.target_arrow
+                    && source.is_same_as(&second.source)
+            }
+            (Expression::Function(_) | Expression::AggregateFunc(_), _) => false,
+            (
+                Expression::Ref(_)
+                | Expression::Constant(_)
+                | Expression::Parameter(_)
+                | Expression::Compare(_)
+                | Expression::Between(_)
+                | Expression::InList(_)
+                | Expression::Conjunction(_)
+                | Expression::Case(_)
+                | Expression::MaybeError(_)
+                | Expression::Not(_)
+                | Expression::IsNull(_)
+                | Expression::Cast(_),
+                _,
+            ) => false,
+        }
+    }
+
     /// Static result type of a computed expression. Used to pick a group-key
     /// extractor when grouping on it (e.g. `GROUP BY CASE …`) and to derive
     /// each operator's output types (see `PlanNode::output_types`).

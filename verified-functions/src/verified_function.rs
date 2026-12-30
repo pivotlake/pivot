@@ -67,7 +67,10 @@ impl TableFunction for VerifiedFunction {
 /// function returns.
 struct FunctionCall {
     function: VerifiedFunction,
-    /// The tables that the function reads, as they are for the query that calls it.
+    /// The tables that the function reads, as they are for the query that calls it: one for
+    /// each scan of the definition, as [`OutputDefinition::bind_tables`] binds them.
+    ///
+    /// [`OutputDefinition::bind_tables`]: planner::output_definition::OutputDefinition::bind_tables
     tables: Vec<Box<dyn BoundTable>>,
     arguments: Vec<Scalar<ArrayRef>>,
 }

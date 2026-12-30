@@ -45,6 +45,13 @@ pub struct OutputDefinition {
     pub module: String,
     /// The tables of the plan, in the order in which the definition takes them. A table
     /// that the plan scans twice is here twice, as each scan has its own filters.
+    ///
+    /// Code that runs for the tables of [`bind_tables`](Self::bind_tables) gets one table for
+    /// all the scans of a table of the catalog: for each of them the very table that it gets
+    /// for the first of them, which
+    /// [`find_first_scan_of_each_table`](Self::find_first_scan_of_each_table) finds. That table
+    /// has the row groups that can have a row which passes the conditions that every one of
+    /// those scans has. A condition that only some of them have leaves out no row group.
     pub tables: Vec<ScannedTable>,
     /// The types of the statement's parameters. The definition takes the value of each as a
     /// constant.
@@ -85,22 +92,69 @@ pub struct ScannedTable {
 impl OutputDefinition {
     /// Binds each table again, as it is in `transaction`, for a run in which the parameters
     /// have the values `arguments`.
+    ///
+    /// A table of the catalog is bound once, however many of the tables are scans of it: each
+    /// of them is a copy of that one binding. Only the conditions that every one of those scans
+    /// has are pushed into it, so it has every row that one of them uses.
     pub fn bind_tables(
         &self,
         transaction: &dyn CatalogTransaction,
         arguments: &[Scalar<ArrayRef>],
     ) -> Result<Vec<Box<dyn BoundTable>>, Error> {
-        let tables = self.tables.iter();
-        tables
-            .map(|scanned| scanned.bind(transaction, arguments))
+        let first_scans = self.find_first_scan_of_each_table();
+        let mut bound_tables: Vec<Box<dyn BoundTable>> = Vec::with_capacity(self.tables.len());
+        for (i, first) in first_scans.iter().copied().enumerate() {
+            let bound_table = if first < i {
+                bound_tables[first].clone_box()
+            } else {
+                let conditions = self.find_shared_conditions(&first_scans, first);
+                self.tables[first].bind(transaction, &conditions, arguments)?
+            };
+            bound_tables.push(bound_table);
+        }
+        Ok(bound_tables)
+    }
+
+    /// For each of the tables, where the first one is that is a scan of the same table of the
+    /// catalog. A scan that has none before it is its own first one.
+    ///
+    /// Code that runs for the tables of [`bind_tables`](Self::bind_tables) gets the same table
+    /// for a scan as for its first one.
+    pub fn find_first_scan_of_each_table(&self) -> Vec<usize> {
+        let tables_with_earlier = self.tables.iter().enumerate();
+        tables_with_earlier
+            .map(|(i, scanned)| {
+                let mut earlier = self.tables[..i].iter();
+                let first = earlier.position(|other| other.reads_table_of(scanned));
+                first.unwrap_or(i)
+            })
+            .collect()
+    }
+
+    /// The conditions that every scan of one table has, where `first` is the first of those
+    /// scans and `first_scans` says which the later ones are: the conditions of the first scan
+    /// that each later one is known to have as well.
+    fn find_shared_conditions(&self, first_scans: &[usize], first: usize) -> Vec<&Expression> {
+        let later_scans = self.tables.iter().zip(first_scans).skip(first + 1);
+        let later_scans = later_scans.filter(|(_, first_scan)| **first_scan == first);
+        let later_scans: Vec<&ScannedTable> = later_scans.map(|(scanned, _)| scanned).collect();
+        let conditions = self.tables[first].conditions.iter();
+        conditions
+            .filter(|condition| {
+                let mut later_scans = later_scans.iter();
+                later_scans.all(|scanned| scanned.has_condition(condition))
+            })
             .collect()
     }
 }
 
 impl ScannedTable {
+    /// The table as it is in `transaction`, with `conditions` pushed into it for a run in which
+    /// the parameters have the values `arguments`.
     fn bind(
         &self,
         transaction: &dyn CatalogTransaction,
+        conditions: &[&Expression],
         arguments: &[Scalar<ArrayRef>],
     ) -> Result<Box<dyn BoundTable>, Error> {
         let reference = self.table.table_reference();
@@ -110,8 +164,8 @@ impl ScannedTable {
         if table.columns() != self.table.columns() {
             return Err(Error::OtherColumns(reference));
         }
-        for condition in &self.conditions {
-            let mut condition = condition.clone();
+        for condition in conditions {
+            let mut condition = (*condition).clone();
             condition.visit_leaves_mut(&mut |leaf| {
                 if let Expression::Parameter(parameter) = leaf {
                     *leaf = Expression::Constant(arguments[parameter.index].clone());
@@ -120,6 +174,18 @@ impl ScannedTable {
             table.pushdown_filter(condition)?;
         }
         Ok(table)
+    }
+
+    /// Whether both are scans of one table of the catalog, with the same columns.
+    fn reads_table_of(&self, other: &ScannedTable) -> bool {
+        self.table.table_reference() == other.table.table_reference()
+            && self.table.columns() == other.table.columns()
+    }
+
+    /// Whether one of the conditions of this scan is known to be the same as `condition`.
+    fn has_condition(&self, condition: &Expression) -> bool {
+        let mut conditions = self.conditions.iter();
+        conditions.any(|own_condition| own_condition.is_same_as(condition))
     }
 }
 
