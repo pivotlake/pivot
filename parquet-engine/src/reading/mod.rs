@@ -1,7 +1,25 @@
+//! The **reading** pipeline — the per-query scan, as a dispatch dataflow:
+//!
+//! - [`fetching`] — the source: injects a table's row groups and reads each
+//!   projected column chunk over the io_uring ring (disk or HTTP).
+//! - [`deleted_positions`] — after the source and beside the path its row
+//!   groups take, for the files a table format deleted rows from: gathers
+//!   their deleted positions from what the source read of them.
+//! - [`indexer`] — splits the fetched chunks into compressed pages.
+//! - [`decompressor`] — decompresses each page.
+//! - [`range_cutter`] — collects each row group's pages and cuts its rows
+//!   into decode ranges.
+//! - [`decoding`] — decodes ranges into Arrow arrays.
 //! - [`fetching_filter`] — a scan that applies a filter's conditions itself.
 //!   Its `FetchingFilter` runs after the decoders. It checks the conditions,
 //!   then has the fetcher read the remaining columns only for the rows that
 //!   pass.
+//! - [`materializer`] — late materialization: re-reads surviving rows by row id.
+//! - [`scan`] — the builders that chain the stages into one spec.
+//! - [`scan_live_stats`] — what the scan reports to a query's live stats.
+//!
+//! It scans the row groups the [`metadata`](super::metadata) (table-load)
+//! pipeline produced at `CREATE`/`ATTACH` time.
 
 mod fetching;
 pub use fetching::{InMemoryInjectorFactory, RowGroupFetcherFactory};
