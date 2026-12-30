@@ -1,15 +1,16 @@
 //! The operator that marks each batch with the number of the table that it is from, so that
 //! the batches of several tables can come through one chain.
 
+use super::kit_rows::sends_exactly;
 use super::lookups::{LookupTables, TableBatch, are_tables_of, rows_of_table, table_types};
 use arrow_array::RecordBatch;
 use dispatch::{
-    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryError, UnaryFactory, UnaryResult,
+    Built, OperatorBuildContext, OperatorIO, RecordBatchOperatorSpec, Sender, Unary, UnaryError, UnaryFactory, UnaryResult,
     stealable_fifo,
 };
 use sql_semantics::facts::arrivals::{
     a_list_is_part_of_all, each_item_is_in_a_list, received_batches_have_types, rows_in,
-    taking_in_and_sending_goes_on,
+    rows_of_workers_are_rows_of_batches, taking_in_and_sending_goes_on,
 };
 use sql_semantics::facts::row_bags::{
     fewer_items_have_fewer_rows, rows_of_items, rows_of_lists, same_rows_of_each,
@@ -224,17 +225,15 @@ proof fn marked_batches_have_the_rows(
 }
 
 /// Marks the batches of a scan of a table.
-pub fn tag_table(scan: BoxedChain<RecordBatch>, table: usize, rows: Ghost<Rows>) -> (tagged:
+pub fn tag_table(source: RecordBatchOperatorSpec, table: usize, rows: Ghost<Rows>) -> (tagged:
     BoxedChain<TableBatch>)
     requires
-        sends_types(scan, table_types(table as int)),
-        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            scan.can_send(sent, is_finished) ==> sent.len() == scan.worker_count() && (is_finished
-                ==> rows_of_items(sent.flatten_alt(), rows_in()) == rows@),
+        sends_exactly(source, rows@, table_types(table as int)),
     ensures
-        tagged.worker_count() == scan.worker_count(),
+        tagged.worker_count() == source.worker_count(),
         sends_table(tagged, table, rows@),
 {
+    let scan = source.into_spec();
     let worker_count = scan.dispatcher().worker_count();
     let channels = stealable_fifo::<RecordBatch>(scan.dispatcher().topology());
     let mut factories: Vec<TagBatchesFactory> = Vec::new();
@@ -300,6 +299,7 @@ pub fn tag_table(scan: BoxedChain<RecordBatch>, table: usize, rows: Ghost<Rows>)
                 each_item_is_in_a_list(marked, i);
             }
             if is_finished {
+                rows_of_workers_are_rows_of_batches(sent);
                 same_rows_of_each(
                     marked,
                     |items: Seq<TableBatch>| rows_of_items(items, rows_of),

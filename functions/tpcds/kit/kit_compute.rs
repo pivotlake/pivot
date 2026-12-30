@@ -41,6 +41,7 @@ fn is_same_plain_type(first: &Type, second: &Type) -> (is_same: bool)
         (Type::Int16, Type::Int16) => true,
         (Type::Int32, Type::Int32) => true,
         (Type::Int64, Type::Int64) => true,
+        (Type::Int128, Type::Int128) => true,
         (Type::Float32, Type::Float32) => true,
         (Type::Float64, Type::Float64) => true,
         (Type::Utf8, Type::Utf8) => true,

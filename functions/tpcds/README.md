@@ -32,7 +32,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `evening_store_visits` | q96 | 0.85 s | 0.66 s | the same row; also for other arguments (0.78 s → 0.69 s) |
 | `evening_store_visits_by_selection` | q96 | 0.85 s | 0.31 s | the same row; the same function on the selective scan |
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
-| `catalog_shipping_delays` | q99 | 2.07 s | 0.218 s | the same 100 rows in the same order; also for another year (1.98 s → 0.18 s) |
+| `catalog_shipping_delays` | q99 | 2.07 s | 0.110 s | the same 100 rows in the same order; also for another year (1.98 s → 0.10 s). With a limit of 700 the first run finds too few groups and the sales of all warehouses are read: 0.35 s, the same rows as the plan |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
 | `weekly_remote_sales_growth` | q02 | 8.03 s | 0.118 s | the same 2,513 rows in the same order; also for the first and the last year of sales (8.1 s → 0.22 s, 8.2 s → 0.14 s) |
 | `weekly_store_sales_growth` | q59 | 12.16 s | 0.058 s | the same 100 rows in the same order; also for another month (12.10 s → 0.060 s), and for the first and the last year of sales. For the last month that the query can ask for, and for one before the first sales, the first run finds too few rows and all stores are read: 0.35 s and 0.36 s |
@@ -98,13 +98,15 @@ Notes:
   sums, sorts the stores with a proved merge sort and sends the rows that the limit and offset
   leave. About 38% of its samples are in the function's loop over rows and about 62% in pivot's
   scan.
-- `catalog_shipping_delays` reads the four small tables into dense lookups first and publishes
-  the first and last ship date of the twelve months, so that the scan of the sales skips the row
-  groups of other dates. Each worker counts into six counters per group; one worker merges them,
-  and pivot's own operator sorts and limits. About 48% of its samples are in the function's loop
-  over rows and about 41% in pivot's scan.
-- `web_shipping_delays` is `catalog_shipping_delays` for the web sales: the two plans differ in
-  four column numbers only, and the proof holds unchanged.
+- `catalog_shipping_delays` first runs the plan for the warehouses whose short name is NULL, which
+  come first in the order of the answer. They have more groups than the query returns, so every
+  group of another warehouse comes after all of the answer (`delays_of_warehouses.rs`), and the
+  scan of the sales reads the other columns only for the sales of these warehouses: one in
+  twenty. If the first run has too few groups, the plan is run for the sales of all warehouses.
+  Both runs use the same chain (`count_groups.rs`): it reads the four small tables into dense
+  lookups, each worker counts into six counters per group, and one worker merges them. It took
+  0.22 s when it counted the sales of all warehouses.
+- `web_shipping_delays` counts the web sales with the same operators, for all warehouses at once.
 - `customers_returning_most_by_catalog` needs the sums of all returns of the year only for the
   average of each state, and the sums of customers only for those in one state. Two operators of
   its own do both at once: each worker adds up the returns of its customers, in ranges that fit

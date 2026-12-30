@@ -5,11 +5,10 @@ use super::delay_counts::{
     Group, PARTS, are_counts_of, has_one_more, is_counted, no_sales_have_no_counts,
     one_more_sale_is_counted,
 };
-use super::delay_rows::{Query, are_sale_rows, is_sale_row};
+use super::delay_rows::{Query, are_sale_rows, is_sale_row, sale_types};
 use super::key_groups::NO_GROUP;
 use super::keyed_rows::passing_rows_are_some_rows;
 use super::lookups::{LookupTables, Lookups, TableBatch, are_tables_of, query_of};
-use super::scan_sales::{DateBounds, sale_types};
 use crate::{accepts_constant_types, accepts_constants};
 use arrow_array::RecordBatch;
 use dispatch::{OperatorIO, Sender, Unary, UnaryError, UnaryResult};
@@ -156,19 +155,15 @@ pub struct CountDelays {
 }
 
 impl CountDelays {
-    /// Reads the tables, publishes the first and the last of the dates, and starts with no sales.
+    /// Reads the tables, and starts with no sales.
     pub fn create(
         tables: AllSent<TableBatch>,
         constants: RecordBatch,
         evaluator: FunctionEvaluator,
-        bounds: DateBounds,
         lookup_tables: Ghost<LookupTables>,
     ) -> (operator: Self)
         requires
             are_tables_of(tables@, lookup_tables@),
-            bounds.are_of(
-                query_of(lookup_tables@, constants.rows()[0], evaluator.function()).ship_dates,
-            ),
             constants.rows().len() == 1,
             accepts_constants(constants.rows()[0]),
             accepts_constant_types(constants.column_types()),
@@ -184,14 +179,7 @@ impl CountDelays {
         let ghost query = query_of(lookup_tables@, constants.rows()[0], evaluator.function());
         let mut evaluator = evaluator;
         let mut counts = Vec::new();
-        let built = match Lookups::build(tables.as_slice(), &constants, &mut evaluator, lookup_tables) {
-            Ok(lookups) => match lookups.publish_dates(&bounds) {
-                Ok(()) => Ok(lookups),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        };
-        let (lookups, failure) = match built {
+        let (lookups, failure) = match Lookups::build(tables.as_slice(), &constants, &mut evaluator, lookup_tables) {
             Ok(lookups) => {
                 let ghost names = lookups.names();
                 let count = lookups.group_count * PARTS;

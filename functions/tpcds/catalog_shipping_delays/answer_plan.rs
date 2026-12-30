@@ -1,94 +1,129 @@
-//! The chain that runs in place of the plan: once the warehouses, the dates, the ship modes and
-//! the call centers are read, every worker counts the sales that it reads in the group of their
-//! three names, and one worker adds up the counts, and sends the first groups.
+//! The chain that runs in place of the plan. The answer is in the order of the short name of
+//! the warehouse, and a warehouse without a name comes first. So the plan is first run for the
+//! warehouses without a name, and the scan of the sales only decodes their sales. If that gives
+//! as many groups as the query returns, no other warehouse is in the answer
+//! (`delays_of_warehouses.rs`). If it gives fewer, the plan is run for all warehouses.
+//!
+//! `count_groups.rs` is the chain that finds the groups for some of the sales.
 
+mod column_values;
 mod count_delays;
+mod count_groups;
 mod delay_cases;
 mod delay_counts;
 mod delay_rows;
+mod delays_of_warehouses;
+mod fallback_gate;
+mod group_lost_rows;
 mod key_groups;
 mod keyed_rows;
+mod kit_bound;
+mod kit_call;
+mod kit_compute;
+mod kit_conditions;
+mod kit_distinct_keys;
+mod kit_expression;
+mod kit_fail;
+mod kit_filter;
+mod kit_group;
+mod kit_group_keys;
+mod kit_join;
+mod kit_join_conditions;
+mod kit_join_kinds;
+mod kit_join_order;
+mod kit_join_sides;
+mod kit_joined_keys;
+mod kit_lost_rows;
+mod kit_order;
+mod kit_pick;
+mod kit_rows;
+mod kit_scalar;
+mod kit_scan;
+mod kit_share;
+mod kit_union;
+mod kit_value;
 mod lookups;
+mod lost_by_column;
 mod merge_counts;
-mod scan_sales;
+mod page_column_rows;
+mod page_differences;
+mod page_key_chains;
+mod page_key_rows;
+mod page_key_tables;
+mod page_level_counts;
+mod page_levels;
+mod page_prune_row_groups;
+mod page_ranges;
+mod page_requested_ranges;
+mod page_runs;
+mod page_select_for_plan;
+mod page_select_requested;
+mod page_select_rows;
+mod page_sparse_keys;
+mod plan_parts;
+mod share_with_two;
 mod tag_batches;
 
-use crate::answer_plan::count_delays::{
-    CountDelays, PartialCounts, count_delays_is_proved, counts_delays, sales_counted,
+use self::column_values::{all_are_wide, all_have, projected_are_wide, projected_have};
+use self::count_groups::{LookupChains, count_groups};
+use self::delay_rows::{
+    Query, are_sale_rows, dates_in_months, in_months, is_sale_row, sale_columns, sale_types,
 };
-use crate::answer_plan::delay_cases::sums_of_cases;
-use crate::answer_plan::delay_counts::group_columns;
-use crate::answer_plan::delay_rows::{
-    Query, are_date_keys, are_sale_rows, dates_in_months, delay_of, in_months, is_shipped_on,
-    joined_delays, no_sales_have_no_delays, plan_joins_each_sale,
-    sales_on_other_dates_do_not_matter,
+use self::delays_of_warehouses::{
+    dates_to_run_again, delay_order, eight_columns, first_groups, first_query, first_sales,
+    groups_of_sales, has_no_third, has_values_of_tables, is_text_or_null, nameless, one_column,
+    rows_to_sort, sales_shipped_on, sorted_rows_give_the_answer, two_columns,
 };
-use crate::answer_plan::lookups::{
-    CALL_CENTERS, DATES, LookupTables, SHIP_MODES, TableBatch, WAREHOUSES, are_tables_of, query_of,
-    table_types,
+use self::fallback_gate::{
+    count_of, count_rows, create_gate, gate_for, let_through_gate, rows_through_gate, with_mark,
 };
-use crate::answer_plan::merge_counts::{
-    MergeCountsFactory, delay_types, delays_by_group, merge_counts_is_proved, merges_counts,
+use self::kit_call::call_function;
+use self::kit_distinct_keys::scanned_numbers_are_numbers;
+use self::kit_expression::{arithmetic, column, compare, constant, expression_views, is_null};
+use self::kit_fail::fail_plan;
+use self::kit_filter::keep_rows;
+use self::kit_order::{sort_and_limit_rows, sort_keys};
+use self::kit_pick::pick_columns_of;
+use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
+use self::kit_scalar::int32_numbers;
+use self::kit_scan::scan_rows;
+use self::kit_share::run_with_source;
+use self::kit_union::unite_rows;
+use self::kit_value::{ExecValue, read_count_constant, read_int32_constant};
+use self::lookups::{
+    CALL_CENTERS, DATES, LookupTables, SHIP_MODES, WAREHOUSES, query_of, table_types,
 };
-use crate::answer_plan::scan_sales::{
-    DateBounds, is_at_least_all, is_at_most_all, sale_columns, sale_types, scan_sales_on_dates,
-};
-use crate::answer_plan::tag_batches::{all_tables_are_sent, tag_table};
+use self::merge_counts::delay_types;
+use self::page_select_for_plan::select_rows_with_keys;
+use self::share_with_two::share_with_two;
 use crate::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_answers, table_count,
 };
 use arrow_array::RecordBatch;
-use dispatch::{DataFlowDispatcher, OrderBy, RecordBatchOperatorSpec, stealable_fifo};
+use dispatch::{DataFlowDispatcher, OrderBy, RecordBatchOperatorSpec};
 use parquet_engine::ParquetTable;
 use planner::types::Type;
-use sql_semantics::examples::partial_results::received_rows_were_scanned;
-use sql_semantics::examples::scan_table::{
-    a_scan_is_a_projection, rows_with_columns, scan_table, scanned_rows_are_from_the_table,
-};
-use sql_semantics::facts::arrivals::{
-    a_list_is_part_of_all, each_item_is_in_a_list, received_batches_have_types, rows_in,
-    rows_in_order_are_all_rows,
-};
-use sql_semantics::facts::merged_lists::merged_items_are_those_of_all_lists;
 use sql_semantics::facts::projected_rows::{all_columns_are_the_row, projected_row_has_a_source};
-use sql_semantics::facts::row_bags::{
-    fewer_items_have_fewer_rows, rows_of_items, rows_of_lists, same_rows_of_each,
-};
+use sql_semantics::facts::table_rows::each_row_is_in_a_row_group;
 use sql_semantics::pipeline::batch::{Batch, pick_columns};
-use sql_semantics::pipeline::chain::{
-    BoxedChain, Chain, can_send_each, chains_of, have_types, one_worker_can_send,
-    operator_can_send, operators_can_send, sends_types, worker_count,
-};
-use sql_semantics::pipeline::chain_after::{
-    AllSent, can_be_all_sent, chain_after, creates_after, is_before_start,
-};
-use sql_semantics::pipeline::channels::{Channels, arrives_at_any_worker, is_merged_from};
-use sql_semantics::pipeline::column_value::ColumnValue;
-use sql_semantics::pipeline::operator::{
-    OperatorDefinition, Taken, UnarySpec, all_rows, items_sent, items_taken,
-};
-use sql_semantics::pipeline::slots::{ValueSlot, create_boundary_slot};
-use sql_semantics::pipeline::sort::{can_be_sorted, sort_all, sort_key};
-use sql_semantics::query::{arrive_in_order, is_an_answer, rows_of_tables, rows_of_workers};
+use sql_semantics::pipeline::chain::{BoxedChain, Chain, worker_count};
+use sql_semantics::pipeline::column_value::is_null_or;
+use sql_semantics::pipeline::sort::can_be_sorted;
+use sql_semantics::query::{is_an_answer, rows_of_tables, table_rows};
 use sql_semantics::scan::parquet_table::Table;
-use sql_semantics::sql::aggregate::aggregate;
-use sql_semantics::sql::expression::Expression;
-use sql_semantics::sql::function::{FunctionEvaluator, PivotFunction};
-use sql_semantics::sql::operator::{evaluate_each, filter, for_each_row, read_columns};
-use sql_semantics::sql::order::{SortKey, limit, sort};
+use sql_semantics::sql::expression::{CompareType, Expression, evaluate};
+use sql_semantics::sql::function::PivotFunction;
+use sql_semantics::sql::number::ArithmeticOperator;
+use sql_semantics::sql::operator::{evaluate_each, filter, project, read_columns};
+use sql_semantics::sql::order::{limit, sort};
 use sql_semantics::sql::value::{Row, Rows, Value};
 use std::sync::Arc;
-use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
 
-broadcast use {
-    vstd::multiset::group_multiset_axioms,
-    vstd::seq_lib::group_to_multiset_ensures,
-    sql_semantics::pipeline::sources::a_vec_has_its_items,
-};
+broadcast use vstd::multiset::group_multiset_axioms;
 
 /// The columns that are read of a warehouse: its name and its key.
 spec fn warehouse_columns() -> Seq<usize> {
@@ -111,334 +146,38 @@ spec fn call_center_columns() -> Seq<usize> {
 }
 
 /// What is read of the tables that the sales are looked up in.
-spec fn tables_read(tables: Seq<Arc<ParquetTable>>) -> LookupTables {
+spec fn tables_read(tables: Seq<Rows>) -> LookupTables {
     LookupTables {
-        warehouses: rows_with_columns(tables[0].rows_by_row_group(), warehouse_columns()),
-        dates: rows_with_columns(tables[2].rows_by_row_group(), date_columns()),
-        ship_modes: rows_with_columns(tables[3].rows_by_row_group(), ship_mode_columns()),
-        call_centers: rows_with_columns(tables[4].rows_by_row_group(), call_center_columns()),
+        warehouses: project(tables[0], read_columns(warehouse_columns())),
+        dates: project(tables[2], read_columns(date_columns())),
+        ship_modes: project(tables[3], read_columns(ship_mode_columns())),
+        call_centers: project(tables[4], read_columns(call_center_columns())),
     }
 }
 
-/// The order of the answer: by the three names, with NULL first.
-spec fn delay_order() -> Seq<SortKey> {
-    seq![
-        SortKey { expression: Expression::Column(0), is_descending: false, has_nulls_first: true },
-        SortKey { expression: Expression::Column(1), is_descending: false, has_nulls_first: true },
-        SortKey { expression: Expression::Column(2), is_descending: false, has_nulls_first: true },
-    ]
+/// What is read of the sales.
+spec fn sales_read(tables: Seq<Rows>) -> Rows {
+    project(tables[1], read_columns(sale_columns()))
 }
 
-/// What the counting operator of each worker does.
-spec fn counting(query: Query, worker_count: nat) -> Seq<
-    OperatorDefinition<RecordBatch, PartialCounts>,
-> {
-    Seq::new(worker_count, |w: int| counts_delays(query))
+/// The query for all warehouses.
+spec fn whole_query(tables: Seq<Rows>, constants: Row, functions: Seq<PivotFunction>) -> Query {
+    query_of(tables_read(tables), constants, functions[0])
 }
 
-/// Reads the four tables that the sales are looked up in, through one chain.
-fn scan_lookup_tables(dispatcher: &DataFlowDispatcher, tables: &[Arc<ParquetTable>]) -> (batches:
-    BoxedChain<TableBatch>)
-    requires
-        tables.len() == 5,
-        forall|table: int|
-            0 <= table < tables.len() ==> accepts_table_types(
-                table,
-                (#[trigger] tables[table]).column_types(),
-            ),
-    ensures
-        batches.worker_count() == worker_count(*dispatcher),
-        forall|items: Seq<TableBatch>| #[trigger]
-            can_be_all_sent(batches, items) ==> are_tables_of(items, tables_read(tables@)),
-{
-    let ghost lookup_tables = tables_read(tables@);
-    proof {
-        assert(accepts_table_types(0, tables[0].column_types()));
-        assert(accepts_table_types(2, tables[2].column_types()));
-        assert(accepts_table_types(3, tables[3].column_types()));
-        assert(accepts_table_types(4, tables[4].column_types()));
-        assert(pick_columns(tables[0].column_types(), warehouse_columns()) =~= table_types(
-            WAREHOUSES as int,
-        ));
-        assert(pick_columns(tables[2].column_types(), date_columns()) =~= table_types(DATES as int));
-        assert(pick_columns(tables[3].column_types(), ship_mode_columns()) =~= table_types(
-            SHIP_MODES as int,
-        ));
-        assert(pick_columns(tables[4].column_types(), call_center_columns()) =~= table_types(
-            CALL_CENTERS as int,
-        ));
-    }
-    let columns = vec![2, 0];
-    assert(columns@ =~= warehouse_columns());
-    let scan = scan_table(dispatcher, &tables[0], columns);
-    let warehouses = tag_table(scan, WAREHOUSES, Ghost(lookup_tables.warehouses));
-    let columns = vec![3, 0];
-    assert(columns@ =~= date_columns());
-    let scan = scan_table(dispatcher, &tables[2], columns);
-    let dates = tag_table(scan, DATES, Ghost(lookup_tables.dates));
-    let columns = vec![0, 2];
-    assert(columns@ =~= ship_mode_columns());
-    let scan = scan_table(dispatcher, &tables[3], columns);
-    let ship_modes = tag_table(scan, SHIP_MODES, Ghost(lookup_tables.ship_modes));
-    let columns = vec![0, 6];
-    assert(columns@ =~= call_center_columns());
-    let scan = scan_table(dispatcher, &tables[4], columns);
-    let call_centers = tag_table(scan, CALL_CENTERS, Ghost(lookup_tables.call_centers));
-    let ghost chains = seq![warehouses, dates, ship_modes, call_centers];
-    let others = vec![dates, ship_modes, call_centers];
-    let batches = warehouses.union_all(others).boxed();
-    proof {
-        assert(chains_of(warehouses, others) =~= chains);
-        assert forall|items: Seq<TableBatch>| #[trigger]
-            can_be_all_sent(batches, items) implies are_tables_of(items, lookup_tables) by {
-            let sent = choose|sent: Seq<Seq<TableBatch>>|
-                {
-                    &&& sent.len() == batches.worker_count()
-                    &&& #[trigger] batches.can_send(sent, true)
-                    &&& items.to_multiset() == sent.flatten_alt().to_multiset()
-                };
-            let sent_by_chain = choose|sent_by_chain: Seq<Seq<Seq<TableBatch>>>|
-                {
-                    let from_chains = sent_by_chain.flatten_alt().flatten_alt().to_multiset();
-                    &&& #[trigger] can_send_each(chains, sent_by_chain, true)
-                    &&& sent.flatten_alt().to_multiset() == from_chains
-                };
-            all_tables_are_sent(chains, sent_by_chain, items, lookup_tables);
-        }
-    }
-    batches
-}
-
-/// Creates the operator that counts sales, once the tables are there.
-fn count_delays_with_tables(
-    constants: RecordBatch,
-    evaluator: FunctionEvaluator,
-    bounds: DateBounds,
-    lookup_tables: Ghost<LookupTables>,
-) -> (create: impl FnOnce(AllSent<TableBatch>) -> CountDelays)
-    requires
-        bounds.are_of(
-            query_of(lookup_tables@, constants.rows()[0], evaluator.function()).ship_dates,
-        ),
-        constants.rows().len() == 1,
-        accepts_constants(constants.rows()[0]),
-        accepts_constant_types(constants.column_types()),
-        evaluator.function().argument_types() == seq![Type::Utf8],
-        evaluator.function().result_type() == Type::Utf8,
-    ensures
-        forall|table_batches: AllSent<TableBatch>|
-            are_tables_of(table_batches@, lookup_tables@) ==> #[trigger] creates_after(
-                create,
-                table_batches,
-                counts_delays(
-                    query_of(lookup_tables@, constants.rows()[0], evaluator.function()),
-                ),
-            ),
-{
-    let ghost query = query_of(lookup_tables@, constants.rows()[0], evaluator.function());
-    move |table_batches: AllSent<TableBatch>| -> (operator: CountDelays)
-        requires
-            are_tables_of(table_batches@, lookup_tables@),
-            bounds.are_of(query.ship_dates),
-            constants.rows().len() == 1,
-            accepts_constants(constants.rows()[0]),
-            accepts_constant_types(constants.column_types()),
-            evaluator.function().argument_types() == seq![Type::Utf8],
-            evaluator.function().result_type() == Type::Utf8,
-            query == query_of(lookup_tables@, constants.rows()[0], evaluator.function()),
-        ensures
-            operator.invariant(),
-            operator.definition() == counts_delays(query),
-            operator.history() == Seq::<Taken<RecordBatch, PartialCounts>>::empty(),
-        { CountDelays::create(table_batches, constants, evaluator, bounds, lookup_tables) }
-}
-
-/// All counts that are sent are right.
-proof fn sent_counts_are_right(
-    query: Query,
-    received: Seq<Seq<RecordBatch>>,
-    sent: Seq<Seq<PartialCounts>>,
-    is_finished: bool,
-)
-    requires
-        operators_can_send(counting(query, received.len()), received, sent, is_finished),
-    ensures
-        forall|w: int, i: int|
-            0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).is_right(
-                query,
-            ),
-{
-    assert forall|w: int, i: int| 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
-    #[trigger] sent[w][i]).is_right(query) by {
-        let definition = counting(query, received.len())[w];
-        assert(operator_can_send(definition, received[w], sent[w], is_finished));
-    }
-}
-
-/// The batches that the merging operator sends have the columns of the answer.
-proof fn merged_batches_have_types(
-    query: Query,
-    worker: int,
-    partials: Seq<Seq<PartialCounts>>,
-    merged: Seq<Seq<RecordBatch>>,
-    is_finished: bool,
-)
-    requires
-        one_worker_can_send(merges_counts(query), worker, partials, merged, is_finished),
-    ensures
-        have_types(merged, delay_types()),
-{
-}
-
-/// The rows that the merging operator sent are the groups of the query for the sales that were
-/// read, and the tables have their keys once unless no sales were read.
-proof fn merged_counts_are_the_groups(
-    query: Query,
-    sales: Rows,
-    scanned: Seq<Seq<RecordBatch>>,
-    received: Seq<Seq<RecordBatch>>,
-    partials: Seq<Seq<PartialCounts>>,
-    worker: int,
-    merged: Seq<Seq<RecordBatch>>,
-)
-    requires
-        rows_of_items(scanned.flatten_alt(), rows_in()) == sales,
-        arrives_at_any_worker(scanned, received, true),
-        operators_can_send(counting(query, received.len()), received, partials, true),
-        one_worker_can_send(merges_counts(query), worker, partials, merged, true),
-    ensures
-        rows_of_workers(merged) == delays_by_group(query, sales),
-        query.is_keyed() || sales == Multiset::<Row>::empty(),
-{
-    let all_partials = partials.flatten_alt();
-    assert forall|w: int| 0 <= w < partials.len() implies rows_of_items(
-        #[trigger] partials[w],
-        sales_counted(),
-    ) == rows_of_items(received[w], rows_in()) by {
-        let definition = counting(query, received.len())[w];
-        assert(operator_can_send(definition, received[w], partials[w], true));
-    }
-    same_rows_of_each(
-        partials,
-        |items: Seq<PartialCounts>| rows_of_items(items, sales_counted()),
-        received,
-        |items: Seq<RecordBatch>| rows_of_items(items, rows_in()),
-    );
-    rows_of_lists(partials, sales_counted());
-    rows_of_lists(received, rows_in());
-    let (all, all_received) = (scanned.flatten_alt(), received.flatten_alt());
-    fewer_items_have_fewer_rows(all, all_received, rows_in());
-    fewer_items_have_fewer_rows(all_received, all, rows_in());
-    assert(rows_of_items(all, rows_in()) =~= rows_of_items(all_received, rows_in()));
-    assert(rows_of_items(all_partials, sales_counted()) == sales);
-    sent_counts_are_right(query, received, partials, true);
-    if all_partials.len() > 0 {
-        each_item_is_in_a_list(partials, 0);
-        let (w, i) = choose|w: int, i: int|
-            0 <= w < partials.len() && 0 <= i < partials[w].len() && #[trigger] partials[w][i]
-                == all_partials[0];
-        partials[w][i].lookups.names_are_those_of_the_query();
-    }
-    let (taken, sources) = choose|taken: Seq<PartialCounts>, sources: Seq<int>|
-        {
-            &&& #[trigger] is_merged_from(taken, partials, sources, true)
-            &&& operator_can_send(merges_counts(query), taken, merged[worker], true)
-        };
-    merged_items_are_those_of_all_lists(taken, partials, sources, true);
-    fewer_items_have_fewer_rows(taken, all_partials, sales_counted());
-    fewer_items_have_fewer_rows(all_partials, taken, sales_counted());
-    assert(rows_of_items(taken, sales_counted()) =~= sales);
-    let output = all_rows(merged[worker]);
-    assert(output.to_multiset() == delays_by_group(query, sales));
-    assert forall|other: int| 0 <= other < merged.len() && other != worker implies all_rows(
-        #[trigger] merged[other],
-    ).len() == 0 by {
-        assert(merged[other] =~= Seq::empty());
-        assert(all_rows(merged[other]) =~= Seq::empty());
-    }
-    assert(arrive_in_order(merged, output));
-    rows_in_order_are_all_rows(merged, output);
-}
-
-/// The keys of the dates in the months are numbers or NULL.
-proof fn dates_in_months_are_keys(date_table: Seq<Seq<Row>>, constants: Row)
-    requires
-        forall|row_group: int, i: int|
-            0 <= row_group < date_table.len() && 0 <= i < date_table[row_group].len()
-                ==> accepts_row(2, #[trigger] date_table[row_group][i]),
-    ensures
-        are_date_keys(
-            dates_in_months(rows_with_columns(date_table, date_columns()), constants),
-        ),
-{
-    let dates = rows_with_columns(date_table, date_columns());
-    let in_the_months = filter(dates, in_months(constants));
-    let key = seq![Expression::Column(1)];
-    assert forall|date: Row| #[trigger]
-        dates_in_months(dates, constants).count(date) > 0 implies date.len() == 1 && (
-    date[0] is Integer || date[0] == Value::Null) by {
-        projected_row_has_a_source(in_the_months, key, date);
-        let source = choose|source: Row| #[trigger]
-            in_the_months.count(source) > 0 && evaluate_each(key, source) == date;
-        scanned_rows_are_from_the_table(date_table, date_columns(), source);
-        let (row_group, i) = choose|row_group: int, i: int|
-            0 <= row_group < date_table.len() && 0 <= i < date_table[row_group].len() && source
-                == pick_columns(#[trigger] date_table[row_group][i], date_columns());
-        assert(accepts_row(2, date_table[row_group][i]));
-        assert(date[0] == source[1]);
-    }
-}
-
-/// Sorting the groups of the sales that were read, and taking the first of them, is what the
-/// plan does with all sales.
-proof fn plan_sorts_the_groups(
-    row_groups: Seq<Seq<Seq<Row>>>,
-    tables: Seq<Rows>,
-    constants: Row,
-    functions: Seq<PivotFunction>,
-    lookup_tables: LookupTables,
-    sales: Rows,
-    read: Rows,
-)
-    requires
-        tables.len() == 5,
-        row_groups.len() == 5,
-        forall|table: int|
-            0 <= table < 5 ==> #[trigger] tables[table] == sql_semantics::query::table_rows(
-                row_groups[table],
-            ),
-        lookup_tables.warehouses == rows_with_columns(row_groups[0], warehouse_columns()),
-        lookup_tables.dates == rows_with_columns(row_groups[2], date_columns()),
-        lookup_tables.ship_modes == rows_with_columns(row_groups[3], ship_mode_columns()),
-        lookup_tables.call_centers == rows_with_columns(row_groups[4], call_center_columns()),
-        sales == rows_with_columns(row_groups[1], sale_columns()),
-        are_sale_rows(sales),
-        forall|row_group: int, i: int|
-            0 <= row_group < row_groups[2].len() && 0 <= i < row_groups[2][row_group].len()
-                ==> accepts_row(2, #[trigger] row_groups[2][row_group][i]),
-        read.subset_of(sales),
-        sales.filter(
-            is_shipped_on(query_of(lookup_tables, constants, functions[0]).ship_dates),
-        ).subset_of(read),
-        query_of(lookup_tables, constants, functions[0]).is_keyed() || read == Multiset::<
-            Row,
-        >::empty(),
+/// The plan sorts the groups of all sales.
+proof fn plan_sorts_the_groups(tables: Seq<Rows>, constants: Row, functions: Seq<PivotFunction>)
     ensures
         plan_answers(tables, constants, functions) == limit(
             sort(
-                delays_by_group(query_of(lookup_tables, constants, functions[0]), read),
+                groups_of_sales(whole_query(tables, constants, functions), sales_read(tables)),
                 delay_order(),
             ),
             constants[20],
             constants[21],
         ),
 {
-    let query = query_of(lookup_tables, constants, functions[0]);
-    a_scan_is_a_projection(row_groups[0], warehouse_columns());
-    a_scan_is_a_projection(row_groups[1], sale_columns());
-    a_scan_is_a_projection(row_groups[2], date_columns());
-    a_scan_is_a_projection(row_groups[3], ship_mode_columns());
-    a_scan_is_a_projection(row_groups[4], call_center_columns());
+    let query = whole_query(tables, constants, functions);
     assert(read_columns(warehouse_columns()) =~= seq![
         Expression::Column(2),
         Expression::Column(0),
@@ -459,37 +198,663 @@ proof fn plan_sorts_the_groups(
         Expression::Column(11),
         Expression::Column(0),
     ]);
-    let joined = joined_delays(query, sales);
-    dates_in_months_are_keys(row_groups[2], constants);
-    sales_on_other_dates_do_not_matter(query, read, sales);
-    if query.is_keyed() {
-        assert(are_sale_rows(read)) by {
-            assert forall|sale: Row| #[trigger] read.count(sale) > 0 implies sales.count(sale)
-                > 0 by {}
+    let groups = groups_of_sales(query, sales_read(tables));
+    column_values::aggregated_are_wide(
+        delay_rows::joined_delays(query, sales_read(tables)),
+        delay_counts::group_columns(),
+        delay_cases::sums_of_cases(constants),
+    );
+    assert forall|row: Row| #[trigger] groups.count(row) > 0 implies evaluate_each(
+        eight_columns(),
+        row,
+    ) == row by {
+        assert(evaluate_each(eight_columns(), row) =~= row);
+    }
+    all_columns_are_the_row(groups, eight_columns());
+}
+
+/// The tables have two columns each, and the names of ship modes and call centers are texts.
+proof fn names_are_texts(tables: &[Arc<ParquetTable>])
+    requires
+        tables.len() == table_count(),
+        forall|table: int, row_group: int, row: int|
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
+                table,
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
+            ),
+    ensures
+        ({
+            let read = tables_read(rows_of_tables(tables@));
+            &&& all_are_wide(read.warehouses, 2)
+            &&& all_are_wide(read.ship_modes, 2)
+            &&& all_have(read.ship_modes, 1, is_text_or_null())
+            &&& all_are_wide(read.call_centers, 2)
+            &&& all_have(read.call_centers, 1, is_text_or_null())
+        }),
+{
+    let all = rows_of_tables(tables@);
+    projected_are_wide(all[0], read_columns(warehouse_columns()));
+    projected_are_wide(all[3], read_columns(ship_mode_columns()));
+    projected_are_wide(all[4], read_columns(call_center_columns()));
+    let has_type = |row: Row| row.len() == 6 && is_text_or_null()(row[2]);
+    let row_groups = tables[3].rows_by_row_group();
+    assert forall|row_group: int, i: int|
+        0 <= row_group < row_groups.len() && 0 <= i < row_groups[row_group].len() implies has_type(
+        #[trigger] row_groups[row_group][i],
+    ) by {
+        assert(accepts_row(3, tables[3].rows_by_row_group()[row_group][i]));
+        assert(is_null_or::<&[u8]>(row_groups[row_group][i], 2));
+    }
+    each_row_is_in_a_row_group(row_groups, has_type);
+    assert(all[3] == table_rows(row_groups));
+    assert(all_have(all[3], 2, is_text_or_null()));
+    projected_have(all[3], read_columns(ship_mode_columns()), 2, 1, is_text_or_null());
+    let has_name = |row: Row| row.len() == 31 && is_text_or_null()(row[6]);
+    let row_groups = tables[4].rows_by_row_group();
+    assert forall|row_group: int, i: int|
+        0 <= row_group < row_groups.len() && 0 <= i < row_groups[row_group].len() implies has_name(
+        #[trigger] row_groups[row_group][i],
+    ) by {
+        assert(accepts_row(4, tables[4].rows_by_row_group()[row_group][i]));
+        assert(is_null_or::<&[u8]>(row_groups[row_group][i], 6));
+    }
+    each_row_is_in_a_row_group(row_groups, has_name);
+    assert(all[4] == table_rows(row_groups));
+    assert(all_have(all[4], 6, is_text_or_null()));
+    projected_have(all[4], read_columns(call_center_columns()), 6, 1, is_text_or_null());
+}
+
+/// The short names are texts or NULL.
+proof fn short_names_are_texts(functions: Seq<PivotFunction>)
+    requires
+        accepts_functions(functions),
+    ensures
+        forall|name: Value| is_text_or_null()(#[trigger] functions[0].call(seq![name])),
+{
+    assert forall|name: Value| is_text_or_null()(#[trigger] functions[0].call(seq![name])) by {
+        let result = functions[0].call(seq![name]);
+        assert(is_null_or::<&[u8]>(seq![result], 0));
+        assert(seq![result][0] == result);
+    }
+}
+
+/// What is read of the tables has the values that the first run relies on.
+proof fn read_rows_have_values(
+    tables: &[Arc<ParquetTable>],
+    constants: Row,
+    functions: Seq<PivotFunction>,
+)
+    requires
+        accepts_functions(functions),
+        tables.len() == table_count(),
+        forall|table: int, row_group: int, row: int|
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
+                table,
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
+    ensures
+        has_values_of_tables(
+            whole_query(rows_of_tables(tables@), constants, functions),
+            sales_read(rows_of_tables(tables@)),
+        ),
+{
+    let all = rows_of_tables(tables@);
+    let query = whole_query(all, constants, functions);
+    let sales = sales_read(all);
+    names_are_texts(tables);
+    short_names_are_texts(functions);
+    assert(accepts_table_types(0, tables[0].column_types()));
+    assert(accepts_table_types(1, tables[1].column_types()));
+    assert(accepts_table_types(2, tables[2].column_types()));
+    assert(all[0] == table_rows(tables[0].rows_by_row_group()));
+    assert(all[1] == table_rows(tables[1].rows_by_row_group()));
+    assert(all[2] == table_rows(tables[2].rows_by_row_group()));
+    assert forall|sale: Row| #[trigger] sales.count(sale) > 0 implies is_sale_row(sale) by {
+        scanned_numbers_are_numbers(&*tables[1], sale_columns(), sale);
+        assert forall|i: int| 0 <= i < 5 implies (#[trigger] sale[i]) is Integer || sale[i]
+            == Value::Null by {
+            assert(tables[1].column_types()[sale_columns()[i] as int] == Type::Int32);
+            assert(is_null_or::<i32>(sale, i));
         }
-        plan_joins_each_sale(query, read);
-    } else {
-        no_sales_have_no_delays(query);
     }
-    assert(joined == for_each_row(read, delay_of(query)));
-    let groups = aggregate(joined, group_columns(), sums_of_cases(constants));
-    assert(groups == delays_by_group(query, read));
-    let all_columns = seq![
-        Expression::Column(0),
-        Expression::Column(1),
-        Expression::Column(2),
-        Expression::Column(3),
-        Expression::Column(4),
-        Expression::Column(5),
-        Expression::Column(6),
-        Expression::Column(7),
+    assert forall|warehouse: Row| #[trigger] query.warehouses.count(warehouse)
+        > 0 implies warehouse[1] is Integer || warehouse[1] == Value::Null by {
+        scanned_numbers_are_numbers(&*tables[0], warehouse_columns(), warehouse);
+        assert(tables[0].column_types()[warehouse_columns()[1] as int] == Type::Int32);
+        assert(is_null_or::<i32>(warehouse, 1));
+    }
+    let dates = project(all[2], read_columns(date_columns()));
+    let kept = filter(dates, in_months(constants));
+    let key = seq![Expression::Column(1)];
+    assert forall|date: Row| #[trigger] query.ship_dates.count(date) > 0 implies date.len() == 1
+        && (date[0] is Integer || date[0] == Value::Null) by {
+        projected_row_has_a_source(kept, key, date);
+        let source = choose|source: Row| #[trigger]
+            kept.count(source) > 0 && evaluate_each(key, source) == date;
+        assert(dates.count(source) > 0);
+        scanned_numbers_are_numbers(&*tables[2], date_columns(), source);
+        assert(tables[2].column_types()[date_columns()[1] as int] == Type::Int32);
+        assert(is_null_or::<i32>(source, 1));
+        assert(date[0] == source[1]);
+    }
+}
+
+/// Reads the tables that the sales are looked up in, with the warehouses that are given.
+fn scan_lookup_tables(
+    dispatcher: &DataFlowDispatcher,
+    tables: &[Arc<ParquetTable>],
+    warehouses: RecordBatchOperatorSpec,
+    Ghost(warehouse_rows): Ghost<Rows>,
+) -> (chains: LookupChains)
+    requires
+        tables.len() == table_count(),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
+        warehouses.worker_count() == worker_count(*dispatcher),
+        sends_exactly(warehouses, warehouse_rows, table_types(WAREHOUSES as int)),
+    ensures
+        chains.send_tables(
+            LookupTables { warehouses: warehouse_rows, ..tables_read(rows_of_tables(tables@)) },
+            worker_count(*dispatcher),
+        ),
+{
+    proof {
+        assert(accepts_table_types(2, tables[2].column_types()));
+        assert(accepts_table_types(3, tables[3].column_types()));
+        assert(accepts_table_types(4, tables[4].column_types()));
+        assert(pick_columns(tables[2].column_types(), date_columns()) =~= table_types(DATES as int));
+        assert(pick_columns(tables[3].column_types(), ship_mode_columns()) =~= table_types(
+            SHIP_MODES as int,
+        ));
+        assert(pick_columns(tables[4].column_types(), call_center_columns()) =~= table_types(
+            CALL_CENTERS as int,
+        ));
+    }
+    let columns = vec![3, 0];
+    assert(columns@ =~= date_columns());
+    let dates = scan_rows(dispatcher, &tables[2], columns);
+    let columns = vec![0, 2];
+    assert(columns@ =~= ship_mode_columns());
+    let ship_modes = scan_rows(dispatcher, &tables[3], columns);
+    let columns = vec![0, 6];
+    assert(columns@ =~= call_center_columns());
+    let call_centers = scan_rows(dispatcher, &tables[4], columns);
+    LookupChains { warehouses, dates, ship_modes, call_centers }
+}
+
+/// Sends the key of each date in the months.
+fn find_ship_dates(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    dates: &Arc<ParquetTable>,
+) -> (keys: RecordBatchOperatorSpec)
+    requires
+        constants.rows().len() == 1,
+        accepts_constant_types(constants.column_types()),
+        accepts_table_types(2, dates.column_types()),
+    ensures
+        keys.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            keys,
+            dates_in_months(
+                project(table_rows(dates.rows_by_row_group()), read_columns(date_columns())),
+                constants.rows()[0],
+            ),
+            seq![Type::Int32],
+        ),
+{
+    let ghost rows = project(table_rows(dates.rows_by_row_group()), read_columns(date_columns()));
+    let columns = vec![3, 0];
+    let types = vec![Type::Int32, Type::Int32];
+    proof {
+        assert(columns@ =~= date_columns());
+        assert(pick_columns(dates.column_types(), columns@) =~= types@);
+    }
+    let scanned = scan_rows(dispatcher, dates, columns);
+    assert(sends_exactly(scanned, rows, types@));
+    let last_month = arithmetic(
+        constant(read_int32_constant(constants, 0)),
+        ArithmeticOperator::Add,
+        constant(read_int32_constant(constants, 1)),
+        int32_numbers(),
+    );
+    let conditions = vec![
+        compare(
+            column(0),
+            CompareType::GreaterEqual,
+            constant(read_int32_constant(constants, 0)),
+        ),
+        compare(column(0), CompareType::LessEqual, last_month),
     ];
-    assert forall|row: Row| #[trigger] groups.count(row) > 0 implies evaluate_each(all_columns, row)
-        == row by {
-        assert(row.len() == 8);
-        assert(evaluate_each(all_columns, row) =~= row);
+    assert(expression_views(conditions@) =~= in_months(constants.rows()[0]));
+    let kept = keep_rows(scanned, conditions, &types);
+    assert(sends_exactly(kept, filter(rows, in_months(constants.rows()[0])), types@));
+    let key = vec![1];
+    proof {
+        assert(read_columns(key@) =~= seq![Expression::Column(1)]);
+        assert(pick_columns(types@, key@) =~= seq![Type::Int32]);
     }
-    all_columns_are_the_row(groups, all_columns);
+    pick_columns_of(kept, key, Ghost(types@))
+}
+
+/// Keeps the warehouses whose short name is NULL.
+fn keep_nameless(
+    warehouses: RecordBatchOperatorSpec,
+    shorten: &PivotFunction,
+    Ghost(rows): Ghost<Rows>,
+) -> (kept: RecordBatchOperatorSpec)
+    requires
+        sends_exactly(warehouses, rows, table_types(WAREHOUSES as int)),
+        shorten.argument_types() == seq![Type::Utf8],
+        shorten.result_type() == Type::Utf8,
+    ensures
+        kept.worker_count() == warehouses.worker_count(),
+        sends_exactly(kept, nameless(rows, *shorten), table_types(WAREHOUSES as int)),
+{
+    let ghost types = table_types(WAREHOUSES as int);
+    let arguments = vec![0];
+    let named_types = vec![Type::Utf8, Type::Int32, Type::Utf8];
+    proof {
+        assert(arguments@ =~= seq![0usize]);
+        assert(pick_columns(types, arguments@) =~= seq![Type::Utf8]);
+        assert(types.push(shorten.result_type()) =~= named_types@);
+    }
+    let named = call_function(warehouses, shorten, arguments, Ghost(types));
+    let ghost named_rows = project(rows, kit_call::columns_and_call(2, *shorten, seq![0usize]));
+    assert(sends_exactly(named, named_rows, named_types@));
+    let conditions = vec![is_null(column(2))];
+    assert(expression_views(conditions@) =~= has_no_third());
+    let kept = keep_rows(named, conditions, &named_types);
+    assert(sends_exactly(kept, filter(named_rows, has_no_third()), named_types@));
+    let columns = vec![0, 1];
+    proof {
+        assert(read_columns(columns@) =~= two_columns());
+        assert(pick_columns(named_types@, columns@) =~= types);
+    }
+    pick_columns_of(kept, columns, Ghost(named_types@))
+}
+
+/// The groups of the first run if there are enough, from the reader `counted` of how many they
+/// are.
+fn let_first_through(
+    found: RecordBatchOperatorSpec,
+    counted: RecordBatchOperatorSpec,
+    least: usize,
+    types: &Vec<Type>,
+    Ghost(found_rows): Ghost<Rows>,
+) -> (passed: RecordBatchOperatorSpec)
+    requires
+        counted.worker_count() == found.worker_count(),
+        types@ == delay_types(),
+        sends_exactly(found, found_rows, delay_types()),
+        sends_exactly(counted, count_of(found_rows), seq![Type::Int64]),
+        least <= i64::MAX,
+    ensures
+        passed.worker_count() == found.worker_count(),
+        sends_exactly(
+            passed,
+            rows_through_gate(
+                found_rows,
+                eight_columns(),
+                gate_for(found_rows, least as int, true),
+            ),
+            delay_types(),
+        ),
+{
+    let gate = create_gate(counted, least, true, Ghost(count_of(found_rows)));
+    let outputs = vec![
+        column(0),
+        column(1),
+        column(2),
+        column(3),
+        column(4),
+        column(5),
+        column(6),
+        column(7),
+        constant(ExecValue::Integer(0)),
+    ];
+    let kept = vec![0, 1, 2, 3, 4, 5, 6, 7];
+    proof {
+        assert(!types@.contains(Type::Variant));
+        assert(read_columns(kept@) =~= eight_columns());
+        assert(expression_views(outputs@) =~= with_mark(eight_columns()));
+    }
+    let_through_gate(
+        found,
+        gate,
+        types,
+        outputs,
+        kept,
+        Ghost(found_rows),
+        Ghost(gate_for(found_rows, least as int, true)),
+    )
+}
+
+/// All of `dates` if the first run has too few groups, and else none.
+fn let_dates_through(
+    dates: RecordBatchOperatorSpec,
+    counted: RecordBatchOperatorSpec,
+    least: usize,
+    Ghost(date_rows): Ghost<Rows>,
+    Ghost(found_rows): Ghost<Rows>,
+) -> (passed: RecordBatchOperatorSpec)
+    requires
+        counted.worker_count() == dates.worker_count(),
+        sends_exactly(dates, date_rows, seq![Type::Int32]),
+        sends_exactly(counted, count_of(found_rows), seq![Type::Int64]),
+        least <= i64::MAX,
+    ensures
+        passed.worker_count() == dates.worker_count(),
+        sends_exactly(
+            passed,
+            rows_through_gate(date_rows, one_column(), gate_for(found_rows, least as int, false)),
+            seq![Type::Int32],
+        ),
+{
+    let gate = create_gate(counted, least, false, Ghost(count_of(found_rows)));
+    let types = vec![Type::Int32];
+    let outputs = vec![column(0), constant(ExecValue::Integer(0))];
+    let kept = vec![0];
+    proof {
+        assert(types@ =~= seq![Type::Int32]);
+        assert(!types@.contains(Type::Variant));
+        assert(read_columns(kept@) =~= one_column());
+        assert(expression_views(outputs@) =~= with_mark(one_column()));
+    }
+    let_through_gate(
+        dates,
+        gate,
+        &types,
+        outputs,
+        kept,
+        Ghost(date_rows),
+        Ghost(gate_for(found_rows, least as int, false)),
+    )
+}
+
+/// The sales of the first run are sales.
+proof fn selected_sales_are_sales(query: Query, sales: Rows, dates: Rows)
+    requires
+        are_sale_rows(sales),
+    ensures
+        are_sale_rows(first_sales(query, sales)),
+        are_sale_rows(sales_shipped_on(sales, dates)),
+{
+    assert forall|sale: Row| #[trigger] first_sales(query, sales).count(sale)
+        > 0 implies is_sale_row(sale) by {
+        assert(sales.count(sale) > 0);
+    }
+    assert forall|sale: Row| #[trigger] sales_shipped_on(sales, dates).count(sale)
+        > 0 implies is_sale_row(sale) by {
+        assert(sales.count(sale) > 0);
+    }
+}
+
+/// Reads the sales from some warehouses on some dates.
+fn select_first_sales(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    warehouses: RecordBatchOperatorSpec,
+    dates: RecordBatchOperatorSpec,
+    Ghost(query): Ghost<Query>,
+) -> (selected: RecordBatchOperatorSpec)
+    requires
+        accepts_table_types(1, table.column_types()),
+        warehouses.worker_count() == worker_count(*dispatcher),
+        dates.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            warehouses,
+            nameless(query.warehouses, query.shorten),
+            table_types(WAREHOUSES as int),
+        ),
+        sends_exactly(dates, query.ship_dates, seq![Type::Int32]),
+    ensures
+        selected.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            selected,
+            first_sales(
+                query,
+                project(table_rows(table.rows_by_row_group()), read_columns(sale_columns())),
+            ),
+            sale_types(),
+        ),
+{
+    let columns = vec![2, 14, 13, 11, 0];
+    let types = vec![Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::Int32];
+    let key_columns = vec![1, 0];
+    let filter_columns = vec![1, 0];
+    proof {
+        assert(columns@ =~= sale_columns());
+        assert(types@ =~= sale_types());
+        assert(pick_columns(table.column_types(), columns@) =~= sale_types());
+        assert(key_columns@ =~= seq![1usize, 0usize]);
+        assert(filter_columns@ =~= seq![1usize, 0usize]);
+    }
+    let ghost key_rows = seq![nameless(query.warehouses, query.shorten), query.ship_dates];
+    let ghost key_types = seq![table_types(WAREHOUSES as int), seq![Type::Int32]];
+    select_rows_with_keys(
+        dispatcher,
+        table,
+        columns,
+        &types,
+        vec![warehouses, dates],
+        key_columns,
+        filter_columns,
+        Ghost(key_rows),
+        Ghost(key_types),
+    )
+}
+
+/// Reads the sales on some dates.
+fn select_sales_on_dates(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    dates: RecordBatchOperatorSpec,
+    Ghost(date_rows): Ghost<Rows>,
+) -> (selected: RecordBatchOperatorSpec)
+    requires
+        accepts_table_types(1, table.column_types()),
+        dates.worker_count() == worker_count(*dispatcher),
+        sends_exactly(dates, date_rows, seq![Type::Int32]),
+    ensures
+        selected.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            selected,
+            sales_shipped_on(
+                project(table_rows(table.rows_by_row_group()), read_columns(sale_columns())),
+                date_rows,
+            ),
+            sale_types(),
+        ),
+{
+    let columns = vec![2, 14, 13, 11, 0];
+    let types = vec![Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::Int32];
+    let key_columns = vec![0];
+    let filter_columns = vec![0];
+    proof {
+        assert(columns@ =~= sale_columns());
+        assert(types@ =~= sale_types());
+        assert(pick_columns(table.column_types(), columns@) =~= sale_types());
+        assert(key_columns@ =~= seq![0usize]);
+        assert(filter_columns@ =~= seq![0usize]);
+    }
+    let ghost key_rows = seq![date_rows];
+    let ghost key_types = seq![seq![Type::Int32]];
+    select_rows_with_keys(
+        dispatcher,
+        table,
+        columns,
+        &types,
+        vec![dates],
+        key_columns,
+        filter_columns,
+        Ghost(key_rows),
+        Ghost(key_types),
+    )
+}
+
+/// The rows to sort: the groups of the first run if they are enough, and else all groups of the
+/// plan.
+fn find_rows_to_sort(
+    dispatcher: &DataFlowDispatcher,
+    constants: &RecordBatch,
+    tables: &[Arc<ParquetTable>],
+    functions: &[PivotFunction],
+    least: usize,
+) -> (groups: RecordBatchOperatorSpec)
+    requires
+        constants.rows().len() == 1,
+        accepts_constants(constants.rows()[0]),
+        accepts_constant_types(constants.column_types()),
+        accepts_functions(functions@),
+        tables.len() == table_count(),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
+        are_sale_rows(sales_read(rows_of_tables(tables@))),
+        least <= i64::MAX,
+    ensures
+        groups.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            groups,
+            rows_to_sort(
+                whole_query(rows_of_tables(tables@), constants.rows()[0], functions@),
+                sales_read(rows_of_tables(tables@)),
+                least as int,
+            ),
+            delay_types(),
+        ),
+{
+    let ghost all_tables = rows_of_tables(tables@);
+    let ghost read = tables_read(all_tables);
+    let ghost query = whole_query(all_tables, constants.rows()[0], functions@);
+    let ghost sales = sales_read(all_tables);
+    let ghost first_warehouses = nameless(read.warehouses, functions[0]);
+    let ghost found_rows = first_groups(query, sales);
+    let ghost dates_again = dates_to_run_again(query, sales, least as int);
+    let shorten = &functions[0];
+    proof {
+        assert(accepts_table_types(0, tables[0].column_types()));
+        assert(accepts_table_types(1, tables[1].column_types()));
+        assert(accepts_table_types(2, tables[2].column_types()));
+        assert(all_tables[0] == table_rows(tables[0].rows_by_row_group()));
+        assert(all_tables[1] == table_rows(tables[1].rows_by_row_group()));
+        assert(all_tables[2] == table_rows(tables[2].rows_by_row_group()));
+        assert(shorten.argument_types() =~= seq![Type::Utf8]);
+        selected_sales_are_sales(query, sales, dates_again);
+    }
+    let columns = vec![2, 0];
+    proof {
+        assert(columns@ =~= warehouse_columns());
+        assert(pick_columns(tables[0].column_types(), columns@) =~= table_types(WAREHOUSES as int));
+    }
+    let scanned = scan_rows(dispatcher, &tables[0], columns);
+    assert(sends_exactly(scanned, read.warehouses, table_types(WAREHOUSES as int)));
+    let (to_name, all_warehouses, shared_warehouses) = share_with_two(scanned);
+    let without_name = keep_nameless(to_name, shorten, Ghost(read.warehouses));
+    let (warehouse_keys, warehouses_to_join, shared_nameless) = share_with_two(without_name);
+    let dates = find_ship_dates(dispatcher, constants, &tables[2]);
+    assert(sends_exactly(dates, query.ship_dates, seq![Type::Int32]));
+    let (dates_of_first, all_dates, shared_dates) = share_with_two(dates);
+
+    // The first run.
+    let selected = select_first_sales(
+        dispatcher,
+        &tables[1],
+        warehouse_keys,
+        dates_of_first,
+        Ghost(query),
+    );
+    let lookups_of_first = scan_lookup_tables(
+        dispatcher,
+        tables,
+        warehouses_to_join,
+        Ghost(first_warehouses),
+    );
+    let ghost tables_of_first = LookupTables { warehouses: first_warehouses, ..read };
+    assert(query_of(tables_of_first, constants.rows()[0], functions[0]) == first_query(query));
+    let found = count_groups(
+        dispatcher,
+        constants,
+        shorten,
+        lookups_of_first,
+        selected,
+        Ghost(tables_of_first),
+        Ghost(first_sales(query, sales)),
+    );
+    assert(sends_exactly(found, found_rows, delay_types()));
+    let types = vec![
+        Type::Utf8,
+        Type::Utf8,
+        Type::Utf8,
+        Type::Int128,
+        Type::Int128,
+        Type::Int128,
+        Type::Int128,
+        Type::Int128,
+    ];
+    assert(types@ =~= delay_types());
+    let (found_to_pass, found_to_count, shared_found) = share_with_two(found);
+    let counted = count_rows(found_to_count, &types, Ghost(found_rows));
+    let (count_for_first, count_for_dates, shared_count) = share_with_two(counted);
+    let passed = let_first_through(
+        found_to_pass,
+        count_for_first,
+        least,
+        &types,
+        Ghost(found_rows),
+    );
+
+    // The second run, which has no date and so reads no sale if the first one is enough.
+    let dates_left = let_dates_through(
+        all_dates,
+        count_for_dates,
+        least,
+        Ghost(query.ship_dates),
+        Ghost(found_rows),
+    );
+    assert(sends_exactly(dates_left, dates_again, seq![Type::Int32]));
+    let selected_again = select_sales_on_dates(
+        dispatcher,
+        &tables[1],
+        dates_left,
+        Ghost(dates_again),
+    );
+    let lookups_again = scan_lookup_tables(
+        dispatcher,
+        tables,
+        all_warehouses,
+        Ghost(read.warehouses),
+    );
+    let groups_again = count_groups(
+        dispatcher,
+        constants,
+        shorten,
+        lookups_again,
+        selected_again,
+        Ghost(read),
+        Ghost(sales_shipped_on(sales, dates_again)),
+    );
+
+    // Both together: one of the two has no rows.
+    let both = unite_rows(passed, groups_again, &types);
+    let with_count = run_with_source(shared_count, both);
+    let with_found = run_with_source(shared_found, with_count);
+    let with_dates = run_with_source(shared_dates, with_found);
+    let with_nameless = run_with_source(shared_nameless, with_dates);
+    run_with_source(shared_warehouses, with_nameless)
 }
 
 /// Returns the rows that the plan returns.
@@ -523,255 +888,51 @@ pub fn answer_plan(
                 plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
             ),
 {
-    let ghost constant_row = constants.rows()[0];
-    let ghost row_groups = tables@.map_values(
-        |table: Arc<ParquetTable>| table.rows_by_row_group(),
+    let ghost given = constants.rows()[0];
+    let ghost all_tables = rows_of_tables(tables@);
+    let ghost query = whole_query(all_tables, given, functions@);
+    let ghost sales = sales_read(all_tables);
+    let (row_count, offset) = (
+        read_count_constant(constants, 20),
+        read_count_constant(constants, 21),
     );
-    let ghost lookup_tables = tables_read(tables@);
-    let ghost sales = rows_with_columns(row_groups[1], sale_columns());
-    let ghost query = query_of(lookup_tables, constant_row, functions[0]);
-    let row_count = constants.read_column::<i64>(20).read(0).unwrap();
-    let offset = constants.read_column::<i64>(21).read(0).unwrap();
-    assert(constant_row[20] == Value::Integer(row_count as int));
-    assert(constant_row[21] == Value::Integer(offset as int));
-    let (row_count, offset) = (row_count as usize, offset as usize);
+    if row_count > i64::MAX as usize - offset {
+        return fail_plan(dispatcher, "there are too many rows to return");
+    }
+    let least = row_count + offset;
     proof {
-        assert(accepts_table_types(1, tables[1].column_types()));
-        assert(pick_columns(tables[1].column_types(), sale_columns()) =~= sale_types());
-        assert(are_sale_rows(sales)) by {
-            assert forall|sale: Row| #[trigger] sales.count(sale) > 0 implies sale.len() == 5
-                && forall|column: int|
-                0 <= column < 5 ==> (#[trigger] sale[column]) is Integer || sale[column]
-                    == Value::Null by {
-                scanned_rows_are_from_the_table(row_groups[1], sale_columns(), sale);
-                let (row_group, i) = choose|row_group: int, i: int|
-                    0 <= row_group < row_groups[1].len() && 0 <= i < row_groups[1][row_group].len()
-                        && sale == pick_columns(
-                        #[trigger] row_groups[1][row_group][i],
-                        sale_columns(),
-                    );
-                assert(accepts_row(1, tables[1].rows_by_row_group()[row_group][i]));
-            }
-        }
+        read_rows_have_values(tables, given, functions@);
     }
-    let table_batches = scan_lookup_tables(dispatcher, tables);
-    let bounds = DateBounds {
-        first: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_most_all(query.ship_dates))),
-        last: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_least_all(query.ship_dates))),
-    };
-    let sale_batches = scan_sales_on_dates(
-        dispatcher,
-        &tables[1],
-        &bounds,
-        Ghost(query.ship_dates),
-    );
-    let worker_count = dispatcher.worker_count();
-    let ghost count_definitions = counting(query, worker_count as nat);
-    let ghost definitions_after = |items: Seq<TableBatch>| count_definitions;
-    let mut counters = Vec::new();
-    for worker in 0..worker_count
-        invariant
-            constants.rows().len() == 1,
-            accepts_constants(constants.rows()[0]),
-            accepts_constant_types(constants.column_types()),
-            accepts_functions(functions@),
-            constant_row == constants.rows()[0],
-            query == query_of(lookup_tables, constant_row, functions[0]),
-            bounds.are_of(query.ship_dates),
-            counters.len() == worker,
-            forall|items: AllSent<TableBatch>, w: int|
-                are_tables_of(items@, lookup_tables) && 0 <= w < counters.len()
-                    ==> #[trigger] creates_after(counters[w], items, counts_delays(query)),
-    {
-        let evaluator = functions[0].create_evaluator();
-        assert(functions[0].argument_types() =~= seq![Type::Utf8]);
-        let worker_bounds = DateBounds { first: bounds.first.clone(), last: bounds.last.clone() };
-        counters.push(
-            count_delays_with_tables(
-                constants.clone(),
-                evaluator,
-                worker_bounds,
-                Ghost(lookup_tables),
-            ),
-        );
-    }
-    let sale_channels = stealable_fifo(sale_batches.dispatcher().topology());
-    proof {
-        assert forall|items: AllSent<TableBatch>, w: int|
-            can_be_all_sent(table_batches, items@) && 0 <= w
-                < counters.len() implies #[trigger] creates_after(
-            counters[w],
-            items,
-            definitions_after(items@)[w],
-        ) by {}
-        assert forall|
-            items: Seq<TableBatch>,
-            sent: Seq<Seq<RecordBatch>>,
-            received: Seq<Seq<RecordBatch>>,
-            w: int,
-            i: int,
-        |
-            #[trigger] can_be_all_sent(table_batches, items) && sent.len() == worker_count
-                && sale_batches.can_send(sent, false) && #[trigger] sale_channels.can_deliver(
-                sent,
-                received,
-                false,
-            ) && 0 <= w < received.len() && 0 <= i < received[w].len() implies (
-        definitions_after(items)[w].accepts)(received[w].take(i), #[trigger] received[w][i]) by {
-            assert(arrives_at_any_worker(sent, received, false));
-            received_batches_have_types(sent, received, sale_types());
-        }
-        count_delays_is_proved();
-    }
-    let partials = chain_after(
-        sale_batches,
-        table_batches,
-        sale_channels,
-        counters,
-        Ghost(definitions_after),
-    );
-    let merge_worker = dispatcher.next_worker();
-    proof {
-        assert forall|sent: Seq<Seq<PartialCounts>>, is_finished: bool, w: int, i: int|
-            #[trigger] partials.can_send(sent, is_finished) && 0 <= w < sent.len() && 0 <= i
-                < sent[w].len() implies (#[trigger] sent[w][i]).is_right(query) by {
-            if is_before_start(sent, is_finished) {
-                a_list_is_part_of_all(sent, w, i);
-            } else {
-                let (items, scanned, received) = choose|
-                    items: Seq<TableBatch>,
-                    scanned: Seq<Seq<RecordBatch>>,
-                    received: Seq<Seq<RecordBatch>>,
-                |
-                    {
-                        &&& #[trigger] can_be_all_sent(table_batches, items)
-                        &&& scanned.len() == worker_count
-                        &&& #[trigger] sale_batches.can_send(scanned, is_finished)
-                        &&& #[trigger] sale_channels.can_deliver(scanned, received, is_finished)
-                        &&& operators_can_send(
-                            definitions_after(items),
-                            received,
-                            sent,
-                            is_finished,
-                        )
-                    };
-                sent_counts_are_right(query, received, sent, is_finished);
-            }
-        }
-        assert forall|
-            sent: Seq<Seq<PartialCounts>>,
-            received: Seq<PartialCounts>,
-            sources: Seq<int>,
-            i: int,
-        |
-            {
-                &&& sent.len() == partials.worker_count()
-                &&& partials.can_send(sent, false)
-                &&& #[trigger] is_merged_from(received, sent, sources, false)
-                &&& 0 <= i < received.len()
-            } implies (merges_counts(query).accepts)(received.take(i), #[trigger] received[i]) by {
-            merged_items_are_those_of_all_lists(received, sent, sources, false);
-            let partial = received[i];
-            assert(received.to_multiset().contains(partial));
-            let all = sent.flatten_alt();
-            assert(all.to_multiset().contains(partial));
-            each_item_is_in_a_list(sent, all.index_of(partial));
-        }
-        merge_counts_is_proved();
-    }
-    let merged = partials.chain_on_single_worker(
-        merge_worker,
-        MergeCountsFactory { query: Ghost(query) },
-    );
-    let groups = RecordBatchOperatorSpec::from_spec(merged);
+    let groups = find_rows_to_sort(dispatcher, constants, tables, functions, least);
+    let ghost rows_sent = rows_to_sort(query, sales, least as int);
     let order_by = vec![
         OrderBy::new(0, false, true),
         OrderBy::new(1, false, true),
         OrderBy::new(2, false, true),
     ];
     proof {
-        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            groups.can_send(sent, is_finished) implies have_types(sent, delay_types()) by {
-            let counted = choose|counted: Seq<Seq<PartialCounts>>|
-                {
-                    &&& #[trigger] partials.can_send(counted, is_finished)
-                    &&& one_worker_can_send(
-                        merges_counts(query),
-                        merge_worker as int,
-                        counted,
-                        sent,
-                        is_finished,
-                    )
-                };
-            merged_batches_have_types(query, merge_worker as int, counted, sent, is_finished);
-        }
-        assert(sends_types(groups, delay_types()));
         assert(can_be_sorted(delay_types(), order_by@));
-        assert(order_by@.map_values(|column: OrderBy| sort_key(column)) =~= delay_order());
+        assert(sort_keys(order_by@) =~= delay_order());
     }
-    let answer = groups.order_by_limit_offset(order_by, row_count, offset, None);
+    let ordered = sort_and_limit_rows(groups, order_by, row_count, offset, Ghost(delay_types()));
+    let ghost sent_answers = limit(
+        sort(rows_sent, delay_order()),
+        Value::Integer(row_count as int),
+        Value::Integer(offset as int),
+    );
+    let ghost answers = plan_answers(all_tables, given, functions@);
+    assert(sends_in_order(ordered, sent_answers, delay_types()));
     proof {
+        plan_sorts_the_groups(all_tables, given, functions@);
+        assert forall|output: Seq<Row>| #[trigger] sent_answers(output) implies answers(output) by {
+            sorted_rows_give_the_answer(query, sales, (row_count as int, offset as int), output);
+        }
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            answer.can_send(sent, true) implies is_an_answer(
-            sent,
-            plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
-        ) by {
-            let (taken, output) = choose|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
-                {
-                    &&& #[trigger] groups.can_send(taken, true)
-                    &&& limit(
-                        sort_all(taken, order_by@),
-                        Value::Integer(row_count as int),
-                        Value::Integer(offset as int),
-                    )(output)
-                    &&& #[trigger] arrive_in_order(sent, output)
-                };
-            let counted = choose|counted: Seq<Seq<PartialCounts>>|
-                {
-                    &&& #[trigger] partials.can_send(counted, true)
-                    &&& one_worker_can_send(
-                        merges_counts(query),
-                        merge_worker as int,
-                        counted,
-                        taken,
-                        true,
-                    )
-                };
-            let (items, scanned, received) = choose|
-                items: Seq<TableBatch>,
-                scanned: Seq<Seq<RecordBatch>>,
-                received: Seq<Seq<RecordBatch>>,
-            |
-                {
-                    &&& #[trigger] can_be_all_sent(table_batches, items)
-                    &&& scanned.len() == worker_count
-                    &&& #[trigger] sale_batches.can_send(scanned, true)
-                    &&& #[trigger] sale_channels.can_deliver(scanned, received, true)
-                    &&& operators_can_send(definitions_after(items), received, counted, true)
-                };
-            assert(arrives_at_any_worker(scanned, received, true));
-            let read = rows_of_items(scanned.flatten_alt(), rows_in());
-            merged_counts_are_the_groups(
-                query,
-                read,
-                scanned,
-                received,
-                counted,
-                merge_worker as int,
-                taken,
-            );
-            plan_sorts_the_groups(
-                row_groups,
-                rows_of_tables(tables@),
-                constant_row,
-                functions@,
-                lookup_tables,
-                sales,
-                read,
-            );
+            ordered.can_send(sent, true) implies is_an_answer(sent, answers) by {
+            assert(is_an_answer(sent, sent_answers));
         }
     }
-    answer.into_spec()
+    return_in_order(ordered, Ghost(answers), Ghost(delay_types()))
 }
 
 } // verus!

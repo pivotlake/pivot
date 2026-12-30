@@ -7,6 +7,7 @@ use super::keyed_rows::{
     is_row_with_key, look_up_on_the_left, look_up_on_the_right, one_row, project_no_rows,
     project_one_row, row_with_key, twice_itself_is_nothing,
 };
+use planner::types::Type;
 use sql_semantics::facts::joined_rows::{
     have_a_match, join, join_both_left, join_both_right, nothing_matches,
 };
@@ -26,6 +27,17 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+
+/// The columns that are read of a sale: its ship date, its warehouse, its ship mode, its call
+/// center and its date.
+pub open spec fn sale_columns() -> Seq<usize> {
+    seq![2, 14, 13, 11, 0]
+}
+
+/// The types of the columns that are read of the sales.
+pub open spec fn sale_types() -> Seq<Type> {
+    seq![Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::Int32]
+}
 
 /// What the query reads of the tables that it looks the sales up in.
 pub ghost struct Query {
