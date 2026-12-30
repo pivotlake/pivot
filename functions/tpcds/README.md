@@ -68,6 +68,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `category_item_sales_across_channels` | q60 | 0.143 s | 0.075 s | the same 100 rows in the same order; also for another category, month and time zone (0.156 s → 0.076 s), and no rows for a NULL category |
 | `customers_returning_most_by_catalog` | q81 | 0.306 s | 0.143 s | the same 100 rows in the same order; also for another year and state (0.293 s → 0.125 s), and no rows for NULL arguments |
 | `customers_returning_most_on_web` | q30 | 0.184 s | 0.106 s | the same 100 rows in the same order; also for another year and state (0.184 s → 0.093 s), and no rows for NULL arguments |
+| `items_selling_alike_across_channels` | q58 | 0.189 s | 0.102 s | the same 4 rows in the same order; also for another date (100 rows, 0.107 s → 0.073 s), and no rows for a NULL date |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -108,6 +109,11 @@ Notes:
   its own do both at once: each worker adds up the returns of its customers, in ranges that fit
   its cache, and sends the sums of the customers in the state and a total for each state.
   `customers_returning_most_on_web` is the same for the web returns, with the same operators.
+- `items_selling_alike_across_channels` adds up the sales of the week by the key of the item, a
+  number, before it joins them with the items, where the plan joins every sale and groups it by
+  the id of the item, a text. `early_sums.rs` proves that the sums are the same, for any join on
+  a key and any grouping by columns of the other input. The three channels share one list of the
+  days and one of the items.
 - `best_and_worst_items` reads the sales once. The query names the sales table four times and the
   items twice; the definition says that these are one table each (`tables[1] == tables[0]` and so
   on), so one scan of four columns gives the sums per item and the sum of the store's sales
