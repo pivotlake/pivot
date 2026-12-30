@@ -27,10 +27,10 @@ use sql_semantics::pipeline::bytes::{number_of, read_u32};
 use sql_semantics::pipeline::column_type::{has_digits, is_narrow_decimal};
 use sql_semantics::pipeline::column_value::value_or_null;
 use sql_semantics::pipeline::new_column::{
-    DecimalDigits, create_decimal_column, has_mark, most_digits, values_or_nulls,
+    DecimalDigits, create_column_with_nulls, create_decimal_column, has_mark, most_digits, values_or_nulls,
 };
 use sql_semantics::pipeline::stored_integer::stored_value;
-use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
+use sql_semantics::pipeline::new_column::MAX_NEW_ROWS;
 use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::pipeline::ring_memory::{
     SlabAllocator, SlabValues, create_slab_column, group_ring_memory,
@@ -862,6 +862,113 @@ spec fn are_values_of_bits(
         }
 }
 
+/// A mark for each row that has a value: one for which `value_of_row` is not `u32::MAX`.
+fn mark_rows_with_values(allocator: &mut SlabAllocator, value_of_row: &[u32]) -> (marks:
+    BitmapBuilder)
+    requires
+        value_of_row.len() <= MAX_NEW_ROWS,
+    ensures
+        marks.values().len() == value_of_row.len(),
+        forall|j: int|
+            0 <= j < value_of_row.len() ==> #[trigger] marks.values()[j] == (value_of_row[j]
+                != u32::MAX),
+{
+    let row_count = value_of_row.len();
+    let mut marks = BitmapBuilder::with_capacity(allocator, row_count);
+    // The rows from this one on have no mark yet. They all have a value, so they get their marks
+    // together.
+    let mut unmarked: usize = 0;
+    let mut k: usize = 0;
+    while k < row_count
+        invariant
+            unmarked <= k <= row_count == value_of_row.len(),
+            forall|j: int| unmarked <= j < k ==> #[trigger] value_of_row[j] != u32::MAX,
+            marks.values().len() == unmarked,
+            marks.capacity() == row_count,
+            forall|j: int|
+                0 <= j < unmarked ==> #[trigger] marks.values()[j] == (value_of_row[j] != u32::MAX),
+        decreases row_count - k,
+    {
+        if value_of_row[k] == u32::MAX {
+            let ghost earlier = marks.values();
+            marks.append_run(true, k - unmarked);
+            marks.append_run(false, 1);
+            unmarked = k + 1;
+            proof {
+                assert forall|j: int| 0 <= j < unmarked implies #[trigger] marks.values()[j] == (
+                value_of_row[j] != u32::MAX) by {
+                    if j < earlier.len() {
+                        assert(marks.values()[j] == earlier[j]);
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    marks.append_run(true, row_count - unmarked);
+    marks
+}
+
+/// Writes the integers that are stored as `bits_of_row`.
+fn write_integers(bits_of_row: &[u32], integers: &mut [i32])
+    requires
+        bits_of_row.len() == old(integers).len(),
+    ensures
+        final(integers).len() == old(integers).len(),
+        forall|j: int|
+            0 <= j < bits_of_row.len() ==> #[trigger] final(integers)[j] == bits_of_row[j] as i32,
+{
+    let mut k: usize = 0;
+    while k < bits_of_row.len() && k < integers.len()
+        invariant
+            k <= bits_of_row.len() == integers.len(),
+            integers.len() == old(integers).len(),
+            forall|j: int| 0 <= j < k ==> #[trigger] integers[j] == bits_of_row[j] as i32,
+        decreases bits_of_row.len() - k,
+    {
+        integers[k] = bits_of_row[k] as i32;
+        k += 1;
+    }
+}
+
+/// Writes the digits that are stored as `bits_of_row`, and says whether those of each row that
+/// has a value are less than `limit` from zero.
+fn write_digits(value_of_row: &[u32], bits_of_row: &[u32], limit: i64, digits: &mut [i64]) -> (are_in_limit:
+    bool)
+    requires
+        0 < limit,
+        value_of_row.len() == bits_of_row.len() == old(digits).len(),
+    ensures
+        final(digits).len() == old(digits).len(),
+        forall|j: int|
+            0 <= j < bits_of_row.len() ==> #[trigger] final(digits)[j]
+                == bits_of_row[j] as i32 as i64,
+        are_in_limit ==> forall|j: int|
+            0 <= j < bits_of_row.len() && value_of_row[j] != u32::MAX ==> -limit
+                < #[trigger] final(digits)[j] < limit,
+{
+    let mut are_in_limit = true;
+    let mut k: usize = 0;
+    while k < bits_of_row.len() && k < value_of_row.len() && k < digits.len()
+        invariant
+            0 < limit,
+            k <= value_of_row.len() == bits_of_row.len() == digits.len(),
+            digits.len() == old(digits).len(),
+            forall|j: int| 0 <= j < k ==> #[trigger] digits[j] == bits_of_row[j] as i32 as i64,
+            are_in_limit ==> forall|j: int|
+                0 <= j < k && value_of_row[j] != u32::MAX ==> -limit < #[trigger] digits[j] < limit,
+        decreases bits_of_row.len() - k,
+    {
+        let number = bits_of_row[k] as i32 as i64;
+        digits[k] = number;
+        if value_of_row[k] != u32::MAX && (number <= -limit || number >= limit) {
+            are_in_limit = false;
+        }
+        k += 1;
+    }
+    are_in_limit
+}
+
 /// A column of 32-bit integers with the values that are stored as `bits_of_row`.
 fn create_column_of_integers(
     allocator: &mut SlabAllocator,
@@ -877,46 +984,24 @@ fn create_column_of_integers(
         },
 {
     let row_count = value_of_row.len();
-    let mut builder = ColumnBuilder::<i32>::new(allocator, row_count);
-    let mut k: usize = 0;
-    while k < row_count
-        invariant
-            k <= row_count == value_of_row.len() == bits_of_row.len(),
-            builder@.len() == k,
-            builder.capacity() == row_count,
-            builder.column_type() == Type::Int32,
-            forall|j: int|
-                0 <= j < k ==> Some(#[trigger] builder@[j]) == if value_of_row[j] == u32::MAX {
-                    Some(Value::Null)
-                } else {
-                    value_of_32_bits(bits_of_row[j], Type::Int32)
-                },
-        decreases row_count - k,
-    {
-        let ghost earlier = builder@;
-        let key = if value_of_row[k] == u32::MAX {
-            None
+    let mut integers = create_slab_column::<i32>(allocator, row_count)?;
+    write_integers(bits_of_row, integers.spare_mut(row_count));
+    let marks = mark_rows_with_values(allocator, value_of_row);
+    let ghost all_integers = integers.values();
+    let ghost all_marks = marks.values();
+    let column = create_column_with_nulls(integers, marks);
+    proof {
+        assert forall|k: int| 0 <= k < value_of_row.len() implies Some(#[trigger] column.values()[k])
+            == if value_of_row[k] == u32::MAX {
+            Some(Value::Null)
         } else {
-            Some(bits_of_row[k] as i32)
-        };
-        builder.push(allocator, key)?;
-        proof {
-            assert forall|j: int| 0 <= j < k + 1 implies Some(#[trigger] builder@[j])
-                == if value_of_row[j] == u32::MAX {
-                Some(Value::Null)
-            } else {
-                value_of_32_bits(bits_of_row[j], Type::Int32)
-            } by {
-                if j < k {
-                    assert(builder@[j] == earlier[j]);
-                } else {
-                    assert(builder@[j] == value_or_null(key));
-                }
-            }
+            value_of_32_bits(bits_of_row[k], Type::Int32)
+        } by {
+            assert(all_marks[k] == (value_of_row[k] != u32::MAX));
+            assert(all_integers[k] == bits_of_row[k] as i32);
         }
-        k += 1;
     }
-    Ok(builder.finish())
+    Ok(column)
 }
 
 /// A column of decimals with the digits that are stored as `bits_of_row`. Fails if a row has
@@ -943,65 +1028,18 @@ fn create_column_of_decimals(
     let limit = find_power_of_ten(*precision as u32) as i64;
     let row_count = value_of_row.len();
     let mut digits = create_slab_column::<i64>(allocator, row_count)?;
-    let mut marks = BitmapBuilder::with_capacity(allocator, row_count);
-    let mut k: usize = 0;
-    // The rows from this one on have no mark yet. They all have a value, so they get their marks
-    // together.
-    let mut unmarked: usize = 0;
-    while k < row_count
-        invariant
-            unmarked <= k,
-            forall|j: int| unmarked <= j < k ==> #[trigger] value_of_row[j] != u32::MAX,
-            k <= row_count == value_of_row.len() == bits_of_row.len(),
-            limit == vstd::arithmetic::power::pow(10, digit_count),
-            0 < limit,
-            digits.values().len() == k,
-            digits.capacity() == row_count,
-            marks.values().len() == unmarked,
-            marks.capacity() == row_count,
-            forall|j: int| 0 <= j < unmarked ==> #[trigger] marks.values()[j] == (value_of_row[j] != u32::MAX),
-            forall|j: int|
-                0 <= j < k && value_of_row[j] != u32::MAX ==> {
-                    &&& #[trigger] digits.values()[j] == bits_of_row[j] as i32 as i64
-                    &&& has_digits(digits.values()[j] as int, digit_count)
-                },
-        decreases row_count - k,
-    {
-        let ghost earlier_digits = digits.values();
-        let ghost earlier_marks = marks.values();
-        if value_of_row[k] == u32::MAX {
-            digits.push(0);
-            marks.append_run(true, k - unmarked);
-            marks.append_run(false, 1);
-            unmarked = k + 1;
-        } else {
-            let number = bits_of_row[k] as i32 as i64;
-            if number <= -limit || number >= limit {
-                return Err(create_error("a decimal has more digits than its column can have"));
-            }
-            digits.push(number);
-        }
-        proof {
-            assert forall|j: int| 0 <= j < unmarked implies #[trigger] marks.values()[j] == (
-            value_of_row[j] != u32::MAX) by {
-                if j < earlier_marks.len() {
-                    assert(marks.values()[j] == earlier_marks[j]);
-                }
-            }
-            assert forall|j: int| 0 <= j < k + 1 && value_of_row[j] != u32::MAX implies {
-                &&& #[trigger] digits.values()[j] == bits_of_row[j] as i32 as i64
-                &&& has_digits(digits.values()[j] as int, digit_count)
-            } by {
-                if j < k {
-                    assert(digits.values()[j] == earlier_digits[j]);
-                }
-            }
-        }
-        k += 1;
+    if !write_digits(value_of_row, bits_of_row, limit, digits.spare_mut(row_count)) {
+        return Err(create_error("a decimal has more digits than its column can have"));
     }
-    marks.append_run(true, row_count - unmarked);
+    let marks = mark_rows_with_values(allocator, value_of_row);
     let ghost all_digits = digits.values();
     let ghost all_marks = marks.values();
+    proof {
+        assert forall|k: int| 0 <= k < value_of_row.len() && value_of_row[k] != u32::MAX implies {
+            &&& #[trigger] all_digits[k] == bits_of_row[k] as i32 as i64
+            &&& has_digits(all_digits[k] as int, digit_count)
+        } by {}
+    }
     let column = create_decimal_column(digits, Some(marks), column_type)?;
     proof {
         assert forall|k: int| 0 <= k < value_of_row.len() implies Some(#[trigger] column.values()[k])

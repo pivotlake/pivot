@@ -354,22 +354,30 @@ fn list_items_of_batch(
             _ => false,
         };
         assert(is_in_category == are_same(row[1], wanted_category));
-        let ids = match (
-            brands.read(i),
-            classes.read(i),
-            category_ids.read(i),
-            manufacturers.read(i),
-        ) {
-            (Some(brand), Some(class), Some(category_id), Some(manufacturer)) => Some(
-                Ids { brand, class, category: category_id, manufacturer },
-            ),
-            _ => None,
+        // Most items are of another category, so the other columns are read only after this.
+        let ids = if !is_in_category {
+            None
+        } else {
+            match (
+                brands.read(i),
+                classes.read(i),
+                category_ids.read(i),
+                manufacturers.read(i),
+            ) {
+                (Some(brand), Some(class), Some(category_id), Some(manufacturer)) => Some(
+                    Ids { brand, class, category: category_id, manufacturer },
+                ),
+                _ => None,
+            }
         };
-        let entry = match (keys.read(i), ids) {
+        let key = if is_in_category {
+            keys.read(i)
+        } else {
+            None
+        };
+        let entry = match (key, ids) {
             (Some(key), Some(ids)) => {
-                if !is_in_category {
-                    None
-                } else if key < 0 {
+                if key < 0 {
                     return Err(create_error("an item has a key below zero"));
                 } else {
                     Some(CategoryItem { key: key as u32, ids })

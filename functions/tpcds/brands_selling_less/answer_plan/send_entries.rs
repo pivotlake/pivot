@@ -42,7 +42,7 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// How many entries for one worker wait before they are sent.
-pub const CHUNK_SIZE: usize = 1024;
+pub const CHUNK_SIZE: usize = 4096;
 
 /// The rows of a batch that are needed.
 pub open spec fn wanted_rows_in(wanted: Wanted, kind: int) -> spec_fn(RecordBatch) -> Rows {

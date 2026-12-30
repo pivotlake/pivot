@@ -26,6 +26,7 @@ use sql_semantics::facts::packed_bits::{
 };
 use sql_semantics::pipeline::bytes::number_of;
 use sql_semantics::pipeline::operator::create_error;
+use sql_semantics::simd::prefetch::prefetch;
 use sql_semantics::scan::decoding::packed_numbers::read_long_packed_number;
 use sql_semantics::scan::decoding::varints::{read_signed_varint, read_varint, skip_bytes};
 use sql_semantics::scan::delta_encoding::{
@@ -1612,6 +1613,11 @@ fn add_up_four(
     (sums, next_carry)
 }
 
+/// How many bytes ahead of the numbers that are unpacked the page is asked for from memory. It is
+/// too large for the caches, and the processor asks for the next bytes itself only up to the end
+/// of a 4 KB piece of memory.
+const BYTES_AHEAD: usize = 1024;
+
 /// Reads the numbers that follow `last` from a part, as many as `numbers` has places: each is
 /// the one before it with the smallest difference of the block and a number of `width` bits of
 /// `bytes` added. Returns the last one of them.
@@ -1704,6 +1710,7 @@ fn add_up_packed(
                     ),
             decreases len - done,
         {
+            prefetch(bytes, start.wrapping_add(BYTES_AHEAD));
             let first_four = unpack_four(bytes, start, &low_places, Ghost(width as nat), Ghost(0));
             let last_four = unpack_four(
                 bytes,
