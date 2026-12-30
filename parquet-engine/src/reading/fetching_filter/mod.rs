@@ -95,7 +95,9 @@
 //! - **A row group stays with the worker that claimed it.** Each worker
 //!   has its own [`FetchingFilterState`]. Any worker may decode a batch,
 //!   but the batch returns to the `FetchingFilter` of the claiming worker,
-//!   and that worker's fetcher issues the row group's later reads.
+//!   and that worker's fetcher issues the row group's later reads. A
+//!   worker takes a new row group only while it has few unfinished ones,
+//!   so that no worker ends up with most of the scan's work.
 //! - **The fetcher asks the state what to read.** It builds the metadata
 //!   of each read through its [`QueryRowGroupMetadataBuilder`], which asks
 //!   the worker's state for the columns and rows of the row group's next
@@ -226,7 +228,6 @@ fn create_fetchers(
         &[],
     );
     let siblings = Arc::new(AtomicUsize::new(states.len()));
-    let share_of_row_groups = plan.table.row_groups.len().div_ceil(states.len());
     let mut fetchers = Vec::with_capacity(states.len());
     for (state, row_groups_due_next_read) in states.iter().zip(row_groups_due_next_read) {
         // A row group expected to be in memory may turn out to need a read
@@ -241,7 +242,7 @@ fn create_fetchers(
             in_memory_injector: in_memory_injector.clone(),
             row_groups_due_next_read,
             unfinished_row_groups: unfinished_row_groups.clone(),
-            unread_row_groups_left_in_share: AtomicUsize::new(share_of_row_groups),
+            state: state.clone(),
         };
         let fetcher = RowGroupFetcherFactory::new(
             plan.table.get_read_medium(),

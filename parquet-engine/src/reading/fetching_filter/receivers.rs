@@ -1,10 +1,25 @@
 //! [`InMemoryInjectorWithNextReads`]: the receiver a fetcher takes row groups
 //! from, in a scan with a `FetchingFilter`.
 
+use super::state::FetchingFilterState;
 use crate::reading::fetching::ScanClaim;
 use dispatch::{MpscReceiver, OperatorBuildContext, Receiver, RootChannelFactory};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// A worker takes a row group nobody has read only while it has fewer
+/// unfinished row groups than this.
+///
+/// Only the worker that took a row group checks its conditions. A row
+/// group that waits for a read costs its worker nothing until the read
+/// comes. Without a limit, a worker with many such row groups keeps
+/// taking more, and checks them all alone at the end while the other
+/// workers idle. The limit also bounds the rows a worker keeps between
+/// reads.
+///
+/// A worker at the limit has no row group to take, so its fetcher asks
+/// for the reads its waiting row groups need.
+const MAX_UNFINISHED_ROW_GROUPS_OF_A_WORKER: usize = 8;
 
 /// What a fetcher takes the row groups it expects to be in memory from.
 /// It has two sources:
@@ -39,19 +54,10 @@ pub(super) struct InMemoryInjectorWithNextReads<Injector> {
     /// How many row groups of the scan are unfinished, over all workers
     /// (see `FetchingFilterState::unfinished_row_groups`).
     pub(super) unfinished_row_groups: Arc<AtomicUsize>,
-    /// How many more row groups nobody has read `try_recv` hands this
-    /// worker. It starts at the worker's share of the table's row groups:
-    /// their number divided by the number of workers.
-    ///
-    /// A row group stays with the worker that took it, and only that
-    /// worker checks its conditions. A worker whose row groups wait for a
-    /// read has little to do for them yet, so without this limit it would
-    /// take many more row groups than the others and check them alone at
-    /// the end, while the others idle.
-    ///
-    /// Past its share, a worker takes a row group only through `steal`,
-    /// which a worker calls when it has nothing else to do.
-    pub(super) unread_row_groups_left_in_share: AtomicUsize,
+    /// This worker's state. It tells how many row groups the worker has
+    /// started and not finished. The fetcher that owns this receiver runs
+    /// on the state's worker, so the lock is never waited for.
+    pub(super) state: Arc<Mutex<FetchingFilterState>>,
 }
 
 impl<Factory: RootChannelFactory<ScanClaim>> RootChannelFactory<ScanClaim>
@@ -64,7 +70,7 @@ impl<Factory: RootChannelFactory<ScanClaim>> RootChannelFactory<ScanClaim>
             in_memory_injector: self.in_memory_injector.build(context),
             row_groups_due_next_read: self.row_groups_due_next_read,
             unfinished_row_groups: self.unfinished_row_groups,
-            unread_row_groups_left_in_share: self.unread_row_groups_left_in_share,
+            state: self.state,
         }
     }
 }
@@ -88,23 +94,33 @@ impl<Injector: Receiver<ScanClaim>> Receiver<ScanClaim>
     /// row group is finished.
     ///
     /// Hands out a row group nobody has read only while this worker has
-    /// not taken its share of them.
+    /// fewer than [`MAX_UNFINISHED_ROW_GROUPS_OF_A_WORKER`] unfinished.
     fn try_recv(&self) -> Option<ScanClaim> {
         if let Some(row_group_index) = self.row_groups_due_next_read.try_recv() {
             return Some(ScanClaim::of_row_group(row_group_index));
         }
-        if self.unread_row_groups_left_in_share.load(Ordering::Relaxed) == 0 {
+        if self.has_most_unfinished_row_groups_allowed() {
             return None;
         }
-        let unread_row_group = self.in_memory_injector.try_recv()?;
-        self.unread_row_groups_left_in_share
-            .fetch_sub(1, Ordering::Relaxed);
-        Some(unread_row_group)
+        self.in_memory_injector.try_recv()
     }
 
-    /// Only a row group nobody has read can be stolen. A row group due its
-    /// next read stays with the worker whose state holds its rows.
+    /// Only a row group nobody has read can be stolen, under the same
+    /// limit as in `try_recv`. A row group due its next read stays with
+    /// the worker whose state holds its rows.
     fn steal(&self) -> Option<ScanClaim> {
+        if self.has_most_unfinished_row_groups_allowed() {
+            return None;
+        }
         self.in_memory_injector.steal()
+    }
+}
+
+impl<Injector> InMemoryInjectorWithNextReads<Injector> {
+    /// Returns whether this worker has as many unfinished row groups as a
+    /// worker may have (see [`MAX_UNFINISHED_ROW_GROUPS_OF_A_WORKER`]).
+    fn has_most_unfinished_row_groups_allowed(&self) -> bool {
+        let state = self.state.lock().expect("no holder of the state panics");
+        state.reads.len() >= MAX_UNFINISHED_ROW_GROUPS_OF_A_WORKER
     }
 }
