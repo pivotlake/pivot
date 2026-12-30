@@ -173,22 +173,17 @@ impl ItemOwners {
         Ok(owners)
     }
 
-    /// The worker that has the ids of the item with a key, if it is of the category and has
-    /// four ids.
+    /// One more than the worker that has the ids of the item with this key, or 0 if there is none.
     #[inline(always)]
-    pub fn find(&self, key: i32) -> (owner: Option<usize>)
+    pub fn find_number(&self, key: i32) -> (number: u16)
         ensures
-            match owner {
-                Some(owner) => self.owner_of_key(key as int) == Some(owner as int),
-                None => self.owner_of_key(key as int) is None,
+            self.owner_of_key(key as int) == if number > 0 {
+                Some(number - 1)
+            } else {
+                None
             },
     {
-        let number = self.table.find(key as i64);
-        if number == 0 {
-            None
-        } else {
-            Some((number - 1) as usize)
-        }
+        self.table.find(key as i64)
     }
 }
 

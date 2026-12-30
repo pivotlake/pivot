@@ -11,7 +11,8 @@ use super::returned::ReturnList;
 use super::slot_lists::{
     EntryBlock, SlotLists, has_row, is_block_of, is_row_of_chunks,
 };
-use super::entries::unpack_entry;
+use super::entries::{PackedEntry, unpack_entry};
+use sql_semantics::simd::prefetch::prefetch;
 use super::sale_details::{
     SaleSource, add_details_of_sale, are_known_details, detail_row, detail_rows_differ,
     has_details_of, held_rows_stay, holds_all_of,
@@ -33,6 +34,9 @@ use sql_semantics::sql::value::{Row, Rows, Value};
 use vstd::prelude::*;
 
 verus! {
+
+/// How many entries of 16 bytes the processor reads from memory together.
+const ENTRIES_OF_A_CACHE_LINE: usize = 4;
 
 /// Whether a sale has the ids and the year of a group.
 pub open spec fn is_group_of_sale(query: Query, slot_ids: Seq<Ids>, group: int, row: Row) -> bool {
@@ -253,9 +257,13 @@ pub open spec fn lists_returns_of_slot(
 }
 
 /// Adds the details of the sales of a block. Fails as `add_details_of_sale` does.
+///
+/// The blocks are not in the caches, and each is somewhere else in memory, so `next_entries`,
+/// those of the block after it, are asked for meanwhile.
 fn add_sales_of_block(
     sums: &mut DetailSums,
     block: &EntryBlock,
+    next_entries: &Vec<PackedEntry>,
     kind: usize,
     slot: usize,
     slots: &SlotTable,
@@ -314,6 +322,9 @@ fn add_sales_of_block(
             are_known_details(*sums, query, sources),
             has_details_of_rows(*sums, query, sources, slot_ids, kind as int, block.rows@, j as int),
     {
+        if j % ENTRIES_OF_A_CACHE_LINE == 0 {
+            prefetch(next_entries.as_slice(), j);
+        }
         let entry = &unpack_entry(&block.packed[j]);
         let ghost row = block.rows@[j as int];
         assert(*entry == block.entries@[j as int]);
@@ -446,9 +457,15 @@ fn add_sales_of_list(
             has_details_of_blocks(*sums, query, sources, slot_ids, kind as int, blocks@, b as int),
     {
         let ghost before = *sums;
+        let next = if b < blocks.len() - 1 {
+            b + 1
+        } else {
+            b
+        };
         add_sales_of_block(
             sums,
             &blocks[b],
+            &blocks[next].packed,
             kind,
             slot,
             slots,

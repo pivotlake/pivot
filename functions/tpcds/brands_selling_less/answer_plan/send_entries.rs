@@ -8,6 +8,7 @@ use super::entries::{
     Entry, EntryChunk, PackedEntry, amount_or_null, are_entries_for, is_entry_of, is_packed,
     number_or_null, pack_entry, rows_in_chunk, unpack,
 };
+use super::item_owners::ItemOwners;
 use super::read_rows::{
     Lookups, digits_are_the_amount, is_read_row, is_return_row, is_sale_row, return_types,
     sale_types, types_of,
@@ -492,6 +493,67 @@ proof fn needed_row_is_added(
     assert(pending.add(kept).insert(row) =~= pending.add(kept.insert(row)));
 }
 
+/// Whether a number is one more than the worker that has the ids of the item that a row has, or
+/// 0 if there is none.
+spec fn is_owner_number(number: u16, item: Value, owners: ItemOwners) -> bool {
+    match item {
+        Value::Integer(key) => owners.owner_of_key(key) == if number > 0 {
+            Some(number - 1)
+        } else {
+            None
+        },
+        _ => number == 0,
+    }
+}
+
+/// Finds the owner of each row of a batch, which has the item in `column`. They are found before
+/// anything else is done with the rows, because the processor then waits for the lookups of many
+/// rows at the same time.
+#[inline(never)]
+fn list_owner_numbers(batch: &RecordBatch, column: usize, owners: &ItemOwners) -> (numbers: Vec<u16>)
+    requires
+        column < batch.column_types().len(),
+        batch.column_types()[column as int] == Type::Int32,
+    ensures
+        numbers.len() == batch.rows().len(),
+        forall|row: int|
+            0 <= row < batch.rows().len() ==> is_owner_number(
+                #[trigger] numbers[row],
+                batch.rows()[row][column as int],
+                *owners,
+            ),
+{
+    let ghost rows = batch.rows();
+    let items = batch.read_column::<i32>(column);
+    let row_count = batch.count_rows();
+    let mut numbers: Vec<u16> = Vec::with_capacity(row_count as usize);
+    for i in 0..row_count
+        invariant
+            rows == batch.rows(),
+            row_count == rows.len(),
+            items@.len() == rows.len(),
+            forall|row: int|
+                0 <= row < rows.len() ==> #[trigger] rows[row][column as int] == value_or_null(
+                    items@[row],
+                ),
+            numbers.len() == i,
+            forall|row: int|
+                0 <= row < i ==> is_owner_number(
+                    #[trigger] numbers[row],
+                    rows[row][column as int],
+                    *owners,
+                ),
+    {
+        let number = match items.read(i) {
+            Some(item) => owners.find_number(item),
+            None => 0,
+        };
+        assert(rows[i as int][column as int] == value_or_null(items@[i as int]));
+        numbers.push(number);
+    }
+    numbers
+}
+
 /// Adds the sales of a batch that are needed to the buffers, and sends the entries of each
 /// buffer that has enough for a chunk.
 fn split_sales(
@@ -525,6 +587,7 @@ fn split_sales(
     let ghost sent_before = sender.sent();
     let with_digits = batch.reinterpret_column(4, Type::Int64)?;
     let items = batch.read_column::<i32>(0);
+    let numbers = list_owner_numbers(batch, 0, &lookups.owners);
     let date_keys = batch.read_column::<i32>(1);
     let orders = batch.read_column::<i32>(2);
     let quantities = batch.read_column::<i32>(3);
@@ -570,17 +633,27 @@ fn split_sales(
                     )
                 },
             lookups.is_right(wanted),
+            numbers.len() == rows.len(),
+            forall|row: int|
+                0 <= row < rows.len() ==> is_owner_number(
+                    #[trigger] numbers[row],
+                    rows[row][0],
+                    lookups.owners,
+                ),
             sender.sent() == sent_before + sent,
             is_split(rows, i as int, pending, sent, buffers@, kind as int, wanted),
     {
         let ghost row = rows[i as int];
         let ghost waiting = buffers@;
+        let number = numbers[i as usize];
+        assert(is_owner_number(number, row[0], lookups.owners));
         let owner = match items.read(i) {
             Some(item) => {
                 assert(lookups.owners.knows(item as int, wanted));
-                match lookups.owners.find(item) {
-                    Some(owner) => Some((item as u32, owner)),
-                    None => None,
+                if number > 0 {
+                    Some((item as u32, (number - 1) as usize))
+                } else {
+                    None
                 }
             },
             None => None,
@@ -697,6 +770,7 @@ fn split_returns(
     let with_digits = batch.reinterpret_column(3, Type::Int64)?;
     let orders = batch.read_column::<i32>(0);
     let items = batch.read_column::<i32>(1);
+    let numbers = list_owner_numbers(batch, 1, &lookups.owners);
     let quantities = batch.read_column::<i32>(2);
     let amounts = with_digits.read_column::<i64>(3);
     let row_count = batch.count_rows();
@@ -738,17 +812,27 @@ fn split_returns(
                     )
                 },
             lookups.is_right(wanted),
+            numbers.len() == rows.len(),
+            forall|row: int|
+                0 <= row < rows.len() ==> is_owner_number(
+                    #[trigger] numbers[row],
+                    rows[row][1],
+                    lookups.owners,
+                ),
             sender.sent() == sent_before + sent,
             is_split(rows, i as int, pending, sent, buffers@, kind as int, wanted),
     {
         let ghost row = rows[i as int];
         let ghost waiting = buffers@;
+        let number = numbers[i as usize];
+        assert(is_owner_number(number, row[1], lookups.owners));
         let owner = match items.read(i) {
             Some(item) => {
                 assert(lookups.owners.knows(item as int, wanted));
-                match lookups.owners.find(item) {
-                    Some(owner) => Some((item as u32, owner)),
-                    None => None,
+                if number > 0 {
+                    Some((item as u32, (number - 1) as usize))
+                } else {
+                    None
                 }
             },
             None => None,

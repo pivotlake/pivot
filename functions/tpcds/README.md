@@ -50,7 +50,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.163 s | the same 100 rows in the same order; also for other households, years and cities (0.12 s to 0.19 s), and for a NULL city. With a limit of 60,000 the first run finds too few rows and the sales to all customers are read: 0.52 s, the same rows as the plan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.101 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 0.50 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.58 s) |
-| `brands_selling_less` | q75 | 5.40 s | 1.04 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.04 s) |
+| `brands_selling_less` | q75 | 5.40 s | 0.985 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.005 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.11 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.072 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.125 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
@@ -486,6 +486,10 @@ Notes:
   decoder of differences asks for the page 1 KB ahead. A column of the rows that pass is filled
   as a whole and its NULL marks are written run by run. And the four ids of an item are read only
   if it is of the category, because every operator of every worker goes through all items.
+- `brands_selling_less` finds the owners of all rows of a batch before it does anything else with
+  them, so that the processor waits for many lookups at the same time instead of one after the
+  other, and asks for the next block of sales while it adds up the one before it (1.04 s to
+  0.985 s). Four times as many marks in front of the returns of a group were no gain.
 - `items_in_stock_sold_in_stores` and `items_in_stock_sold_by_catalog` join all sales of a
   channel only to know which of a few items in stock were ever sold, and group by the item's
   columns without a function. The function reads the items in stock with the selective scan
