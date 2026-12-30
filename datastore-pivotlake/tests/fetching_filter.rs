@@ -22,9 +22,13 @@ use planner::types::Type;
 const ROWS: i64 = 10_000;
 const ROWS_PER_ROW_GROUP: usize = 1_000;
 
-/// A table of `ROWS` rows in row groups of `ROWS_PER_ROW_GROUP`: `id`
+/// A table of `row_count` rows in row groups of `rows_per_row_group`: `id`
 /// counts up from 0, `name` is `name-<id>`, and `bucket` is `id % 10`.
-fn table_of_ids_names_and_buckets(dispatch: &DispatchGuard) -> (TempDir, Arc<ParquetTable>) {
+fn table_of_ids_names_and_buckets(
+    dispatch: &DispatchGuard,
+    row_count: i64,
+    rows_per_row_group: usize,
+) -> (TempDir, Arc<ParquetTable>) {
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -32,12 +36,12 @@ fn table_of_ids_names_and_buckets(dispatch: &DispatchGuard) -> (TempDir, Arc<Par
             Field::new("bucket", DataType::Utf8View, false),
         ])),
         vec![
-            Arc::new(Int64Array::from_iter_values(0..ROWS)),
+            Arc::new(Int64Array::from_iter_values(0..row_count)),
             Arc::new(StringViewArray::from_iter_values(
-                (0..ROWS).map(|id| format!("name-{id}")),
+                (0..row_count).map(|id| format!("name-{id}")),
             )),
             Arc::new(StringViewArray::from_iter_values(
-                (0..ROWS).map(|id| format!("bucket-{}", id % 10)),
+                (0..row_count).map(|id| format!("bucket-{}", id % 10)),
             )),
         ],
     )
@@ -45,7 +49,7 @@ fn table_of_ids_names_and_buckets(dispatch: &DispatchGuard) -> (TempDir, Arc<Par
     let dir = TempDir::new().unwrap();
     let file = std::fs::File::create(dir.path().join("data.parquet")).unwrap();
     let properties = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(ROWS_PER_ROW_GROUP))
+        .set_max_row_group_row_count(Some(rows_per_row_group))
         .build();
     let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
     writer.write(&batch).unwrap();
@@ -104,7 +108,7 @@ fn scan_ids_and_names(
 #[test]
 fn the_few_rows_that_pass_come_with_the_columns_no_condition_reads() {
     let dispatch = dispatch(4);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
 
     let rows = scan_ids_and_names(&dispatch, &table, &[compare_id(CompareType::Equal, 4_321)]);
 
@@ -114,7 +118,7 @@ fn the_few_rows_that_pass_come_with_the_columns_no_condition_reads() {
 #[test]
 fn a_condition_most_rows_pass_emits_each_of_them_once() {
     let dispatch = dispatch(4);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
 
     let rows = scan_ids_and_names(
         &dispatch,
@@ -127,9 +131,24 @@ fn a_condition_most_rows_pass_emits_each_of_them_once() {
 }
 
 #[test]
+fn the_rows_that_pass_in_a_large_row_group_come_with_their_other_columns() {
+    let dispatch = dispatch(4);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, 300_000, 300_000);
+
+    let rows = scan_ids_and_names(
+        &dispatch,
+        &table,
+        &[compare_id(CompareType::GreaterEqual, 10)],
+    );
+
+    let expected: Vec<(i64, String)> = (10..300_000).map(|id| (id, format!("name-{id}"))).collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
 fn a_row_must_pass_the_conditions_of_every_read() {
     let dispatch = dispatch(4);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
 
     let rows = scan_ids_and_names(
         &dispatch,
@@ -150,7 +169,7 @@ fn a_row_must_pass_the_conditions_of_every_read() {
 #[test]
 fn a_scan_of_pages_an_earlier_scan_left_in_memory_emits_the_same_rows() {
     let dispatch = dispatch(4);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
     let conditions = [bucket_is("bucket-3"), compare_id(CompareType::Less, 20)];
     let first_scan = scan_ids_and_names(&dispatch, &table, &conditions);
 
@@ -166,7 +185,7 @@ fn a_scan_of_pages_an_earlier_scan_left_in_memory_emits_the_same_rows() {
 #[test]
 fn a_condition_no_row_passes_emits_nothing() {
     let dispatch = dispatch(4);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
 
     let rows = scan_ids_and_names(&dispatch, &table, &[compare_id(CompareType::Less, 0)]);
 
@@ -176,7 +195,7 @@ fn a_condition_no_row_passes_emits_nothing() {
 #[test]
 fn row_groups_a_dictionary_rules_out_emit_nothing() {
     let dispatch = dispatch(4);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
     let absent_bucket: ArrayRef = Arc::new(StringViewArray::from(vec!["bucket-absent"]));
     let eq_predicates = vec![ScanEqualityPredicate {
         column_idx: 2,
@@ -196,7 +215,7 @@ fn row_groups_a_dictionary_rules_out_emit_nothing() {
 #[test]
 fn a_limit_above_the_scan_stops_it_early() {
     let dispatch = dispatch(4);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
     let conditions = [compare_id(CompareType::GreaterEqual, 0)];
     let plan = FetchingFilterPlan::try_new(&table, &Projection::all(3), &conditions).unwrap();
 
@@ -211,7 +230,7 @@ fn a_limit_above_the_scan_stops_it_early() {
 #[test]
 fn conditions_that_read_every_emitted_column_together_are_left_to_a_filter_above() {
     let dispatch = dispatch(1);
-    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
     let conditions = [compare_id(CompareType::Equal, 1)];
 
     let plan = FetchingFilterPlan::try_new(&table, &Projection::columns([0]), &conditions);

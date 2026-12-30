@@ -29,15 +29,13 @@
 //! read 1: fetch column a, for every row
 //!   each batch [a]:
 //!     check a = 5 and keep the rows that pass
-//!   after the last batch:
-//!     join the kept rows into one batch of 50,000 rows: [a]
+//!   after the last batch: 50,000 rows are kept, as [a]
 //!
 //! read 2: fetch column s, for those 50,000 rows
 //!   each batch [s]:
 //!     put s after the columns kept for the same rows: [a, s]
 //!     check s LIKE '%x%' and keep the rows that pass
-//!   after the last batch:
-//!     join the kept rows into one batch of 2,000 rows: [a, s]
+//!   after the last batch: 2,000 rows are kept, as [a, s]
 //!
 //! read 3, the last: fetch column t, for those 2,000 rows
 //!   each batch [t]:
@@ -45,14 +43,14 @@
 //!     no condition is left, so emit the rows as [t, s, a]
 //! ```
 //!
-//! Each kept batch also has a last column with the position of each row
+//! The kept rows also have a last column with the position of each row
 //! in the row group. The next read fetches the rows at those positions.
 //!
 //! The batches of read 2 are not the batches of read 1. Read 2 decodes
 //! only the 50,000 rows that passed, so its batches start and end at
-//! different rows. That is why the rows kept in a read are joined into one
-//! batch for the row group before the next read starts. A batch of the
-//! next read then finds its rows there by their index.
+//! different rows. A batch of read 2 says which of the kept rows it holds
+//! by their index among them, and the columns kept for those rows are
+//! collected from the kept batches they lie in.
 //!
 //! # Adapting to the data
 //!

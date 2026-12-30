@@ -177,7 +177,8 @@ impl Unary<DecodedBatch, RecordBatch> for FetchingFilter {
         // Every row of a batch is in the same row group.
         let row_groups_of_batch = global_row_group(&decoded.batch).values();
         let row_group_index = row_groups_of_batch.as_primitive::<UInt32Type>().value(0) as usize;
-        let rows = state.stitch_to_filter_columns(row_group_index, &decoded.batch);
+        let rows =
+            state.stitch_to_filter_columns(row_group_index, &decoded.batch, &mut self.allocator);
         let row_count = rows.num_rows();
         let read = state.reads.get_mut(&row_group_index);
         let read = read.expect("a batch belongs to a read this worker has under way");
@@ -200,7 +201,7 @@ impl Unary<DecodedBatch, RecordBatch> for FetchingFilter {
             }
         }
         read.rows_awaited -= row_count;
-        if read.rows_awaited == 0 && state.end_read(row_group_index, &mut self.allocator) {
+        if read.rows_awaited == 0 && state.end_read(row_group_index) {
             self.row_groups_due_next_read.send(row_group_index)?;
         }
         Ok(())
@@ -226,7 +227,7 @@ impl Unary<DecodedBatch, RecordBatch> for FetchingFilter {
         let Some((&row_group_index, _)) = without_batch else {
             return Ok(WorkStatus::Pending);
         };
-        if state.end_read(row_group_index, &mut self.allocator) {
+        if state.end_read(row_group_index) {
             self.row_groups_due_next_read.send(row_group_index)?;
         }
         Ok(WorkStatus::Ran)

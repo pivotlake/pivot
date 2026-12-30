@@ -62,15 +62,18 @@ pub(crate) struct FetchingFilterState {
     /// replaced when each later read ends. A row group in its first read
     /// has none.
     ///
+    /// An entry holds the rows in several batches: one for each decoded
+    /// batch of the last read that had passing rows. The batches are in
+    /// ascending order of row position, and so are the rows in each.
+    ///
     /// A batch holds the first columns in the plan's read order, as far as
     /// the reads have got. After them comes a last column with the
-    /// position of each row in the row group ([`row_index`] reads it). The
-    /// rows are in ascending position order.
+    /// position of each row in the row group ([`row_index`] reads it).
     ///
     /// Only columns that a condition reads are ever held here. The columns
     /// no condition reads come with a row group's last read, whose rows
     /// are emitted.
-    filter_columns_of_passing_rows: HashMap<usize, RecordBatch>,
+    filter_columns_of_passing_rows: HashMap<usize, Vec<RecordBatch>>,
     /// How many row groups of the scan are unfinished, over all workers.
     /// The scan's fetchers do not finish while it is above 0, because an
     /// unfinished row group may come back to a fetcher for another read.
@@ -158,14 +161,17 @@ impl FetchingFilterState {
         // filter columns those reads brought.
         let table = &self.plan.table;
         let filter_columns = self.filter_columns_of_passing_rows.get(&row_group_index);
-        let first_column = filter_columns.map_or(0, row_position_column);
+        let first_column = filter_columns.map_or(0, |batches| row_position_column(&batches[0]));
         let (selection, row_count) = match filter_columns {
             None => {
                 let row_count = table.row_groups[row_group_index].num_rows;
                 (RowSelection::All, row_count as usize)
             }
-            Some(filter_columns) => {
-                let row_positions: Arc<[u32]> = Arc::from(&row_index(filter_columns).values()[..]);
+            Some(batches) => {
+                let row_positions = batches
+                    .iter()
+                    .flat_map(|batch| row_index(batch).values().iter().copied());
+                let row_positions: Arc<[u32]> = row_positions.collect();
                 let row_count = row_positions.len();
                 (RowSelection::Indices(row_positions), row_count)
             }
@@ -197,21 +203,22 @@ impl FetchingFilterState {
     /// `batch` holds the columns this read brings, then the row group
     /// column, then a last column that tells which rows it holds. In a
     /// first read, that is the position of each row in the row group. In a
-    /// later read, it is the index of each row in the row group's
-    /// `filter_columns_of_passing_rows`, and the rows of one batch are
-    /// consecutive there.
+    /// later read, it is the index of each row among the rows of the row
+    /// group's `filter_columns_of_passing_rows`, and the rows of one batch
+    /// are consecutive there.
     pub(super) fn stitch_to_filter_columns(
         &self,
         row_group_index: usize,
         batch: &RecordBatch,
+        allocator: &mut SlabAllocator,
     ) -> RecordBatch {
         let mut fields: Vec<FieldRef> = Vec::new();
         let mut columns: Vec<ArrayRef> = Vec::new();
         // The filter columns of the same rows as `batch`.
         let filter_columns = self.filter_columns_of_passing_rows.get(&row_group_index);
-        let filter_columns = filter_columns.map(|filter_columns| {
+        let filter_columns = filter_columns.map(|batches| {
             let first_row = row_index(batch).value(0) as usize;
-            filter_columns.slice(first_row, batch.num_rows())
+            Self::collect_consecutive_rows(batches, first_row, batch.num_rows(), allocator)
         });
         if let Some(filter_columns) = &filter_columns {
             let column_count = row_position_column(filter_columns);
@@ -241,11 +248,7 @@ impl FetchingFilterState {
     /// The caller sends the row group back to the fetcher.
     ///
     /// Otherwise the row group is finished, and nothing is kept for it.
-    pub(super) fn end_read(
-        &mut self,
-        row_group_index: usize,
-        allocator: &mut SlabAllocator,
-    ) -> bool {
+    pub(super) fn end_read(&mut self, row_group_index: usize) -> bool {
         let read = self.reads.remove(&row_group_index);
         let read = read.expect("the read that ends is under way");
         if read.is_last || read.passing_rows.is_empty() {
@@ -258,34 +261,52 @@ impl FetchingFilterState {
             }
             return false;
         }
-        let filter_columns = Self::join_by_row_position(allocator, read.passing_rows);
+        // The batches of a read arrive in any order. No batch is empty,
+        // and no two batches hold the same row.
+        let mut passing_rows = read.passing_rows;
+        passing_rows.sort_unstable_by_key(|batch| row_index(batch).value(0));
         self.filter_columns_of_passing_rows
-            .insert(row_group_index, filter_columns);
+            .insert(row_group_index, passing_rows);
         let next_read = self.plan_read(row_group_index, read.condition_groups.end);
         self.reads.insert(row_group_index, next_read);
         true
     }
 
-    /// Joins the passing rows of one read's batches into a single batch,
-    /// ordered by row position.
+    /// Returns `row_count` consecutive rows of `batches` as one batch,
+    /// starting from row `first_row`. Rows are counted over the batches in
+    /// order, as if the batches were one.
     ///
-    /// The batches of a read arrive in any order, so they are sorted by
-    /// their first row position first. No batch is empty, and no two
-    /// batches hold the same row.
-    fn join_by_row_position(
+    /// Rows that all lie in one batch are returned as a slice of it.
+    /// Rows spread over several batches are copied into a new batch.
+    fn collect_consecutive_rows(
+        batches: &[RecordBatch],
+        mut first_row: usize,
+        mut row_count: usize,
         allocator: &mut SlabAllocator,
-        mut batches: Vec<RecordBatch>,
     ) -> RecordBatch {
-        batches.sort_unstable_by_key(|batch| row_index(batch).value(0));
-        if batches.len() == 1 {
-            return batches.swap_remove(0);
+        let mut slices: Vec<RecordBatch> = Vec::new();
+        for batch in batches {
+            if row_count == 0 {
+                break;
+            }
+            if first_row >= batch.num_rows() {
+                first_row -= batch.num_rows();
+                continue;
+            }
+            let rows_in_batch = row_count.min(batch.num_rows() - first_row);
+            slices.push(batch.slice(first_row, rows_in_batch));
+            first_row = 0;
+            row_count -= rows_in_batch;
         }
-        let schema = batches[0].schema();
+        if slices.len() == 1 {
+            return slices.swap_remove(0);
+        }
+        let schema = slices[0].schema();
         let columns = (0..schema.fields().len())
             .map(|column| {
-                let chunks: Vec<ArrayRef> = batches
+                let chunks: Vec<ArrayRef> = slices
                     .iter()
-                    .map(|batch| batch.column(column).clone())
+                    .map(|slice| slice.column(column).clone())
                     .collect();
                 concat_chunks(allocator, &chunks).expect("one read's batches share their types")
             })
@@ -346,7 +367,7 @@ pub(super) struct ReadInProgress {
     /// columns read so far and their row positions. Each decoded batch
     /// that has passing rows adds one entry.
     ///
-    /// When the read ends, the entries are joined into the row group's
+    /// When the read ends, the entries become the row group's
     /// `filter_columns_of_passing_rows`. A last read emits its rows
     /// instead, so it keeps this empty.
     pub(super) passing_rows: Vec<RecordBatch>,
