@@ -11,7 +11,7 @@ use super::entries::{EntryChunk, rows_if_kind, rows_in_chunk, rows_of_kind};
 use super::plan_values::{PlanValues, query_of};
 use super::read_rows::{is_read_row, types_of};
 use super::routed_rows::{have_all_wanted, table_of_kind};
-use super::scan_sales::scan_sales_on_dates;
+use super::select_wanted::{list_types_of, select_rows_of_kind};
 use super::scanned_rows::{has_rows_of, scanned_rows_are_read_rows};
 use super::send_entries::{
     SendEntries, are_chunks, send_entries_is_proved, sends_entries, wanted_rows_in,
@@ -467,37 +467,20 @@ pub fn send_rows_of_kind(
         assert(types_of(kind as int).len() >= 4);
     }
     let table_batches = scan_items_and_dates(dispatcher, item_table, date_table);
-    let (batches, bounds) = if kind < 3 {
-        let bounds = DateBounds {
-            first: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_most_all(year_dates))),
-            last: create_boundary_slot(Ghost(Type::Int32), Ghost(is_at_least_all(year_dates))),
-        };
-        assert(types_of(kind as int)[1] == Type::Int32);
-        assert(table.column_types()[0] == Type::Int32);
-        (scan_sales_on_dates(dispatcher, table, columns, &bounds, Ghost(year_dates)), Some(bounds))
-    } else {
-        (scan_table(dispatcher, table, columns), None)
-    };
-    proof {
-        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            batches.can_send(sent, is_finished) implies {
-            let arrived = rows_of_items(sent.flatten_alt(), rows_in());
-            &&& sent.len() == worker_count
-            &&& arrived.subset_of(rows)
-            &&& is_finished ==> arrived.filter(is_wanted(wanted, kind as int)) == rows.filter(
-                is_wanted(wanted, kind as int),
-            )
-        } by {
-            if is_finished {
-                wanted_rows_are_read(
-                    rows_of_items(sent.flatten_alt(), rows_in()),
-                    rows,
-                    wanted,
-                    kind as int,
-                );
-            }
-        }
-    }
+    let types = list_types_of(kind);
+    let batches = select_rows_of_kind(
+        dispatcher,
+        table,
+        columns,
+        &types,
+        item_table,
+        date_table,
+        values.copy(Ghost(constants)),
+        kind,
+        Ghost(constants),
+        Ghost(wanted),
+    );
+    let bounds = None::<DateBounds>;
     let ghost definitions = sending(wanted, kind as int, worker_count as nat);
     let ghost definitions_after = |items: Seq<RecordBatch>| definitions;
     let mut create = Vec::new();

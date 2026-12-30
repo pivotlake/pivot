@@ -50,7 +50,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.163 s | the same 100 rows in the same order; also for other households, years and cities (0.12 s to 0.19 s), and for a NULL city. With a limit of 60,000 the first run finds too few rows and the sales to all customers are read: 0.52 s, the same rows as the plan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.101 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 0.50 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.58 s) |
-| `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
+| `brands_selling_less` | q75 | 5.40 s | 1.21 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.23 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.11 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.072 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
 | `store_item_averages_by_state` | q27 | 0.33 s | 0.125 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
@@ -463,6 +463,16 @@ Notes:
   the day is now looked up only for a row that has an owner. The sender went from 15.7 to 8.9
   core-seconds of 60 (1.66 s to 1.37 s). The owners keep the direct table: by rank their
   take-in was slower. A bit in front of the direct table was no gain in the sender.
+- `brands_selling_less` reads the sales and the returns with the selective scan, starting from
+  empty caches 1.50 s to 1.21 s. Pivot's own scan puts each value of a column with NULLs in the
+  place of its row, for every row, and keeps more in the caches than they have room for, so a
+  call that follows another still fetched 2 to 3.5 GB; with the selective scan it fetches
+  nothing. The first call of all is slower (2.6 s to 3.0 s). One row in ten is kept, which is
+  many for that scan, so its files here differ from the kit's: the test of an item does not look
+  at eight rows at once first, because four times in ten there is no item among them and the
+  processor cannot guess when; the marks of a decimal column are written run by run; and where
+  the marks of a page are one long run, as those of the days and the tickets are, the place of a
+  value is counted from the start of the run.
 - `items_in_stock_sold_in_stores` and `items_in_stock_sold_by_catalog` join all sales of a
   channel only to know which of a few items in stock were ever sold, and group by the item's
   columns without a function. The function reads the items in stock with the selective scan
