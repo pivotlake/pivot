@@ -84,7 +84,7 @@ impl TextFormat {
     }
 }
 
-fn single_option_value(name: &str, values: &[String]) -> Result<String, String> {
+pub(super) fn single_option_value(name: &str, values: &[String]) -> Result<String, String> {
     match values {
         [value] => Ok(value.clone()),
         _ => Err(format!("COPY option \"{name}\" requires a single value")),
@@ -92,7 +92,7 @@ fn single_option_value(name: &str, values: &[String]) -> Result<String, String> 
 }
 
 /// Bytes of whole rows a chunk gathers before it is handed to a worker.
-const CHUNK_BYTES: usize = 1 << 20;
+pub(super) const CHUNK_BYTES: usize = 1 << 20;
 
 /// Whether the byte after `line` is escaped: an odd run of backslashes ends
 /// the line, and the last one escapes what follows.
@@ -101,7 +101,7 @@ fn escapes_next_byte(line: &[u8]) -> bool {
 }
 
 /// Whether a line (without its newline) is the end-of-data marker.
-fn is_end_marker(line: &[u8]) -> bool {
+pub(super) fn is_end_marker(line: &[u8]) -> bool {
     line == b"\\." || line == b"\\.\r"
 }
 

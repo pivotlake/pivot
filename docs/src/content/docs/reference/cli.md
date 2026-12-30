@@ -217,7 +217,7 @@ Shell commands start with a backslash and take no `;`.
 | `\h`, `\help` | Show the list of shell commands. |
 | `\timing` | Toggle printing the elapsed time after each statement. |
 | `\timing on \| off` | Turn statement timing on or off. `true`/`false` and `1`/`0` are also accepted. |
-| `\copy table [(columns)] FROM 'file' [WITH (FORMAT text \| arrow, DELIMITER 'c', NULL 'string')]` | Load a local text (psql `COPY`) or Arrow IPC file into a table. See [Loading a file](#loading-a-file). |
+| `\copy table [(columns)] FROM 'file' [WITH (FORMAT text \| csv \| arrow, ...)]` | Load a local text (psql `COPY`), CSV, or Arrow IPC file into a table. See [Loading a file](#loading-a-file). |
 
 ### Loading a file
 
@@ -229,7 +229,7 @@ place of `STDIN`:
 ```text
 pivot=> \copy events (id, region) FROM 'events.tsv'
 COPY 1000
-pivot=> \copy events (id, region) FROM 'events.csv' WITH (DELIMITER ',', NULL '')
+pivot=> \copy events (id, region) FROM 'events.csv' WITH (FORMAT csv, HEADER)
 COPY 1000
 pivot=> \copy events (id, region) FROM 'events.arrow' WITH (FORMAT arrow)
 COPY 1000
@@ -237,9 +237,10 @@ COPY 1000
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `FORMAT text \| arrow` | `text` | The file's format: PostgreSQL text rows or an Arrow IPC stream. |
-| `DELIMITER 'c'` | tab | Text only: the single one-byte character between fields. |
-| `NULL 'string'` | `\N` | Text only: the spelling of a NULL field. |
+| `FORMAT text \| csv \| arrow` | `text` | The file's format: PostgreSQL text rows, PostgreSQL CSV rows, or an Arrow IPC stream. |
+| `DELIMITER 'c'` | tab in text, comma in CSV | Text and CSV: the single one-byte character between fields. |
+| `NULL 'string'` | `\N` in text, an empty string in CSV | Text and CSV: the spelling of a NULL field. |
+| `HEADER`, `QUOTE 'c'`, `ESCAPE 'c'` | | CSV only: see [COPY](/docs/reference/statements/copy/#syntax). |
 
 The file name can be bare or
 single-quoted; quote it if it contains spaces. The shell prints the number of
