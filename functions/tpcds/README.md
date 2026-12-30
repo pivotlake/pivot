@@ -69,6 +69,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_returning_most_by_catalog` | q81 | 0.306 s | 0.143 s | the same 100 rows in the same order; also for another year and state (0.293 s → 0.125 s), and no rows for NULL arguments |
 | `customers_returning_most_on_web` | q30 | 0.184 s | 0.106 s | the same 100 rows in the same order; also for another year and state (0.184 s → 0.093 s), and no rows for NULL arguments |
 | `items_selling_alike_across_channels` | q58 | 0.189 s | 0.102 s | the same 4 rows in the same order; also for another date (100 rows, 0.107 s → 0.073 s), and no rows for a NULL date |
+| `item_revenue_shares_by_class` | q98 | 0.203 s | 0.120 s | the same 45,075 rows in the same order; also for other categories and dates (0.202 s → 0.121 s), and no rows for NULL arguments |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.
@@ -114,6 +115,11 @@ Notes:
   the id of the item, a text. `early_sums.rs` proves that the sums are the same, for any join on
   a key and any grouping by columns of the other input. The three channels share one list of the
   days and one of the items.
+- `item_revenue_shares_by_class` adds up the sales by the key of the item before the join, with
+  the lemma of `items_selling_alike_across_channels`; the plan groups every sale by four texts
+  and a price. The scan of the sales is given the items of the three categories and the days, and
+  `sums_of_sales.rs` proves that a sale of another item is in no row of the plan's join. The sum
+  of the class is pivot's own window (`class_sums.rs`).
 - `best_and_worst_items` reads the sales once. The query names the sales table four times and the
   items twice; the definition says that these are one table each (`tables[1] == tables[0]` and so
   on), so one scan of four columns gives the sums per item and the sum of the store's sales
