@@ -6,12 +6,14 @@
 //! of levels at a time; the positions in the dictionary are stored in runs too, and those
 //! between two rows that are read are left out one run at a time. A page that has the
 //! differences between its keys is different: a key is the sum of all differences before it, so
-//! the keys of the whole page are added up when its first row is read.
+//! all of them up to the last row that is read are added up, a part of the page at a time, and
+//! keys are only written out for a part that has a row that is read.
 //!
 //! A column that is stored in another way is left to the reader of the spec library:
 //! `read_keys_at_rows` returns `None` then.
 
 use super::page_column_rows::are_values_in_rows;
+use super::page_differences::{DifferenceCursor, read_numbers_at_places};
 use super::page_key_rows::a_page_has_the_value;
 use super::page_levels::{LevelCursor, LevelPlace, level_says, values_before};
 use sql_semantics::facts::differences::a_page_has_each_number;
@@ -32,7 +34,6 @@ use sql_semantics::pipeline::operator::create_error;
 use sql_semantics::pipeline::ring_memory::{
     SlabAllocator, SlabValues, create_slab_column, group_ring_memory,
 };
-use sql_semantics::scan::decoding::differences::read_numbers_from_differences;
 use sql_semantics::scan::decoding::joined_buffers::join_buffers;
 use sql_semantics::scan::decoding::packed_numbers::{MAX_WIDTH, read_packed_number};
 use sql_semantics::scan::decoding::page_parts::find_page_parts;
@@ -53,7 +54,7 @@ use sql_semantics::sql::value::Value;
 use arrow_array::ArrayRef;
 use bytes::Bytes;
 use dispatch::UnaryError;
-use dispatch::arrays::{BitmapBuilder, SlabColumn};
+use dispatch::arrays::BitmapBuilder;
 use parquet_engine::{DecodeRange, PageBytes, PhysicalType, StoredColumn, StoredPage};
 use planner::types::Type;
 use std::sync::Arc;
@@ -497,60 +498,6 @@ fn read_entries(
     }
 }
 
-/// Reads the 32 bits of the number at the place `start + value_of_row`, for each row for which
-/// `value_of_row` is not `u32::MAX`. Fails if there is no number at such a place.
-fn read_low_bits(numbers: &[u64], start: usize, value_of_row: &[u32], bits_of_row: &mut [u32]) -> (result:
-    Result<(), UnaryError>)
-    requires
-        value_of_row.len() == old(bits_of_row).len(),
-    ensures
-        final(bits_of_row).len() == value_of_row.len(),
-        result is Ok ==> {
-            &&& forall|k: int|
-                0 <= k < value_of_row.len() && #[trigger] value_of_row[k] != u32::MAX ==> start
-                    + value_of_row[k] < numbers.len()
-            &&& are_bits_of_rows(
-                value_of_row@,
-                final(bits_of_row)@,
-                |k: int| numbers[start + value_of_row[k]] as u32,
-            )
-        },
-{
-    let row_count = value_of_row.len();
-    let ghost stored = |k: int| numbers[start + value_of_row[k]] as u32;
-    let mut k: usize = 0;
-    while k < row_count
-        invariant
-            k <= row_count == value_of_row.len() == bits_of_row.len(),
-            stored == |k: int| numbers[start + value_of_row[k]] as u32,
-            forall|j: int|
-                0 <= j < k && #[trigger] value_of_row[j] != u32::MAX ==> start + value_of_row[j]
-                    < numbers.len(),
-            forall|j: int|
-                0 <= j < k && value_of_row[j] != u32::MAX ==> #[trigger] bits_of_row[j] == stored(j),
-        decreases row_count - k,
-    {
-        let ghost earlier = bits_of_row@;
-        if value_of_row[k] != u32::MAX {
-            let value = value_of_row[k] as usize;
-            if start >= numbers.len() || value >= numbers.len() - start {
-                return Err(create_error("a page has less values than rows"));
-            }
-            bits_of_row[k] = numbers[start + value] as u32;
-        }
-        proof {
-            assert forall|j: int| 0 <= j < k + 1 && value_of_row[j] != u32::MAX implies
-                #[trigger] bits_of_row[j] == stored(j) by {
-                if j < k {
-                    assert(bits_of_row[j] == earlier[j]);
-                }
-            }
-        }
-        k += 1;
-    }
-    Ok(())
-}
-
 /// Whether `values` are what rows have whose values are stored as `bits_of_row`, where they
 /// have one: no value for a row for which `value_of_row` is `u32::MAX`.
 spec fn are_values_of_bits(
@@ -882,8 +829,8 @@ proof fn a_row_has_its_number(
 enum SparseValues {
     /// As positions in a dictionary. The reader is at the position of the next key.
     Positions(RunReader),
-    /// As differences: these are the keys of the whole page.
-    Numbers(SlabColumn<u64>),
+    /// As differences. The cursor is where they were added up to.
+    Differences(DifferenceCursor),
 }
 
 /// A page of a column of which some rows are read. The next range often has rows after those
@@ -911,7 +858,7 @@ impl OpenSparsePage {
     spec fn encoding(&self) -> ValueEncoding {
         match self.values {
             SparseValues::Positions(_) => ValueEncoding::Dictionary(self.dictionary@),
-            SparseValues::Numbers(_) => ValueEncoding::DeltaBinaryPacked,
+            SparseValues::Differences(_) => ValueEncoding::DeltaBinaryPacked,
         }
     }
 
@@ -945,10 +892,9 @@ impl OpenSparsePage {
                     self.values_done as int,
                 )
             },
-            SparseValues::Numbers(numbers) => {
+            SparseValues::Differences(cursor) => {
                 &&& self.page.bytes() is DeltaBinaryPacked
-                &&& numbers_from_differences(value_bytes) matches Some((all, _)) && all
-                    == numbers.values()
+                &&& cursor.is_in(value_bytes)
             },
         }
     }
@@ -1036,9 +982,12 @@ impl OpenSparsePage {
                 }
                 SparseValues::Positions(RunReader::new(skip_bytes(parts.values, 1), width))
             },
-            _ => SparseValues::Numbers(
-                read_numbers_from_differences(allocator, parts.values, row_count)?.numbers,
-            ),
+            _ => {
+                let Some(cursor) = DifferenceCursor::open(parts.values)? else {
+                    return Ok(None);
+                };
+                SparseValues::Differences(cursor)
+            },
         };
         Ok(
             Some(
@@ -1182,10 +1131,10 @@ impl OpenSparsePage {
                     }
                 }
             },
-            SparseValues::Numbers(numbers) => {
-                let all = numbers.as_slice();
-                read_low_bits(all, start, value_of_row, bits_of_row)?;
+            SparseValues::Differences(cursor) => {
+                read_numbers_at_places(cursor, parts.values, start, value_of_row, bits_of_row)?;
                 proof {
+                    let all = numbers_from_differences(parts.values@)->Some_0.0;
                     assert forall|k: int| 0 <= k < positions.len() implies #[trigger] before.value(
                         base + (positions[k] - first),
                         column_type@,
@@ -1202,7 +1151,7 @@ impl OpenSparsePage {
                             page_bytes,
                             max_level,
                             (base + (positions[k] - first)) as nat,
-                            all@,
+                            all,
                             done,
                             value_of_row[k],
                             column_type@,
@@ -1432,7 +1381,7 @@ fn read_bits_of_open_page(
     };
     let has_positions = match &open.values {
         SparseValues::Positions(_) => true,
-        SparseValues::Numbers(_) => false,
+        SparseValues::Differences(_) => false,
     };
     if has_positions {
         let Some(dictionary) = &kept.dictionary else {

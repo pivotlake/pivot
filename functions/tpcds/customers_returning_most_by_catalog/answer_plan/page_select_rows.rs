@@ -359,12 +359,111 @@ impl KeyFlags {
         }
         None
     }
+
+    /// The first flag at `start` or after it that is set, among those of the first `most_words`
+    /// words.
+    pub fn find_next(&self, start: usize, most_words: usize) -> (next: Option<usize>)
+        requires
+            most_words <= MOST_WORDS_WITH_KEYS,
+        ensures
+            match next {
+                Some(place) => {
+                    &&& start <= place < self@.len()
+                    &&& place < most_words * 64
+                    &&& self@[place as int]
+                    &&& forall|other: int| start <= other < place ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int|
+                    start <= other < self@.len() && other < most_words * 64 ==> !#[trigger] self@[other],
+            },
+    {
+        let word_count = if self.words.len() < most_words {
+            self.words.len()
+        } else {
+            most_words
+        };
+        let mut place = start;
+        while place / 64 < word_count
+            invariant
+                start <= place,
+                word_count <= most_words <= MOST_WORDS_WITH_KEYS,
+                word_count <= self.words.len(),
+                word_count == self.words.len() || word_count == most_words,
+                forall|other: int|
+                    start <= other < place && other < word_count * 64 ==> !#[trigger] self@[other],
+            decreases word_count * 64 - place,
+        {
+            let index = place / 64;
+            if place % 64 == 0 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place <= other < place + 64 implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                place += 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                place += 1;
+            }
+        }
+        None
+    }
+
+    /// The last flag at `start` or before it that is set.
+    pub fn find_previous(&self, start: usize) -> (previous: Option<usize>)
+        requires
+            start < self@.len(),
+        ensures
+            match previous {
+                Some(place) => {
+                    &&& place <= start
+                    &&& self@[place as int]
+                    &&& forall|other: int| place < other <= start ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int| 0 <= other <= start ==> !#[trigger] self@[other],
+            },
+    {
+        let mut place = start;
+        loop
+            invariant
+                place <= start < self@.len(),
+                forall|other: int| place < other <= start ==> !#[trigger] self@[other],
+            decreases place,
+        {
+            let index = place / 64;
+            if place % 64 == 63 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place - 63 <= other <= place implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                if place < 64 {
+                    return None;
+                }
+                place -= 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                if place == 0 {
+                    return None;
+                }
+                place -= 1;
+            }
+        }
+    }
 }
 
 /// A set of keys: those from `first_key` on whose flag is set.
 pub struct AllowedKeys {
     pub first_key: i32,
     pub flags: KeyFlags,
+    /// One flag for each word of `flags`, set where that word has a flag that is set. These are
+    /// 64 times fewer, so they stay in the memory next to the processor where the flags do
+    /// not, and a set of few keys that are far from each other has few such words.
+    pub words_with_keys: KeyFlags,
 }
 
 impl AllowedKeys {
@@ -373,9 +472,69 @@ impl AllowedKeys {
         &&& self.flags@[key - self.first_key]
     }
 
+    /// Whether every word of the flags that has a flag set is marked in `words_with_keys`.
+    pub open spec fn marks_words_with_keys(&self) -> bool {
+        forall|word: int|
+            0 <= word < self.flags.words.len() && (#[trigger] self.flags.words[word]) != 0 ==> word
+                < self.words_with_keys@.len() && self.words_with_keys@[word]
+    }
+
     /// Whether these are `keys`, as far as 32 bits can tell.
     pub open spec fn are_keys(&self, keys: KeySet) -> bool {
-        forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
+        &&& self.marks_words_with_keys()
+        &&& forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
+    }
+
+    /// The set of the keys from `first_key` on whose flag is set in `flags`.
+    pub fn create(first_key: i32, flags: KeyFlags) -> (allowed: Self)
+        ensures
+            allowed.first_key == first_key,
+            allowed.flags == flags,
+            allowed.marks_words_with_keys(),
+    {
+        let word_count = flags.words.len();
+        let mut words_with_keys = KeyFlags::create(word_count);
+        for word in 0..word_count
+            invariant
+                word_count == flags.words.len(),
+                words_with_keys@.len() >= word_count,
+                forall|earlier: int|
+                    0 <= earlier < word && (#[trigger] flags.words[earlier]) != 0
+                        ==> words_with_keys@[earlier],
+        {
+            if flags.words[word] != 0 {
+                words_with_keys.set(word);
+            }
+        }
+        AllowedKeys { first_key, flags, words_with_keys }
+    }
+
+    /// The same as `has_key`, for a set whose flags do not stay in the memory next to the
+    /// processor: the flag of a key is only looked up if its word has a key at all.
+    #[inline(always)]
+    pub fn has_far_key(&self, key: i32) -> (has: bool)
+        requires
+            self.marks_words_with_keys(),
+        ensures
+            has == self.has(key as int),
+    {
+        let offset = key as i64 - self.first_key as i64;
+        if offset < 0 {
+            return false;
+        }
+        let place = offset as usize;
+        let word = place / 64;
+        if !self.words_with_keys.has(word) {
+            proof {
+                if word < self.flags.words.len() {
+                    assert(self.flags.words[word as int] == 0);
+                    zero_has_no_bit(place as int % 64);
+                    assert(!self.flags@[place as int]);
+                }
+            }
+            return false;
+        }
+        self.flags.has(place)
     }
 
     #[inline(always)]
@@ -648,7 +807,7 @@ fn find_allowed_rows(
             {
                 end += 1;
             }
-            if filter.has_key(key) {
+            if filter.has_far_key(key) {
                 while i < end
                     invariant
                         i <= end <= count == column@.len() == values.values().len() == rows@.len(),
@@ -1017,11 +1176,17 @@ impl SelectorState {
     }
 }
 
+/// A column is read with the reader of whole pages when at least one row in so many of a range
+/// is read. Reading a page at single rows costs about four times as much for a row as decoding
+/// it with all the others.
+pub const DENSE_SHARE: usize = 4;
+
 /// Reads the values that `column` of `range` has in the rows at `positions`: positions in the
 /// row group, which ascend and are among the `count` rows of the range from `first` on. A
 /// column of 32-bit whole numbers or of short decimals is read from its pages as they are
-/// stored, where they are stored in a way that is read so; any other one with the reader that
-/// keeps `kept`.
+/// stored, where they are stored in a way that is read so and fewer than one row in
+/// `DENSE_SHARE` is read; any other one with the reader that keeps `kept`, which decodes whole
+/// pages.
 fn read_values_at_rows(
     memory: &mut DecoderMemory,
     kept: &mut KeptColumn,
@@ -1056,7 +1221,7 @@ fn read_values_at_rows(
 {
     let at = RowsToRead::At(positions);
     assert(at.are_in_order());
-    let from_pages = if can_read_at_rows(column_type) {
+    let from_pages = if can_read_at_rows(column_type) && positions.len() < count / DENSE_SHARE {
         read_keys_at_rows(
             kept_keys,
             &mut memory.batches,
@@ -1525,7 +1690,8 @@ fn select_rows_of_range(
 /// next range of the same row group.
 pub struct RowSelector {
     filter_columns: Vec<usize>,
-    filters: Vec<AllowedKeys>,
+    /// The flags of the keys of each filter. All workers can hold the same ones.
+    filters: Arc<Vec<AllowedKeys>>,
     sent_columns: Vec<usize>,
     /// For each column that is sent, the filter of the same column, if there is one: its keys
     /// are sent as they were read for the filter.
@@ -1568,7 +1734,7 @@ impl RowSelector {
 
     /// Only a worker can create one, because it gets memory of the worker's ring.
     pub fn create(
-        filters: Vec<AllowedKeys>,
+        filters: Arc<Vec<AllowedKeys>>,
         filter_columns: Vec<usize>,
         sent_columns: Vec<usize>,
         column_types: Vec<Type>,
@@ -1723,7 +1889,7 @@ impl SelectRows {
             operator.history() == Seq::<Taken<DecodeRange, RecordBatch>>::empty(),
     {
         let selector = RowSelector::create(
-            filters,
+            Arc::new(filters),
             filter_columns,
             sent_columns,
             column_types,

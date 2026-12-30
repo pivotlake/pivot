@@ -66,7 +66,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 | `states_buying_costly_items` | q06 | 0.235 s | 0.077 s | the same 52 rows in the same order; also for another month (0.225 s → 0.075 s) and another year (0.57 s → 0.16 s), and no rows for a NULL argument or a month that no year has |
 | `category_item_sales_across_channels` | q60 | 0.143 s | 0.075 s | the same 100 rows in the same order; also for another category, month and time zone (0.156 s → 0.076 s), and no rows for a NULL category |
-| `customers_returning_most_by_catalog` | q81 | 0.306 s | 0.197 s | the same 100 rows in the same order; also for another year and state (0.293 s → 0.171 s), and no rows for NULL arguments |
+| `customers_returning_most_by_catalog` | q81 | 0.306 s | 0.143 s | the same 100 rows in the same order; also for another year and state (0.293 s → 0.125 s), and no rows for NULL arguments |
 
 Functions for a part of a query. They are building blocks only: using one means rewriting the
 query's text to call it, which is not allowed for a result. The timings show what the part costs.

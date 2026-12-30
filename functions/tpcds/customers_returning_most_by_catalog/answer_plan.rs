@@ -15,6 +15,8 @@ mod chain_lists;
 mod customer_lists;
 mod kit_bound;
 mod kit_compute;
+mod kit_conditions;
+mod kit_distinct_keys;
 mod kit_expression;
 mod kit_fail;
 mod kit_filter;
@@ -35,8 +37,10 @@ mod kit_scan;
 mod kit_share;
 mod kit_value;
 mod page_column_rows;
+mod page_differences;
 mod page_key_chains;
 mod page_key_rows;
+mod page_key_tables;
 mod page_level_counts;
 mod page_levels;
 mod page_prune_row_groups;
@@ -64,6 +68,10 @@ use self::averaged_totals::{
     are_states, is_state, is_state_after, totals_of_states_are_those_of_the_sums,
 };
 use self::kit_compute::compute_rows;
+use self::kit_distinct_keys::{
+    has_each_key_once, join_with_distinct_keys_reads_the_rows, rows_with_a_key,
+    scanned_numbers_are_numbers,
+};
 use self::kit_expression::{
     ExecExpression, arithmetic, cast, column, compare, constant, expression_views, is_null, not,
     read_constant,
@@ -76,7 +84,7 @@ use self::kit_join::{equal_columns, join_on_equal_columns, joined_columns};
 use self::kit_join_kinds::left_join_on_equal_columns;
 use self::kit_join_sides::join_keeping_first;
 use self::kit_joined_keys::{
-    first_of_pair_has_a_key, projected_row_has_all_columns, second_of_pair_has_a_key,
+    has_equal_columns, first_of_pair_has_a_key, projected_row_has_all_columns, second_of_pair_has_a_key,
 };
 use self::kit_lost_rows::{
     has_all_but, join_misses_no_row, join_with_lost_misses_no_row, sends_all_but,
@@ -89,7 +97,9 @@ use self::kit_scan::scan_rows;
 use self::kit_share::{run_with_source, share_rows};
 use self::kit_value::{read_count_constant, read_int32_constant};
 use self::page_key_chains::is_equal_to_a_key;
-use self::page_select_for_plan::{has_key_of_no_row, select_rows_with_keys};
+use self::page_select_for_plan::{
+    has_key_of_no_row, rows_with_keys, select_rows_with_distinct_keys, select_rows_with_keys,
+};
 use self::plan_parts::{
     address_and_customer, addresses_in_state, all_customers, all_returns, answers_of_parts,
     averaged_states, by_all_columns, columns_of_address, columns_of_answer, columns_of_customer,
@@ -126,14 +136,15 @@ use parquet_engine::ParquetTable;
 use planner::types::Type;
 use sql_semantics::pipeline::batch::{Batch, pick_columns};
 use sql_semantics::pipeline::chain::{BoxedChain, Chain, worker_count};
-use sql_semantics::query::{is_an_answer, rows_of_tables, table_rows};
+use sql_semantics::pipeline::column_value::is_null_or;
+use sql_semantics::query::{is_an_answer, rows_of_tables, rows_of_workers, table_rows};
 use sql_semantics::scan::parquet_table::Table;
 use sql_semantics::sql::aggregate::{AggregateFunction, aggregate};
 use sql_semantics::sql::expression::{CompareType, Expression};
 use sql_semantics::sql::function::PivotFunction;
 use sql_semantics::sql::join::{left_join, product};
 use sql_semantics::sql::number::ArithmeticOperator;
-use sql_semantics::sql::operator::{distinct, filter, passes_all, project, read_columns};
+use sql_semantics::sql::operator::{distinct, evaluate_each, filter, passes_all, project, read_columns};
 use sql_semantics::sql::order::{limit, project_in_order, sort};
 use sql_semantics::sql::value::{Row, Rows, Value};
 use std::sync::Arc;
@@ -583,37 +594,76 @@ fn find_addresses_in_state(
     Ok(keep_rows(all_addresses, conditions, &types))
 }
 
-/// Whether the scan of the returns leaves a return out: its day is the key of no day of the
-/// year.
-spec fn is_return_left_out(tables: Seq<Rows>, constants: Row) -> spec_fn(Row) -> bool {
-    has_key_of_no_row(seq![days_of_year(tables, constants)], seq![0usize], seq![0usize])
-}
-
 /// Whether the scan of the customers leaves a customer out: the address is the key of no
 /// address in the state.
 spec fn is_customer_left_out(tables: Seq<Rows>, constants: Row) -> spec_fn(Row) -> bool {
     has_key_of_no_row(seq![addresses_in_state(tables, constants)], seq![0usize], seq![0usize])
 }
 
-/// The returns that have the key of a day of the year. The returns are stored by their day, so
-/// the row groups without a day of the year are left out as a whole.
-fn scan_returns_on_days(
+/// The address, the customer and the amount of a return, and its own day.
+spec fn return_and_its_day() -> Seq<Expression> {
+    seq![
+        Expression::Column(1),
+        Expression::Column(2),
+        Expression::Column(3),
+        Expression::Column(0),
+    ]
+}
+
+/// If each day is there once, the plan's join of the returns with the days has the returns on
+/// one of them, each once.
+proof fn returns_with_a_day_are_joined(all_rows: Rows, days: Rows)
+    requires
+        has_each_key_once(days, 0),
+        forall|row: Row| #[trigger]
+            all_rows.count(row) > 0 ==> row.len() == 4 && is_null_or::<i32>(row, 0),
+    ensures
+        project(filter(product(all_rows, days), is_day_of_return()), return_after_day())
+            == project(rows_with_a_key(all_rows, 0, days, 0), return_and_its_day()),
+{
+    assert(is_day_of_return() =~= seq![has_equal_columns(0, 4, 0)]);
+    assert forall|row: Row, day: Row|
+        #![trigger all_rows.count(row), days.count(day)]
+        all_rows.count(row) > 0 && days.count(day) > 0 && day[0] == row[0] implies evaluate_each(
+        return_after_day(),
+        row + day,
+    ) == evaluate_each(return_and_its_day(), row) by {
+        assert(is_null_or::<i32>(day, 0));
+        assert(evaluate_each(return_after_day(), row + day) =~= evaluate_each(
+            return_and_its_day(),
+            row,
+        ));
+    }
+    join_with_distinct_keys_reads_the_rows(
+        all_rows,
+        days,
+        (0, 0),
+        4,
+        is_day_of_return(),
+        return_after_day(),
+        return_and_its_day(),
+    );
+}
+
+/// The returns on a day of the year. The returns are stored by their day, so the row groups
+/// without a day of the year are left out as a whole. The scan also checks that each day is
+/// there once, so the plan's join with the days would change nothing.
+fn find_returns_of_year(
     dispatcher: &DataFlowDispatcher,
     tables: &[Arc<ParquetTable>],
     days: RecordBatchOperatorSpec,
     Ghost(given): Ghost<Row>,
-) -> (some_returns: RecordBatchOperatorSpec)
+) -> (returned: RecordBatchOperatorSpec)
     requires
         are_tables_of_plan(tables@),
         days.worker_count() == worker_count(*dispatcher),
         sends_exactly(days, days_of_year(rows_of_tables(tables@), given), seq![Type::Int32]),
     ensures
-        some_returns.worker_count() == worker_count(*dispatcher),
-        sends_all_but(
-            some_returns,
-            all_returns(rows_of_tables(tables@)),
-            is_return_left_out(rows_of_tables(tables@), given),
-            types_of_returns(),
+        returned.worker_count() == worker_count(*dispatcher),
+        sends_exactly(
+            returned,
+            returns_of_year(rows_of_tables(tables@), given),
+            return_types(),
         ),
 {
     let ghost all_tables = rows_of_tables(tables@);
@@ -643,7 +693,10 @@ fn scan_returns_on_days(
         assert(key_columns@ =~= seq![0usize]);
         assert(filter_columns@ =~= seq![0usize]);
     }
-    select_rows_with_keys(
+    let distinct_keys = vec![true];
+    let ghost table_types = tables[1].column_types();
+    let ghost read = columns@;
+    let on_days = select_rows_with_distinct_keys(
         dispatcher,
         &tables[1],
         columns,
@@ -651,9 +704,53 @@ fn scan_returns_on_days(
         chains_with_keys,
         key_columns,
         filter_columns,
+        distinct_keys,
         Ghost(key_rows),
         Ghost(key_types),
-    )
+    );
+    let columns = vec![1, 2, 3, 0];
+    proof {
+        assert(read_columns(columns@) =~= return_and_its_day());
+        assert(pick_columns(types@, columns@) =~= return_types());
+    }
+    let returned = pick_columns_of(on_days, columns, Ghost(types@));
+    proof {
+        let day_rows = days_of_year(all_tables, given);
+        let all = all_returns(all_tables);
+        let kept = rows_with_keys(all, key_rows, seq![0usize], seq![0usize]);
+        assert(sends_exactly(returned, project(kept, return_and_its_day()), return_types()));
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            returned.can_send(sent, true) implies rows_of_workers(sent) == returns_of_year(
+            all_tables,
+            given,
+        ) by {
+            let scanned = choose|scanned: Seq<Seq<RecordBatch>>| #[trigger]
+                on_days.can_send(scanned, true);
+            assert(on_days.can_send(scanned, true));
+            assert(has_each_key_once(key_rows[0], 0));
+            assert forall|row: Row| #[trigger] all.count(row) > 0 implies row.len() == 4
+                && is_null_or::<i32>(row, 0) by {
+                scanned_numbers_are_numbers(&*tables[1], read, row);
+                assert(table_types[read[0] as int] == Type::Int32);
+            }
+            returns_with_a_day_are_joined(all, day_rows);
+            assert(kept =~= rows_with_a_key(all, 0, day_rows, 0)) by {
+                assert forall|row: Row| kept.count(row) == rows_with_a_key(
+                    all,
+                    0,
+                    day_rows,
+                    0,
+                ).count(row) by {
+                    let is_left_out = has_key_of_no_row(key_rows, seq![0usize], seq![0usize]);
+                    if !is_equal_to_a_key(row[0], day_rows, 0) {
+                        assert(!is_equal_to_a_key(row[0], key_rows[0], 0));
+                        assert(is_left_out(row));
+                    }
+                }
+            }
+        }
+    }
+    returned
 }
 
 /// The customers who have the key of an address in the state as their address.
@@ -713,46 +810,6 @@ fn scan_customers_at(
         Ghost(key_rows),
         Ghost(key_types),
     )
-}
-
-/// A return that the scan leaves out is joined with no day of the year.
-proof fn a_return_left_out_is_on_no_day(
-    tables: Seq<Rows>,
-    constants: Row,
-    some_return: Row,
-    day: Row,
-)
-    requires
-        all_returns(tables).count(some_return) > 0,
-        is_return_left_out(tables, constants)(some_return),
-        days_of_year(tables, constants).count(day) > 0,
-    ensures
-        !passes_all(is_day_of_return(), some_return + day),
-{
-    if passes_all(is_day_of_return(), some_return + day) {
-        let key_rows = seq![days_of_year(tables, constants)];
-        projected_row_has_all_columns(tables[1], columns_of_return(), some_return);
-        projected_row_has_all_columns(
-            filter(project(tables[2], key_and_year()), is_in_year(constants)),
-            only_first(),
-            day,
-        );
-        first_of_pair_has_a_key(
-            some_return,
-            day,
-            is_day_of_return(),
-            0,
-            0,
-            days_of_year(tables, constants),
-        );
-        let f = choose|f: int|
-            0 <= f < key_rows.len() && !is_equal_to_a_key(
-                some_return[seq![0usize][f] as int],
-                #[trigger] key_rows[f],
-                seq![0usize][f] as int,
-            );
-        assert(f == 0);
-    }
 }
 
 /// A customer whom the scan leaves out is joined with no address in the state.
@@ -880,15 +937,13 @@ spec fn sent_sums(tables: Seq<Rows>, constants: Row, worker_count: int) -> Rows 
 fn sum_returns_of_year(
     dispatcher: &DataFlowDispatcher,
     tables: &[Arc<ParquetTable>],
-    (day_keys, days): (RecordBatchOperatorSpec, RecordBatchOperatorSpec),
+    days: RecordBatchOperatorSpec,
     in_state: RecordBatchOperatorSpec,
     Ghost(given): Ghost<Row>,
 ) -> (sums: RecordBatchOperatorSpec)
     requires
         are_tables_of_plan(tables@),
-        day_keys.worker_count() == worker_count(*dispatcher),
         days.worker_count() == worker_count(*dispatcher),
-        sends_exactly(day_keys, days_of_year(rows_of_tables(tables@), given), seq![Type::Int32]),
         sends_exactly(days, days_of_year(rows_of_tables(tables@), given), seq![Type::Int32]),
         in_state.worker_count() == worker_count(*dispatcher),
         sends_exactly(
@@ -906,62 +961,8 @@ fn sum_returns_of_year(
         ),
 {
     let ghost all_tables = rows_of_tables(tables@);
-    let ghost day_rows = days_of_year(all_tables, given);
-    let key_type = vec![Type::Int32];
-    assert(key_type@ =~= seq![Type::Int32]);
-
-    // The returns of the year.
-    let some_returns = scan_returns_on_days(dispatcher, tables, day_keys, Ghost(given));
-    let scanned_types = vec![
-        Type::Int32,
-        Type::Int32,
-        Type::Int32,
-        Type::Decimal { precision: 7, scale: 2 },
-    ];
-    assert(scanned_types@ =~= types_of_returns());
-    let ghost return_rows = all_returns(all_tables);
-    let ghost is_return_left_out = is_return_left_out(all_tables, given);
-    assert(sends_all_but(some_returns, return_rows, is_return_left_out, scanned_types@));
-    let (keys, keys_of_days) = (vec![0], vec![0]);
-    let (kept, kept_of_days) = (vec![1, 2, 3], vec![0]);
-    let returned_types = vec![
-        Type::Int32,
-        Type::Int32,
-        Type::Decimal { precision: 7, scale: 2 },
-        Type::Int32,
-    ];
-    proof {
-        assert(equal_columns(keys@, 4, keys_of_days@) =~= is_day_of_return());
-        assert(joined_columns(kept@, 4, kept_of_days@) =~= return_after_day());
-        assert(pick_columns(scanned_types@, kept@) + pick_columns(key_type@, kept_of_days@)
-            =~= returned_types@);
-    }
-    let returned = join_on_equal_columns(
-        some_returns,
-        days,
-        (&scanned_types, &key_type),
-        (keys, keys_of_days),
-        (kept, kept_of_days),
-    );
+    let returned = find_returns_of_year(dispatcher, tables, days, Ghost(given));
     let ghost returned_rows = returns_of_year(all_tables, given);
-    proof {
-        assert forall|some_return: Row, day: Row|
-            #![trigger return_rows.count(some_return), day_rows.count(day)]
-            return_rows.count(some_return) > 0 && is_return_left_out(some_return) && day_rows.count(
-                day,
-            ) > 0 implies !passes_all(is_day_of_return(), some_return + day) by {
-            a_return_left_out_is_on_no_day(all_tables, given, some_return, day);
-        }
-        join_misses_no_row(
-            returned,
-            (some_returns, return_rows, is_return_left_out, scanned_types@),
-            (days, day_rows, key_type@),
-            is_day_of_return(),
-            return_after_day(),
-            returned_types@,
-        );
-    }
-    assert(sends_exactly(returned, returned_rows, returned_types@));
 
     // The addresses with their states, and the keys of the customers whose sums are wanted.
     let columns = vec![0, 8];
@@ -977,7 +978,6 @@ fn sum_returns_of_year(
     proof {
         assert(read_columns(columns@) =~= only_key_of_customer());
         assert(pick_columns(types_of_customers_in_state(), columns@) =~= seq![Type::Int32]);
-        assert(returned_types@ =~= return_types());
         sums_of_year_are_sums(all_tables, given);
         addresses_have_keys(&*tables[0], all_tables);
         assert(address_state_types@ =~= address_types());
@@ -1498,18 +1498,7 @@ pub fn answer_plan(
     let row_count = read_count_constant(constants, 3);
     let offset = read_count_constant(constants, 4);
 
-    // The days of the year. They are read once and have two readers: the scan of the returns,
-    // and its join.
-    let ghost day_rows = days_of_year(all_tables, given);
-    let all_days = find_days_of_year(dispatcher, constants, tables);
-    let (mut day_readers, shared_days) = share_rows(all_days, 2);
-    let ghost both_day_readers = day_readers@;
-    let day_keys = day_readers.pop().unwrap();
-    let days = day_readers.pop().unwrap();
-    assert(day_keys == both_day_readers[1] && days == both_day_readers[0]);
-    assert(sends_exactly(days, day_rows, seq![Type::Int32]));
-    assert(sends_exactly(day_keys, day_rows, seq![Type::Int32]));
-
+    let days = find_days_of_year(dispatcher, constants, tables);
     // The addresses in the state. They have two readers: the scan of the customers, and its
     // join.
     let all_addresses = match find_addresses_in_state(dispatcher, constants, tables) {
@@ -1546,7 +1535,7 @@ pub fn answer_plan(
 
     // The sums of these customers in the year and the totals of the states, which come out of
     // the same step.
-    let all_sent = sum_returns_of_year(dispatcher, tables, (day_keys, days), wanted, Ghost(given));
+    let all_sent = sum_returns_of_year(dispatcher, tables, days, wanted, Ghost(given));
     let ghost sum_rows = sums_of_year(all_tables, given);
     let ghost sent_rows = sent_sums(all_tables, given, worker_count(*dispatcher) as int);
     let (mut sent_readers, shared_sent) = share_rows(all_sent, 2);
@@ -1607,12 +1596,11 @@ pub fn answer_plan(
     let in_order = sort_customers(unordered, row_count, offset, Ghost(unordered_rows));
     let ghost answers = answers_of_parts(all_tables, given);
     assert(sends_in_order(in_order, answers, types_of_answer()));
-    // The whole plan runs with the five sources that its readers take their rows from.
+    // The whole plan runs with the four sources that its readers take their rows from.
     let with_shared_customers = run_with_source(shared_of_customers, in_order);
     let with_sent = run_with_source(shared_sent, with_shared_customers);
     let with_customers = run_with_source(shared_in_state, with_sent);
-    let with_addresses = run_with_source(shared_addresses, with_customers);
-    let whole = run_with_source(shared_days, with_addresses);
+    let whole = run_with_source(shared_addresses, with_customers);
     return_in_order(whole, Ghost(answers), Ghost(types_of_answer()))
 }
 
