@@ -225,6 +225,68 @@ impl<V: ByteViewType> PlainPageDecoder<V> {
 
     /// Skip values within the current buffer. Returns the number of values
     /// fully skipped and an optional error if a value straddled the boundary.
+    /// Walks the values of the current buffer from row `next_row` on, and
+    /// appends the view of each one that is in `selected_rows`, until the
+    /// last of those or the buffer's end. `selected_rows` and `next_row` are
+    /// left at what remains. An error is the value at `next_row`, which
+    /// continues in the next buffer (see
+    /// [`read_from_current_buffer`](Self::read_from_current_buffer)).
+    fn read_selected_from_current_buffer(
+        &mut self,
+        output: &mut ViewBuilder<V>,
+        selected_rows: &mut &[u32],
+        next_row: &mut u32,
+    ) -> Result<(), Error> {
+        let bytes = &self.data[self.position.buffer_index];
+        let mut block_id: Option<u32> = None;
+
+        let buf: &[u8] = bytes.as_ref();
+        let end = buf.len();
+        let mut offset = self.position.offset;
+        let mut unread_rows: &[u32] = selected_rows;
+        let mut row = *next_row;
+        let mut walked = Ok(());
+
+        while offset < end
+            && let Some(&selected_row) = unread_rows.first()
+        {
+            if offset + 4 > end {
+                walked = Err(Error::Len);
+                break;
+            }
+            if offset + WALK_PREFETCH_BYTES < end {
+                prefetch_line(unsafe { buf.as_ptr().add(offset + WALK_PREFETCH_BYTES) });
+            }
+            let len = unsafe { read_u32_le_at(buf, offset) };
+            let start = offset + 4;
+            let stop = start + len as usize;
+            if stop > end {
+                offset = start;
+                walked = Err(Error::ReadStr(len));
+                break;
+            }
+            if row == selected_row {
+                let view = if len as usize > MAX_INLINE_STRING_VIEW {
+                    let block = *block_id.get_or_insert_with(|| {
+                        output.append_block(self.buffers[self.position.buffer_index].clone())
+                    });
+                    unsafe { long_view_at(buf, start, len, block) }
+                } else {
+                    unsafe { inline_view_at(buf, start, len) }
+                };
+                unsafe { output.append_raw_view_unchecked(&view) };
+                unread_rows = &unread_rows[1..];
+            }
+            offset = stop;
+            row += 1;
+        }
+        self.position.offset = offset;
+        *selected_rows = unread_rows;
+        *next_row = row;
+
+        walked
+    }
+
     fn skip_within_buffer(&mut self, size: usize) -> (usize, Option<Error>) {
         let bytes = &self.data[self.position.buffer_index];
 
@@ -289,6 +351,40 @@ impl<V: ByteViewType> DecodePlain for PlainPageDecoder<V> {
                     self.append_view_across_boundaries(builder, len).unwrap();
                 }
             }
+        }
+    }
+
+    /// A string is skipped by reading its length, so the selected strings
+    /// are picked up in one walk over the page.
+    fn read_selected(
+        &mut self,
+        builder: &mut Self::Builder,
+        mut selected_rows: &[u32],
+        mut next_row: u32,
+    ) {
+        while !selected_rows.is_empty() {
+            if self.position.offset >= self.data[self.position.buffer_index].len() {
+                self.position.buffer_index += 1;
+                self.position.offset = 0;
+            }
+
+            let walked =
+                self.read_selected_from_current_buffer(builder, &mut selected_rows, &mut next_row);
+            // The value at `next_row` continues in the next buffer.
+            let len = match walked {
+                Ok(()) => continue,
+                Err(Error::ReadStr(len)) => len,
+                Err(Error::Len) => {
+                    MultiBufferReader::new(&self.data, &mut self.position).read_u32_le()
+                }
+            };
+            if selected_rows[0] == next_row {
+                self.append_view_across_boundaries(builder, len).unwrap();
+                selected_rows = &selected_rows[1..];
+            } else {
+                MultiBufferReader::new(&self.data, &mut self.position).skip(len as usize);
+            }
+            next_row += 1;
         }
     }
 
@@ -532,6 +628,44 @@ mod tests {
         dec.read(&mut out, 3);
 
         assert_eq!(extract(out), vec!["x", "y", "hello"]);
+    }
+
+    /// The selected strings of one buffer, then a read that goes on from
+    /// the string after the last of them.
+    #[test]
+    fn selected_rows_are_read_in_one_walk() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let long = "a value longer than twelve bytes";
+        let data = make_data(vec![encode_plain(&["s0", long, "s2", "s3", "s4", "s5"])]);
+        let mut dec = PlainPageDecoder::new(data, ReaderPosition::default());
+        let mut out = ViewBuilder::with_capacity(&mut allocator, 4);
+
+        dec.read_selected(&mut out, &[101, 102, 104], 100);
+        dec.read(&mut out, 1);
+
+        assert_eq!(extract(out), vec![long, "s2", "s4", "s5"]);
+    }
+
+    /// The second string's length is split between two buffers and it is
+    /// not selected. The fourth string's bytes are split between two
+    /// buffers and it is selected.
+    #[test]
+    fn selected_rows_are_read_across_buffers() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let all = encode_plain(&["ab", "cd", "v1", "v2", "v3"]);
+        let data = make_data(vec![
+            all[..8].to_vec(),
+            all[8..23].to_vec(),
+            all[23..].to_vec(),
+        ]);
+        let mut dec = PlainPageDecoder::new(data, ReaderPosition::default());
+        let mut out = ViewBuilder::with_capacity(&mut allocator, 3);
+
+        dec.read_selected(&mut out, &[0, 3, 4], 0);
+
+        assert_eq!(extract(out), vec!["ab", "v2", "v3"]);
     }
 
     fn data_buffer_count(builder: ViewBuilder<StringViewType>) -> usize {

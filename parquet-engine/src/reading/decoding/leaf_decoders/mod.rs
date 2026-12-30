@@ -216,6 +216,33 @@ pub trait DecodePlain {
 
     /// Advances past `size` values without decoding them.
     fn skip(&mut self, size: usize);
+
+    /// Decodes the values of `selected_rows` and steps over the values
+    /// between them, leaving the decoder just past the last one. The rows are
+    /// ascending positions in the numbering in which the decoder's next value
+    /// is row `next_row`.
+    ///
+    /// As provided, each stretch of consecutive rows is one skip and one
+    /// read. A decoder that has to walk its values to skip them reads the
+    /// selected ones during that walk instead.
+    fn read_selected(
+        &mut self,
+        builder: &mut Self::Builder,
+        mut selected_rows: &[u32],
+        mut next_row: u32,
+    ) {
+        while let Some(&first_row) = selected_rows.first() {
+            let consecutive_rows = selected_rows
+                .iter()
+                .zip(first_row..)
+                .take_while(|&(&selected_row, row)| selected_row == row)
+                .count();
+            self.skip((first_row - next_row) as usize);
+            self.read(builder, consecutive_rows);
+            next_row = first_row + consecutive_rows as u32;
+            selected_rows = &selected_rows[consecutive_rows..];
+        }
+    }
 }
 
 /// Reads values stored in one of the encodings besides PLAIN and the

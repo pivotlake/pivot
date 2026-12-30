@@ -111,14 +111,23 @@ impl<L: LeafType> ReadPage<L> {
     {
         let current_len = builder.len();
         let mut read_left = size.min(self.remaining);
-        // Dictionary indices can be reached by position, so rows selected
-        // one by one are read without a stop at every run of the mask.
-        if let (ValueDecoder::Dictionary(indices), Some(mask)) =
-            (&mut self.decoder, &mut self.running_filter_mask_opt)
+        // PLAIN values and dictionary indices are read for rows selected
+        // one by one in a single call, without a stop at every run of the
+        // mask.
+        if matches!(
+            self.decoder,
+            ValueDecoder::Plain(_) | ValueDecoder::Dictionary(_)
+        ) && let Some(mask) = &mut self.running_filter_mask_opt
             && let Some((selected_rows, next_row)) = mask.take_selected_rows(read_left)
         {
-            let dict = dict.expect("No dict available!");
-            indices.read_selected(builder, dict, selected_rows, next_row);
+            match &mut self.decoder {
+                ValueDecoder::Plain(plain) => plain.read_selected(builder, selected_rows, next_row),
+                ValueDecoder::Dictionary(indices) => {
+                    let dict = dict.expect("No dict available!");
+                    indices.read_selected(builder, dict, selected_rows, next_row)
+                }
+                _ => unreachable!("only these two decoders take selected rows"),
+            }
             read_left = 0;
         }
         while read_left > 0 {
