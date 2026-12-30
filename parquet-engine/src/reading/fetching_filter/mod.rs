@@ -131,7 +131,7 @@ use dispatch::{
     RootUnaryOperatorFactory, mpsc_channel_to, return_to_worker_mpsc, shared_work_queue, stealable,
 };
 use operator::FetchingFilterFactory;
-use receivers::ReadInjectorWithNextReads;
+use receivers::InMemoryInjectorWithNextReads;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
@@ -201,9 +201,10 @@ pub fn table_input_with_fetching_filter(
 /// Creates the fetcher of each worker. Worker `i` gets `states[i]` and
 /// `row_groups_due_next_read[i]`.
 ///
-/// The fetcher differs from an ordinary scan's in two ways. It takes its
-/// reads from a [`ReadInjectorWithNextReads`]. And it builds the metadata
-/// of each read from the worker's state.
+/// The fetcher differs from an ordinary scan's in two ways. It takes the
+/// row groups it expects to be in memory from an
+/// [`InMemoryInjectorWithNextReads`]. And it builds the metadata of each
+/// read from the worker's state.
 fn create_fetchers(
     dispatcher: &DataFlowDispatcher,
     plan: &FetchingFilterPlan,
@@ -230,18 +231,20 @@ fn create_fetchers(
         // A row group expected to be in memory may turn out to need a read
         // after all. It then waits in a queue of cache misses. An ordinary
         // scan shares one such queue between its workers. Here each worker
-        // has its own queue, because only its own state knows the read.
+        // has its own queue, because only its own state knows the read. A
+        // next read whose columns are not in the page cache waits there
+        // too.
         let own_cache_misses = shared_work_queue::<QueryRowGroupMetadata>(1).into_iter();
         let own_cache_misses = own_cache_misses.last().expect("one endpoint was asked for");
-        let reads = ReadInjectorWithNextReads {
-            read_injector: read_injector.clone(),
+        let row_groups_expected_in_memory = InMemoryInjectorWithNextReads {
+            in_memory_injector: in_memory_injector.clone(),
             row_groups_due_next_read,
             unfinished_row_groups: unfinished_row_groups.clone(),
         };
         let fetcher = RowGroupFetcherFactory::new(
             plan.table.get_read_medium(),
             true, // reads_ahead_of_cpu_work
-            reads,
+            read_injector.clone(),
             own_cache_misses,
         )
         .build_metadata_with(QueryRowGroupMetadataBuilder::FetchingFilterReads(
@@ -249,7 +252,7 @@ fn create_fetchers(
         ));
         fetchers.push(RootUnaryOperatorFactory::new(
             fetcher,
-            in_memory_injector.clone(),
+            row_groups_expected_in_memory,
             siblings.clone(),
             dispatcher.plan_node_id(),
         ));
