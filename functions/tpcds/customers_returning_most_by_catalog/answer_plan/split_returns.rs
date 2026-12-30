@@ -2,9 +2,10 @@
 //! state of each return, and sends the return to the worker that adds up those of its customer.
 
 use super::address_states::{
-    AddressStates, are_address_batches, is_state_number, join_both_returned, join_with_states,
-    joined_return, one_return_is_looked_up, read_address_states,
+    StatePart, is_state_number, is_state_of, join_both_returned, join_with_states, joined_return,
+    one_return_is_looked_up,
 };
+use super::address_table::{AddressTable, are_right_parts, states_in_part};
 use super::customer_lists::Returned;
 use super::returned_rows::{
     NO_STATE, Places, amount_value, customer_value, row_of, rows_before, state_value,
@@ -395,7 +396,7 @@ proof fn digits_are_the_amount(batch: RecordBatch, with_digits: RecordBatch, i: 
 /// Sends the returns of a batch on, or lets them wait.
 fn split_batch(
     batch: &RecordBatch,
-    table: &AddressStates,
+    table: &AddressTable,
     buffers: &mut Vec<Vec<Returned>>,
     worker_count: usize,
     sender: &mut dyn Sender<ReturnChunk>,
@@ -483,14 +484,20 @@ fn split_batch(
             assert(rows.take(i + 1) =~= rows.take(i as int).push(row));
             assert(rows.take(i + 1).to_multiset() =~= seen.add(one));
             join_both_returned(states, seen, one);
-            one_return_is_looked_up(*table, states, row);
         }
         let Some(address) = addresses.read(i) else {
-            assert(joined.add(joined_return(*table, row)) =~= joined);
+            proof {
+                one_return_is_looked_up(None, states, row);
+                assert(joined.add(joined_return(None, row)) =~= joined);
+            }
             continue;
         };
-        let Some(state) = table.find(address) else {
-            assert(joined.add(joined_return(*table, row)) =~= joined);
+        let found = table.find(address, Ghost(states));
+        proof {
+            one_return_is_looked_up(found, states, row);
+        }
+        let Some(state) = found else {
+            assert(joined.add(joined_return(None, row)) =~= joined);
             continue;
         };
         let customer = match customers.read(i) {
@@ -515,7 +522,7 @@ fn split_batch(
         let entry = Returned { customer, amount, state, has_amount };
         let ghost waiting = buffers@;
         proof {
-            assert(table.knows(states, address as int));
+            assert(is_state_of(states, address as int, Some(state)));
         }
         let count = put_entry(buffers, owner, entry, Ghost(worker_count as int));
         proof {
@@ -524,7 +531,7 @@ fn split_batch(
             assert(made =~= seq![state_value(state), row[1], row[2]]);
             let before = rows_of_items(sent_earlier + sent, rows_in_chunk());
             let waited = rows_of_items(waiting, rows_in_buffer());
-            assert(joined.add(joined_return(*table, row)) =~= joined.insert(made));
+            assert(joined.add(joined_return(Some(state), row)) =~= joined.insert(made));
             assert(before.add(waited.insert(made)) =~= before.add(waited).insert(made));
             assert(all.add(joined).insert(made) =~= all.add(joined.insert(made)));
         }
@@ -619,7 +626,7 @@ fn send_all_chunks(
 
 pub struct SplitReturns {
     /// The states of the addresses, or why they could not be read.
-    table: Result<AddressStates, UnaryError>,
+    table: Result<AddressTable, UnaryError>,
     buffers: Vec<Vec<Returned>>,
     worker_count: usize,
     /// Whether a batch came.
@@ -629,12 +636,12 @@ pub struct SplitReturns {
 }
 
 impl SplitReturns {
-    pub fn create(batches: AllSent<RecordBatch>, worker_count: usize, states: Ghost<Rows>) -> (operator:
+    pub fn create(parts: AllSent<StatePart>, worker_count: usize, states: Ghost<Rows>) -> (operator:
         Self)
         requires
             worker_count > 0,
-            are_address_batches(batches@),
-            rows_of_items(batches@, rows_in()) == states@,
+            are_right_parts(parts@),
+            rows_of_items(parts@, states_in_part()) == states@,
             are_address_rows(states@),
         ensures
             operator.invariant(),
@@ -642,7 +649,7 @@ impl SplitReturns {
             operator.history() == Seq::<Taken<RecordBatch, ReturnChunk>>::empty(),
     {
         let operator = SplitReturns {
-            table: read_address_states(batches.as_slice()),
+            table: AddressTable::create(parts),
             buffers: create_buffers(worker_count),
             worker_count,
             has_batches: false,

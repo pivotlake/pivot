@@ -1,7 +1,8 @@
 //! The chain that adds up the returns of the year. Its first operator looks up the state of each
 //! return and sends it to the worker of its customer, and the second one adds up what comes.
 
-use super::address_states::{are_address_batches, join_with_states};
+use super::address_states::{StatePart, join_with_states};
+use super::address_table::{are_right_parts, states_in_part};
 use super::chain_lists::{items_of_all_lists_are_alike, same_items_have_the_same_rows};
 use super::customer_lists::Returned;
 use super::kit_rows::sends_exactly;
@@ -11,6 +12,7 @@ use super::split_returns::{
     is_entry_for, joined_rows_in, return_types, rows_in_chunk, split_returns_is_proved,
     splits_returns,
 };
+use super::state_parts::{address_types, pack_states};
 use super::sum_batches::sent_types;
 use super::sum_returns::{
     SumReturns, are_key_batches, rows_of_worker, sum_returns_is_proved, sums_returns,
@@ -26,7 +28,7 @@ use sql_semantics::facts::arrivals::{
 };
 use sql_semantics::facts::joined_rows::nothing_matches;
 use sql_semantics::facts::row_bags::{
-    filtering_a_list_filters_its_bag, filtering_each_item_filters_all, find_item_with_row,
+    filtering_a_list_filters_its_bag, filtering_each_item_filters_all,
     items_without_rows_do_not_matter, rows_of_items, rows_of_lists, same_rows_of_each,
 };
 use sql_semantics::pipeline::batch::Batch;
@@ -250,28 +252,31 @@ proof fn all_batches_are_sent(
     }
 }
 
-/// The addresses that were read have a key or NULL, and one more column.
-proof fn read_addresses_have_keys(batches: Seq<RecordBatch>)
+/// The parts that a chain sent, as one list.
+proof fn all_parts_are_sent(parts: BoxedChain<StatePart>, all: Seq<StatePart>, states: Rows)
     requires
-        are_address_batches(batches),
+        forall|sent: Seq<Seq<StatePart>>| #[trigger]
+            parts.can_send(sent, true) ==> are_right_parts(sent.flatten_alt()) && rows_of_items(
+                sent.flatten_alt(),
+                states_in_part(),
+            ) == states,
+        can_be_all_sent(parts, all),
     ensures
-        are_address_rows(rows_of_items(batches, rows_in())),
+        are_right_parts(all),
+        rows_of_items(all, states_in_part()) == states,
 {
-    let rows = rows_of_items(batches, rows_in());
-    assert forall|row: Row| #[trigger] rows.count(row) > 0 implies row.len() == 2 && (
-    row[0] is Integer || row[0] is Null) by {
-        find_item_with_row(batches, rows_in(), row);
-        let b = choose|b: int|
-            0 <= b < batches.len() && rows_in()(#[trigger] batches[b]).count(row) > 0;
-        let batch = batches[b];
-        assert(batch.rows().contains(row));
-        let i = batch.rows().index_of(row);
-        batch.values_have_their_types();
-        assert(sql_semantics::pipeline::column_type::is_null_or_value(
-            batch.rows()[i],
-            0,
-            batch.column_types()[0],
-        ));
+    let sent = choose|sent: Seq<Seq<StatePart>>|
+        {
+            &&& sent.len() == parts.worker_count()
+            &&& #[trigger] parts.can_send(sent, true)
+            &&& all.to_multiset() == sent.flatten_alt().to_multiset()
+        };
+    let together = sent.flatten_alt();
+    same_items_have_the_same_rows(all, together, states_in_part());
+    assert forall|p: int| 0 <= p < all.len() implies (#[trigger] all[p]).is_right() by {
+        assert(all.to_multiset().contains(all[p]));
+        assert(together.to_multiset().contains(all[p]));
+        assert(together[together.index_of(all[p])].is_right());
     }
 }
 
@@ -300,30 +305,30 @@ proof fn batches_are_joined(batches: Seq<RecordBatch>, states: Rows)
 
 /// Creates the operator that sends the returns on, once the addresses are there.
 fn split_with_addresses(worker_count: usize, states: Ghost<Rows>) -> (create: impl FnOnce(
-    AllSent<RecordBatch>,
+    AllSent<StatePart>,
 ) -> SplitReturns)
     requires
         worker_count > 0,
     ensures
-        forall|batches: AllSent<RecordBatch>|
-            are_address_batches(batches@) && rows_of_items(batches@, rows_in()) == states@
+        forall|parts: AllSent<StatePart>|
+            are_right_parts(parts@) && rows_of_items(parts@, states_in_part()) == states@
                 && are_address_rows(states@) ==> #[trigger] creates_after(
                 create,
-                batches,
+                parts,
                 splits_returns(states@, worker_count as int),
             ),
 {
-    move |batches: AllSent<RecordBatch>| -> (operator: SplitReturns)
+    move |parts: AllSent<StatePart>| -> (operator: SplitReturns)
         requires
             worker_count > 0,
-            are_address_batches(batches@),
-            rows_of_items(batches@, rows_in()) == states@,
+            are_right_parts(parts@),
+            rows_of_items(parts@, states_in_part()) == states@,
             are_address_rows(states@),
         ensures
             operator.invariant(),
             operator.definition() == splits_returns(states@, worker_count as int),
             operator.history() == Seq::<Taken<RecordBatch, ReturnChunk>>::empty(),
-        { SplitReturns::create(batches, worker_count, states) }
+        { SplitReturns::create(parts, worker_count, states) }
 }
 
 /// Creates the operator that adds up, once the wanted customers are known.
@@ -435,7 +440,8 @@ fn send_chunks(
         returned.worker_count() == worker_count(*dispatcher),
         addresses.worker_count() == worker_count(*dispatcher),
         sends_exactly(returned, returned_rows, return_types()),
-        sends_exactly(addresses, states, seq![Type::Int32, Type::Utf8]),
+        sends_exactly(addresses, states, address_types()),
+        are_address_rows(states),
     ensures
         chunks.worker_count() == worker_count(*dispatcher),
         forall|sent: Seq<Seq<ReturnChunk>>, is_finished: bool| #[trigger]
@@ -447,21 +453,13 @@ fn send_chunks(
 {
     let count = dispatcher.worker_count();
     let batches = returned.into_spec();
-    let address_batches = addresses.into_spec();
+    let parts = pack_states(addresses, Ghost(states));
     let ghost definitions = splitting(states, count as nat);
-    let ghost definitions_after = |items: Seq<RecordBatch>| definitions;
+    let ghost definitions_after = |items: Seq<StatePart>| definitions;
     proof {
-        assert forall|all: Seq<RecordBatch>| #[trigger]
-            can_be_all_sent(address_batches, all) implies are_address_batches(all)
-            && rows_of_items(all, rows_in()) == states && are_address_rows(states) by {
-            all_batches_are_sent(
-                addresses,
-                address_batches,
-                all,
-                states,
-                seq![Type::Int32, Type::Utf8],
-            );
-            read_addresses_have_keys(all);
+        assert forall|all: Seq<StatePart>| #[trigger] can_be_all_sent(parts, all) implies
+            are_right_parts(all) && rows_of_items(all, states_in_part()) == states by {
+            all_parts_are_sent(parts, all, states);
         }
     }
     let mut create = Vec::new();
@@ -469,8 +467,8 @@ fn send_chunks(
         invariant
             count > 0,
             create.len() == worker,
-            forall|all: AllSent<RecordBatch>, w: int|
-                are_address_batches(all@) && rows_of_items(all@, rows_in()) == states
+            forall|all: AllSent<StatePart>, w: int|
+                are_right_parts(all@) && rows_of_items(all@, states_in_part()) == states
                     && are_address_rows(states) && 0 <= w < create.len()
                     ==> #[trigger] creates_after(
                     create[w],
@@ -482,21 +480,21 @@ fn send_chunks(
     }
     let channels = stealable_fifo(dispatcher.topology());
     proof {
-        assert forall|all: AllSent<RecordBatch>, w: int|
-            can_be_all_sent(address_batches, all@) && 0 <= w
+        assert forall|all: AllSent<StatePart>, w: int|
+            can_be_all_sent(parts, all@) && 0 <= w
                 < create.len() implies #[trigger] creates_after(
             create[w],
             all,
             definitions_after(all@)[w],
         ) by {}
         assert forall|
-            all: Seq<RecordBatch>,
+            all: Seq<StatePart>,
             sent: Seq<Seq<RecordBatch>>,
             received: Seq<Seq<RecordBatch>>,
             w: int,
             i: int,
         |
-            #[trigger] can_be_all_sent(address_batches, all) && sent.len() == count
+            #[trigger] can_be_all_sent(parts, all) && sent.len() == count
                 && batches.can_send(sent, false) && #[trigger] channels.can_deliver(
                 sent,
                 received,
@@ -509,7 +507,7 @@ fn send_chunks(
         }
         split_returns_is_proved();
     }
-    let chunks = chain_after(batches, address_batches, channels, create, Ghost(definitions_after));
+    let chunks = chain_after(batches, parts, channels, create, Ghost(definitions_after));
     proof {
         assert forall|sent: Seq<Seq<ReturnChunk>>, is_finished: bool| #[trigger]
             chunks.can_send(sent, is_finished) implies {
@@ -519,12 +517,12 @@ fn send_chunks(
         } by {
             if !is_before_start(sent, is_finished) {
                 let (all, scanned, received) = choose|
-                    all: Seq<RecordBatch>,
+                    all: Seq<StatePart>,
                     scanned: Seq<Seq<RecordBatch>>,
                     received: Seq<Seq<RecordBatch>>,
                 |
                     {
-                        &&& #[trigger] can_be_all_sent(address_batches, all)
+                        &&& #[trigger] can_be_all_sent(parts, all)
                         &&& scanned.len() == count
                         &&& #[trigger] batches.can_send(scanned, is_finished)
                         &&& #[trigger] channels.can_deliver(scanned, received, is_finished)
@@ -595,7 +593,8 @@ pub fn send_return_sums(
         addresses.worker_count() == worker_count(*dispatcher),
         customers.worker_count() == worker_count(*dispatcher),
         sends_exactly(returned, returned_rows, return_types()),
-        sends_exactly(addresses, states, seq![Type::Int32, Type::Utf8]),
+        sends_exactly(addresses, states, address_types()),
+        are_address_rows(states),
         sends_exactly(customers, keys, seq![Type::Int32]),
     ensures
         sums.worker_count() == worker_count(*dispatcher),

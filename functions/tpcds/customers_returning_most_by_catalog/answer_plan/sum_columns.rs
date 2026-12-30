@@ -7,6 +7,7 @@ use super::averaged_totals::{are_states, is_state};
 use super::kit_joined_keys::projected_row_has_all_columns;
 use super::kit_lost_rows::has_all_but;
 use super::plan_parts::*;
+use super::split_returns::are_address_rows;
 use super::state_totals::{of_state, stand_for, stand_for_state};
 use super::sum_returns::{has_key, is_sum_of_key};
 use super::sums_of_workers::{group_has_a_source, last_three, parts_of};
@@ -148,6 +149,25 @@ pub proof fn read_columns_have_their_types(table: &ParquetTable, columns: Seq<us
             let value = choose|value: &[u8]| #[trigger] value.sql_value() == source[column];
             assert(source[column] == Value::Text(value@));
         }
+    }
+}
+
+/// The addresses of the plan have a number as key, and a state.
+pub proof fn addresses_have_keys(table: &ParquetTable, tables: Seq<Rows>)
+    requires
+        tables.len() > 0,
+        tables[0] == table_rows(table.rows_by_row_group()),
+        has_columns(table.column_types(), seq![0usize, 8]),
+        table.column_types()[0] == Type::Int32,
+    ensures
+        are_address_rows(states_of_addresses(tables)),
+{
+    let columns = seq![0usize, 8];
+    assert(read_columns(columns) =~= key_and_state());
+    assert forall|row: Row| #[trigger] states_of_addresses(tables).count(row) > 0 implies row.len()
+        == 2 && (row[0] is Integer || row[0] is Null) by {
+        read_columns_have_their_types(table, columns, row);
+        assert(table.column_types()[columns[0] as int] == Type::Int32);
     }
 }
 

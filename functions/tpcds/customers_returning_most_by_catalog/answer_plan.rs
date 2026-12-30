@@ -9,6 +9,7 @@
 //! each state, the total and the number of its sums. All steps after that are pivot's own.
 
 mod address_states;
+mod address_table;
 mod averaged_totals;
 mod chain_lists;
 mod customer_lists;
@@ -51,6 +52,7 @@ mod range_sums;
 mod return_sums;
 mod returned_rows;
 mod split_returns;
+mod state_parts;
 mod state_totals;
 mod sum_batches;
 mod sum_columns;
@@ -76,7 +78,9 @@ use self::kit_join_sides::join_keeping_first;
 use self::kit_joined_keys::{
     first_of_pair_has_a_key, projected_row_has_all_columns, second_of_pair_has_a_key,
 };
-use self::kit_lost_rows::{join_misses_no_row, join_with_lost_misses_no_row, sends_all_but};
+use self::kit_lost_rows::{
+    has_all_but, join_misses_no_row, join_with_lost_misses_no_row, sends_all_but,
+};
 use self::kit_order::{sort_and_limit_rows, sort_keys};
 use self::kit_pick::pick_columns_of;
 use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
@@ -105,9 +109,10 @@ use crate::{
 use self::return_sums::{rows_of_first, send_return_sums};
 use self::split_returns::return_types;
 use self::state_totals::{stand_for, total_and_counts};
+use self::state_parts::address_types;
 use self::sum_batches::sent_types;
 use self::sum_columns::{
-    a_sum_left_out_is_of_no_customer, are_customer_rows, are_sum_rows, averaged_states_are_states,
+    a_sum_left_out_is_of_no_customer, addresses_have_keys, are_customer_rows, are_sum_rows, averaged_states_are_states,
     customers_have_keys, is_sum_left_out, only_key_of_customer, sums_have_customers_and_states,
     sums_of_year_are_sums, totals_have_states, wanted_sums_are_all_but_those_left_out,
 };
@@ -974,6 +979,8 @@ fn sum_returns_of_year(
         assert(pick_columns(types_of_customers_in_state(), columns@) =~= seq![Type::Int32]);
         assert(returned_types@ =~= return_types());
         sums_of_year_are_sums(all_tables, given);
+        addresses_have_keys(&*tables[0], all_tables);
+        assert(address_state_types@ =~= address_types());
     }
     let wanted = pick_columns_of(in_state, columns, Ghost(types_of_customers_in_state()));
     send_return_sums(
@@ -1412,6 +1419,46 @@ fn sort_customers(
     pick_columns_of(sorted, columns, Ghost(answer_types@))
 }
 
+/// What the workers send are the sums of the plan that its other steps need.
+proof fn sums_are_sent(tables: Seq<Arc<ParquetTable>>, constants: Row, worker_count: int)
+    requires
+        are_tables_of_plan(tables),
+        worker_count > 0,
+    ensures
+        ({
+            let all_tables = rows_of_tables(tables);
+            let sums = sums_of_year(all_tables, constants);
+            let in_state = customers_in_state(all_tables, constants);
+            let sent = sent_sums(all_tables, constants, worker_count);
+            &&& are_sum_rows(sums)
+            &&& are_customer_rows(in_state)
+            &&& has_all_but(kept_of(sent), sums, is_sum_left_out(in_state))
+            &&& stand_for(parts_of(sent), project(sums, state_and_sum()))
+            &&& forall|total: Row| #[trigger]
+                parts_of(sent).count(total) > 0 ==> total.len() == 3 && is_state(total[0])
+            &&& are_states(averaged_states(all_tables, constants))
+        }),
+{
+    let all_tables = rows_of_tables(tables);
+    let sums = sums_of_year(all_tables, constants);
+    let in_state = customers_in_state(all_tables, constants);
+    let keys = project(in_state, only_key_of_customer());
+    let sent = sent_sums(all_tables, constants, worker_count);
+    sums_of_year_are_sums(all_tables, constants);
+    workers_send_both(keys, returns_with_states(all_tables, constants), worker_count);
+    assert(accepts_table_types(0, tables[0].column_types()));
+    assert(accepts_table_types(1, tables[1].column_types()));
+    assert(accepts_table_types(4, tables[4].column_types()));
+    assert(all_tables[0] == table_rows(tables[0].rows_by_row_group()));
+    assert(all_tables[1] == table_rows(tables[1].rows_by_row_group()));
+    assert(all_tables[4] == table_rows(tables[4].rows_by_row_group()));
+    sums_have_customers_and_states((&*tables[0], &*tables[1]), all_tables, constants);
+    customers_have_keys(&*tables[4], all_tables, constants);
+    wanted_sums_are_all_but_those_left_out(sums, in_state);
+    totals_have_states(sent, sums);
+    averaged_states_are_states(in_state, sums);
+}
+
 /// Returns the rows that the plan returns.
 pub fn answer_plan(
     dispatcher: &DataFlowDispatcher,
@@ -1512,21 +1559,7 @@ pub fn answer_plan(
     let sums = keep_customer_sums(sent_customer_sums, Ghost(sent_rows));
     let totals = keep_state_totals(sent_totals, Ghost(sent_rows));
     proof {
-        let keys = project(in_state_rows, only_key_of_customer());
-        let returned = returns_with_states(all_tables, given);
-        sums_of_year_are_sums(all_tables, given);
-        workers_send_both(keys, returned, worker_count(*dispatcher) as int);
-        assert(accepts_table_types(0, tables[0].column_types()));
-        assert(accepts_table_types(1, tables[1].column_types()));
-        assert(accepts_table_types(4, tables[4].column_types()));
-        assert(all_tables[0] == table_rows(tables[0].rows_by_row_group()));
-        assert(all_tables[1] == table_rows(tables[1].rows_by_row_group()));
-        assert(all_tables[4] == table_rows(tables[4].rows_by_row_group()));
-        sums_have_customers_and_states((&*tables[0], &*tables[1]), all_tables, given);
-        customers_have_keys(&*tables[4], all_tables, given);
-        wanted_sums_are_all_but_those_left_out(sum_rows, in_state_rows);
-        totals_have_states(sent_rows, sum_rows);
-        averaged_states_are_states(in_state_rows, sum_rows);
+        sums_are_sent(tables@, given, worker_count(*dispatcher) as int);
     }
     assert(sends_all_but(sums, sum_rows, is_sum_left_out(in_state_rows), types_of_sums()));
 
