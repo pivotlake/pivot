@@ -132,9 +132,9 @@ impl FetchingFilterPlan {
     ///   Every other condition starts a group of its own.
     /// - The groups are ordered by the compressed size of their columns,
     ///   smallest first. The cheapest read then gets to rule rows out
-    ///   before the more expensive columns are fetched. The sizes are
-    ///   taken from the table's first row group, which stands in for the
-    ///   others.
+    ///   before the more expensive columns are fetched. The size of a
+    ///   group is the sum over the table's row groups: one row group can
+    ///   hold unusually much or little of a column.
     /// - A column stays only in the first group that has it, since a
     ///   later read does not bring it again. A group left with no column
     ///   is dropped.
@@ -161,8 +161,13 @@ impl FetchingFilterPlan {
         }
         groups.sort_by_cached_key(|columns| {
             let columns = Arc::new(projection.select_outputs(columns));
-            QueryRowGroupMetadata::new(table, 0, RowSelection::All, columns)
-                .compute_projected_bytes()
+            (0..table.row_groups.len())
+                .map(|row_group_index| {
+                    let rows = RowSelection::All;
+                    QueryRowGroupMetadata::new(table, row_group_index, rows, columns.clone())
+                        .compute_projected_bytes()
+                })
+                .sum::<usize>()
         });
         let mut is_in_earlier_group = vec![false; projection.column_indices.len()];
         for group in &mut groups {
