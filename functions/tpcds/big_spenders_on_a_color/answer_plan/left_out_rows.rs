@@ -4,7 +4,8 @@
 //! that address has the zip of the store. So:
 //! - an address matters only if it has the zip of a store of the market,
 //! - a customer matters only if the address is such an address,
-//! - a sale matters only if it is of a store of the market and of such a customer,
+//! - a sale matters only if it is of a store of the market and of such a customer, and only if
+//!   the address of the customer has the zip of that same store,
 //! - a return matters only if it has the ticket of such a sale to a customer whose address has
 //!   the zip of the store of that sale.
 //!
@@ -26,18 +27,22 @@ use super::kit_join_sides::{have_width, values_match_either_way};
 use super::kit_lost_rows::{has_all_but, is_never_lost};
 use super::lost_rows_of_both::{
     find_pair_of_joined_row, join_has_all_but, join_of_both_lost_has_all_but,
-    join_with_lost_has_all_but, more_rows_count_as_lost, pair_is_joined,
+    join_with_lost_has_all_but, pair_is_joined,
     rows_are_lost_in_two_steps, rows_never_lost_are_all, rows_with_keys_have_all_but,
 };
 use super::page_key_chains::is_equal_to_a_key;
 use super::page_select_for_plan::{equal_values_have_a_key, has_key_of_no_row, rows_with_keys};
+use super::page_select_pairs::{has_no_key_or_pair, rows_with_keys_and_pairs};
+use super::page_select_rows::{PairOfFilters, combined_value};
 use super::plan_parts::{
     JoinedRows, is_customer_of_sale, is_home_near_store, is_return_of_sale, is_sale_of_item,
     is_sale_of_store, item_and_sale, returned_sales, sale_and_customer, sale_and_return,
     sale_and_state, sales_near_home, sales_of_stores, sales_with_customers, store_and_sale,
 };
 use sql_semantics::facts::projected_rows::all_columns_are_the_row;
-use sql_semantics::sql::expression::Expression;
+use sql_semantics::facts::properties::project_adds_a_row;
+use sql_semantics::sql::expression::{Expression, evaluate};
+use sql_semantics::sql::number::{ArithmeticOperator, NumberType};
 use sql_semantics::sql::function::PivotFunction;
 use sql_semantics::sql::join::{has_match, product, semi_join};
 use sql_semantics::sql::operator::{evaluate_each, filter, passes_all, project, read_columns};
@@ -68,13 +73,95 @@ pub open spec fn customers_near_stores(all: JoinedRows) -> Rows {
     rows_with_keys(all.customers, seq![addresses_near_stores(all)], seq![0usize], seq![1usize])
 }
 
-/// The sales of the stores to these customers.
+/// Whether an address, which comes after the five columns of a customer, is the one of the
+/// customer.
+pub open spec fn is_home() -> Seq<Expression> {
+    equal_columns(seq![1usize], 5, seq![0usize])
+}
+
+/// The key of a customer, and the zip of an address after the five columns of the customer.
+pub open spec fn customer_and_zip() -> Seq<Expression> {
+    joined_columns(seq![0usize], 5, seq![2usize])
+}
+
+/// The customers near stores, each with the zip of the address.
+pub open spec fn zips_of_customers(all: JoinedRows) -> Rows {
+    project(
+        filter(product(customers_near_stores(all), addresses_near_stores(all)), is_home()),
+        customer_and_zip(),
+    )
+}
+
+/// Whether a store, which comes after a customer with a zip, has that zip.
+pub open spec fn is_store_at_zip() -> Seq<Expression> {
+    equal_columns(seq![1usize], 2, seq![1usize])
+}
+
+/// The key of a customer, who has a zip, and the key of a store after these two columns.
+pub open spec fn customer_and_store() -> Seq<Expression> {
+    joined_columns(seq![0usize], 2, seq![0usize])
+}
+
+/// Each customer near stores with each store that has the zip of the address.
+pub open spec fn neighbors_of_stores(all: JoinedRows) -> Rows {
+    project(
+        filter(product(zips_of_customers(all), all.stores), is_store_at_zip()),
+        customer_and_store(),
+    )
+}
+
+/// What the key of a store is multiplied with before the key of a customer is added. The
+/// numbers of the pairs are then spread over a range that is not much larger than that of the
+/// customers, and few pairs have the same one.
+pub const STORE_FACTOR: i32 = 12007;
+
+pub open spec fn whole_number() -> NumberType {
+    NumberType::Integer { smallest: i32::MIN as int, largest: i32::MAX as int }
+}
+
+/// The number of a customer and a store together, as `combine` makes it.
+pub open spec fn number_of_pair() -> Seq<Expression> {
+    seq![
+        Expression::Arithmetic {
+            left: Box::new(Expression::Column(0)),
+            operator: ArithmeticOperator::Add,
+            right: Box::new(
+                Expression::Arithmetic {
+                    left: Box::new(Expression::Column(1)),
+                    operator: ArithmeticOperator::Multiply,
+                    right: Box::new(Expression::Constant(Value::Integer(STORE_FACTOR as int))),
+                    result: whole_number(),
+                },
+            ),
+            result: whole_number(),
+        },
+    ]
+}
+
+/// The numbers of the customers near stores with the stores that have their zip.
+pub open spec fn numbers_of_neighbors(all: JoinedRows) -> Rows {
+    project(neighbors_of_stores(all), number_of_pair())
+}
+
+/// The filters of the sales whose keys are tested together: the customer and the store.
+pub open spec fn customer_with_store() -> PairOfFilters {
+    PairOfFilters { first: 1, second: 0, factor: STORE_FACTOR }
+}
+
+/// The keys that the scan of the sales is given.
+pub open spec fn keys_of_sales(all: JoinedRows) -> Seq<Rows> {
+    seq![all.stores, customers_near_stores(all), numbers_of_neighbors(all)]
+}
+
+/// The sales of the stores to these customers, but for some to customers whose address does not
+/// have the zip of the store.
 pub open spec fn sales_to_neighbors(all: JoinedRows) -> Rows {
-    rows_with_keys(
+    rows_with_keys_and_pairs(
         all.sales,
-        seq![all.stores, customers_near_stores(all)],
-        seq![0usize, 0],
+        keys_of_sales(all),
+        seq![0usize, 0, 0],
         seq![3usize, 2],
+        customer_with_store(),
     )
 }
 
@@ -142,7 +229,14 @@ pub open spec fn rows_that_matter(all: JoinedRows) -> JoinedRows {
     }
 }
 
-/// Whether the rows of every input have as many columns as the plan reads of its table.
+/// Whether every row has a number or NULL in a column.
+pub open spec fn has_numbers(rows: Rows, column: int) -> bool {
+    forall|row: Row| #[trigger]
+        rows.count(row) > 0 ==> row[column] == Value::Null || row[column] is Integer
+}
+
+/// Whether the rows of every input have as many columns as the plan reads of its table, and
+/// numbers as the keys of the stores and the customers.
 pub open spec fn have_widths(all: JoinedRows) -> bool {
     &&& have_width(all.stores, 4)
     &&& have_width(all.sales, 5)
@@ -150,6 +244,10 @@ pub open spec fn have_widths(all: JoinedRows) -> bool {
     &&& have_width(all.items, 6)
     &&& have_width(all.customers, 5)
     &&& have_width(all.addresses, 4)
+    &&& has_numbers(all.stores, 0)
+    &&& has_numbers(all.customers, 0)
+    &&& has_numbers(all.sales, 2)
+    &&& has_numbers(all.sales, 3)
 }
 
 /// Whether a row has in `column` the key of no customer near a store.
@@ -365,32 +463,89 @@ proof fn addresses_are_kept(all: JoinedRows)
     all_columns_are_the_row(with_stores, columns);
 }
 
-/// The sales of the stores to the neighbors are all sales of the stores, but for sales to
-/// other customers.
-proof fn sales_of_stores_are_kept(all: JoinedRows)
+/// A customer near stores, the address and a store with its zip are one of the pairs that the
+/// scan of the sales is given.
+proof fn neighbor_has_a_number(all: JoinedRows, buyer: Row, address: Row, store: Row)
     requires
         have_widths(all),
+        customers_near_stores(all).count(buyer) > 0,
+        addresses_near_stores(all).count(address) > 0,
+        all.stores.count(store) > 0,
+        values_match(buyer[1], address[0]),
+        values_match(address[2], store[1]),
+        buyer[0] is Integer,
+        store[0] is Integer,
     ensures
-        has_all_but(
-            store_sales_to_neighbors(all),
-            sales_of_stores(all.stores, all.sales),
-            lacks_customer(all, 5),
+        numbers_of_neighbors(all).count(
+            seq![combined_value(buyer[0], store[0], STORE_FACTOR as int)],
+        ) > 0,
+{
+    neighbors_have_widths(all);
+    let with_zip = seq![buyer[0], address[2]];
+    keys_are_compared(buyer, address, seq![1usize], seq![0usize]);
+    one_key_matches(buyer, 1, address, 0);
+    columns_are_kept(buyer, address, seq![0usize], seq![2usize]);
+    assert(pick_columns(buyer, seq![0usize]) + pick_columns(address, seq![2usize]) =~= with_zip);
+    pair_is_joined(
+        customers_near_stores(all),
+        addresses_near_stores(all),
+        is_home(),
+        customer_and_zip(),
+        buyer,
+        address,
+    );
+    let pair = seq![buyer[0], store[0]];
+    keys_are_compared(with_zip, store, seq![1usize], seq![1usize]);
+    one_key_matches(with_zip, 1, store, 1);
+    columns_are_kept(with_zip, store, seq![0usize], seq![0usize]);
+    assert(pick_columns(with_zip, seq![0usize]) + pick_columns(store, seq![0usize]) =~= pair);
+    pair_is_joined(
+        zips_of_customers(all),
+        all.stores,
+        is_store_at_zip(),
+        customer_and_store(),
+        with_zip,
+        store,
+    );
+    let pairs = neighbors_of_stores(all);
+    let others = pairs.remove(pair);
+    assert(others.insert(pair) =~= pairs);
+    project_adds_a_row(others, number_of_pair(), pair);
+    reveal_with_fuel(evaluate, 3);
+    assert(evaluate_each(number_of_pair(), pair) =~= seq![
+        combined_value(buyer[0], store[0], STORE_FACTOR as int),
+    ]);
+}
+
+/// A sale that the scan leaves out is one of no store, to a customer who is not near one, or to
+/// a customer who does not live where the store is.
+proof fn sale_left_out_is_elsewhere(all: JoinedRows, store: Row, sale: Row)
+    requires
+        have_widths(all),
+        all.sales.count(sale) > 0,
+        all.stores.count(store) > 0,
+        values_match(store[0], sale[3]),
+        has_no_key_or_pair(
+            keys_of_sales(all),
+            seq![0usize, 0, 0],
+            seq![3usize, 2],
+            customer_with_store(),
+        )(sale),
+    ensures
+        !is_equal_to_a_key(sale[2], customers_near_stores(all), 0) || lives_elsewhere(
+            all,
+            sale[2],
+            store[1],
         ),
 {
     let neighbors = customers_near_stores(all);
+    let numbers = numbers_of_neighbors(all);
     let key_rows = seq![all.stores, neighbors];
     let key_columns = seq![0usize, 0];
     let filter_columns = seq![3usize, 2];
-    let is_lost = has_key_of_no_row(key_rows, key_columns, filter_columns);
-    let is_lost_after = lacks_customer(all, 5);
-    rows_with_keys_have_all_but(all.sales, key_rows, key_columns, filter_columns);
-    assert forall|store: Row, sale: Row|
-        #![trigger all.stores.count(store), all.sales.count(sale)]
-        all.sales.count(sale) > 0 && is_lost(sale) && all.stores.count(store) > 0 && passes_all(
-            is_sale_of_store(),
-            store + sale,
-        ) implies is_lost_after(evaluate_each(store_and_sale(), store + sale)) by {
-        store_and_sale_are_joined(store, sale);
+    assert(keys_of_sales(all).drop_last() =~= key_rows);
+    assert(seq![0usize, 0, 0].drop_last() =~= key_columns);
+    if has_key_of_no_row(key_rows, key_columns, filter_columns)(sale) {
         let f = choose|f: int|
             0 <= f < key_rows.len() && !is_equal_to_a_key(
                 sale[filter_columns[f] as int],
@@ -402,7 +557,61 @@ proof fn sales_of_stores_are_kept(all: JoinedRows)
             assert(false);
         }
         assert(f == 1);
-        assert(evaluate_each(store_and_sale(), store + sale)[5] == sale[2]);
+    } else {
+        let number = combined_value(sale[2], sale[3], STORE_FACTOR as int);
+        assert(!is_equal_to_a_key(number, numbers, 0));
+        assert forall|buyer: Row, address: Row|
+            #![trigger neighbors.count(buyer), addresses_near_stores(all).count(address)]
+            neighbors.count(buyer) > 0 && addresses_near_stores(all).count(address) > 0 implies !(
+        values_match(sale[2], buyer[0]) && values_match(buyer[1], address[0]) && values_match(
+            store[1],
+            address[2],
+        )) by {
+            if values_match(sale[2], buyer[0]) && values_match(buyer[1], address[0])
+                && values_match(store[1], address[2]) {
+                assert(all.customers.count(buyer) > 0);
+                values_match_either_way(store[1], address[2]);
+                assert(sale[2] == buyer[0] && sale[3] == store[0]);
+                assert(buyer[0] is Integer && store[0] is Integer);
+                neighbor_has_a_number(all, buyer, address, store);
+                equal_values_have_a_key(numbers, 0, seq![number], number);
+                assert(false);
+            }
+        }
+    }
+}
+
+/// The sales of the stores to the neighbors are all sales of the stores, but for sales to
+/// other customers and to customers who do not live where the store is.
+proof fn sales_of_stores_are_kept(all: JoinedRows)
+    requires
+        have_widths(all),
+    ensures
+        has_all_but(
+            store_sales_to_neighbors(all),
+            sales_of_stores(all.stores, all.sales),
+            is_sale_elsewhere(all, 5, 0),
+        ),
+{
+    let is_lost = has_no_key_or_pair(
+        keys_of_sales(all),
+        seq![0usize, 0, 0],
+        seq![3usize, 2],
+        customer_with_store(),
+    );
+    let is_lost_after = is_sale_elsewhere(all, 5, 0);
+    assert(has_all_but(sales_to_neighbors(all), all.sales, is_lost));
+    assert forall|store: Row, sale: Row|
+        #![trigger all.stores.count(store), all.sales.count(sale)]
+        all.sales.count(sale) > 0 && is_lost(sale) && all.stores.count(store) > 0 && passes_all(
+            is_sale_of_store(),
+            store + sale,
+        ) implies is_lost_after(evaluate_each(store_and_sale(), store + sale)) by {
+        store_and_sale_are_joined(store, sale);
+        sale_left_out_is_elsewhere(all, store, sale);
+        let joined = evaluate_each(store_and_sale(), store + sale);
+        assert(joined[5] == sale[2]);
+        assert(joined[0] == store[1]);
     }
     join_with_lost_has_all_but(
         all.stores,
@@ -468,15 +677,18 @@ proof fn returned_sales_are_kept(all: JoinedRows)
         is_lost_after,
     );
 
-    // A sale that is left out stays one to another customer.
+    // A sale that is left out stays one to another customer, or to one who lives elsewhere.
     assert forall|sale: Row, returned: Row|
         #![trigger all_sales.count(sale), all.returns.count(returned)]
-        all_sales.count(sale) > 0 && lacks_customer(all, 5)(sale) && all.returns.count(returned) > 0
-            && passes_all(is_return_of_sale(), sale + returned) implies lacks_customer(all, 4)(
+        all_sales.count(sale) > 0 && is_sale_elsewhere(all, 5, 0)(sale) && all.returns.count(
+            returned,
+        ) > 0 && passes_all(is_return_of_sale(), sale + returned) implies is_lost_after(
         evaluate_each(sale_and_return(), sale + returned),
     ) by {
         sale_and_return_are_joined(sale, returned);
-        assert(evaluate_each(sale_and_return(), sale + returned)[4] == sale[5]);
+        let joined = evaluate_each(sale_and_return(), sale + returned);
+        assert(joined[4] == sale[5]);
+        assert(joined[0] == sale[0]);
     }
     join_has_all_but(
         kept_sales,
@@ -484,13 +696,7 @@ proof fn returned_sales_are_kept(all: JoinedRows)
         all.returns,
         is_return_of_sale(),
         sale_and_return(),
-        lacks_customer(all, 5),
-        lacks_customer(all, 4),
-    );
-    more_rows_count_as_lost(
-        returned_sales(kept_sales, all.returns),
-        returned_sales(all_sales, all.returns),
-        lacks_customer(all, 4),
+        is_sale_elsewhere(all, 5, 0),
         is_lost_after,
     );
     rows_are_lost_in_two_steps(

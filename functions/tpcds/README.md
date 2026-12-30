@@ -49,7 +49,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `bulk_shoppers` | q34 | 0.55 s | 0.135 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.225 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.124 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `big_spenders_on_a_color` | q24 | 2.52 s | 0.65 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.74 s) |
+| `big_spenders_on_a_color` | q24 | 2.52 s | 0.55 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.64 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.12 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.076 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
@@ -286,10 +286,14 @@ Notes:
 - `big_spenders_on_a_color` is a plan on the kit. pivot joins the sales of the market's stores
   with all returns before the customer's zip leaves few of them. The function first finds the
   customers who live in a zip of one of the stores, and selects the sales by store and by
-  customer. 13.8 million of 2.88 billion sales pass, far more than the design assumed, because
-  the two filters only ask for a customer near any of the stores; a customer whose address has
-  the zip of the store of the sale is behind 197 thousand of them, in 17.6 thousand tickets. So
-  the function joins the selected sales with their customers and addresses once more, on the
+  customer. 13.8 million of 2.88 billion sales pass these two filters, because they only ask for
+  a customer near any of the stores; a customer whose address has the zip of the store of the
+  sale is behind 197 thousand of them, in 17.6 thousand tickets. So the scan is also given
+  which customer lives near which store, as one number for each pair, and tests the pair of a
+  sale before it reads the ticket, the item and the price (`page_select_pairs.rs`; 0.65 s →
+  0.55 s). Two pairs can have the same number, so some sales too many can pass; the joins of
+  the plan drop those. `left_out_rows.rs` proves that a sale without a pair is a part of no
+  row of the last join. Then the function joins the selected sales with their customers and addresses once more, on the
   zip, only to find those tickets, and selects the returns by them: the flags of the tickets
   are made of thousands of keys and not of millions, and nearly every return fails the test at
   the coarse flags. `left_out_rows.rs` proves that a return with another ticket is a part of no

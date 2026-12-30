@@ -150,6 +150,7 @@ pub open spec fn selection_with_keys(
         filter_columns,
         key_sets: key_sets_of(key_rows, key_columns),
         sent_columns: all_columns(columns.len()),
+        pair: None,
     }
 }
 
@@ -174,7 +175,7 @@ pub proof fn equal_values_have_a_key(rows: Rows, column: int, row: Row, value: V
 }
 
 /// Rows with `count` columns stay as they are if all the columns are read.
-proof fn reading_all_columns_changes_nothing(rows: Rows, count: nat)
+pub proof fn reading_all_columns_changes_nothing(rows: Rows, count: nat)
     requires
         count <= usize::MAX,
         forall|row: Row| #[trigger] rows.count(row) > 0 ==> row.len() == count,
@@ -284,7 +285,7 @@ proof fn rows_with_keys_are_selected(
 }
 
 /// A copy of a list of numbers, for the closure of each worker to keep.
-fn copy_numbers(numbers: &Vec<usize>) -> (copy: Vec<usize>)
+pub fn copy_numbers(numbers: &Vec<usize>) -> (copy: Vec<usize>)
     ensures
         copy@ == numbers@,
 {
@@ -301,7 +302,7 @@ fn copy_numbers(numbers: &Vec<usize>) -> (copy: Vec<usize>)
 }
 
 /// A copy of a list of types, for the closure of each worker to keep.
-fn copy_types(types: &Vec<Type>) -> (copy: Vec<Type>)
+pub fn copy_types(types: &Vec<Type>) -> (copy: Vec<Type>)
     ensures
         copy@ == types@,
 {
@@ -332,6 +333,7 @@ struct SelectorParts {
 impl SelectorParts {
     spec fn are_for(self, selection: Selection, key_rows: Seq<Rows>, key_columns: Seq<usize>) -> bool {
         &&& selection.is_valid()
+        &&& selection.pair is None
         &&& selection.can_prune_with(self.pruning)
         &&& self.share.is_for(selection)
         &&& self.ranges.len() == selection.key_sets.len()
@@ -464,6 +466,7 @@ impl SelectorParts {
         let selector = RowSelector::create(
             filters,
             self.filter_columns,
+            None,
             sent_columns,
             self.column_types,
             None,

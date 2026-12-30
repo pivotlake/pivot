@@ -74,6 +74,7 @@ use sql_semantics::scan::row_group_filter::LeavesOutRowGroups;
 use sql_semantics::scan::scan_operators::RowsToDecode;
 use sql_semantics::scan::stored_pages::{type_in_range, value_in_table};
 use sql_semantics::sql::operator::{evaluate_each, project, read_columns};
+use sql_semantics::sql::number::wrap_around;
 use sql_semantics::sql::value::{Row, Rows, Value};
 use arrow_array::{ArrayRef, RecordBatch};
 use dispatch::{
@@ -84,6 +85,7 @@ use parquet_engine::{DecodeRange, ParquetTable, RowGroupFilter};
 use planner::types::Type;
 use std::sync::Arc;
 use vstd::multiset::Multiset;
+use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse;
 use vstd::prelude::*;
 
 verus! {
@@ -464,6 +466,72 @@ pub struct AllowedKeys {
     /// 64 times fewer, so they stay in the memory next to the processor where the flags do
     /// not, and a set of few keys that are far from each other has few such words.
     pub words_with_keys: KeyFlags,
+    /// The words of `flags`, laid on top of each other every `FOLDED_WORDS` words. A key whose
+    /// bit is not set here is not in the set. There are always as many words as this, so
+    /// finding one takes no comparison.
+    pub folded: Box<[u64; FOLDED_WORDS]>,
+}
+
+/// How many words the folded flags have: 64 KiB of them.
+pub const FOLDED_WORDS: usize = 8192;
+
+/// A word that others were laid on has the bits of each.
+proof fn laid_words_keep_their_bits(word: u64, added: u64)
+    ensures
+        forall|place: int|
+            0 <= place < 64 ==> #[trigger] has_bit(word | added, place) == (has_bit(word, place)
+                || has_bit(added, place)),
+{
+    assert forall|place: int| 0 <= place < 64 implies #[trigger] has_bit(word | added, place) == (
+    has_bit(word, place) || has_bit(added, place)) by {
+        let shift = place as u64;
+        assert((((word | added) >> shift) & 1u64 == 1u64) == ((word >> shift) & 1u64 == 1u64 || (
+        added >> shift) & 1u64 == 1u64)) by (bit_vector)
+            requires
+                shift < 64,
+        ;
+    }
+}
+
+/// Whether every bit of the words is set in the word of `folded` that they are laid on.
+pub open spec fn has_bits_of(folded: Seq<u64>, words: Seq<u64>, count: int) -> bool {
+    forall|word: int, place: int|
+        0 <= word < count && 0 <= place < 64 && #[trigger] has_bit(words[word], place) ==> has_bit(
+            folded[word % 8192],
+            place,
+        )
+}
+
+/// Lays the words on top of each other.
+fn fold_words(words: &Vec<u64>) -> (folded: Box<[u64; FOLDED_WORDS]>)
+    ensures
+        has_bits_of(folded@, words@, words.len() as int),
+{
+    let mut folded = Box::new([0u64; FOLDED_WORDS]);
+    for word in 0..words.len()
+        invariant
+            has_bits_of(folded@, words@, word as int),
+    {
+        let ghost before = folded@;
+        let slot = word % FOLDED_WORDS;
+        let laid = folded[slot] | words[word];
+        proof {
+            laid_words_keep_their_bits(folded[slot as int], words[word as int]);
+        }
+        folded[slot] = laid;
+        proof {
+            assert forall|earlier: int, place: int|
+                0 <= earlier < word + 1 && 0 <= place < 64 && #[trigger] has_bit(
+                    words[earlier],
+                    place,
+                ) implies has_bit(folded@[earlier % 8192], place) by {
+                if earlier < word {
+                    assert(has_bit(before[earlier % 8192], place));
+                }
+            }
+        }
+    }
+    folded
 }
 
 impl AllowedKeys {
@@ -479,9 +547,15 @@ impl AllowedKeys {
                 < self.words_with_keys@.len() && self.words_with_keys@[word]
     }
 
+    /// Whether every flag that is set is set in the folded flags too.
+    pub open spec fn folds_all_flags(&self) -> bool {
+        has_bits_of(self.folded@, self.flags.words@, self.flags.words.len() as int)
+    }
+
     /// Whether these are `keys`, as far as 32 bits can tell.
     pub open spec fn are_keys(&self, keys: KeySet) -> bool {
         &&& self.marks_words_with_keys()
+        &&& self.folds_all_flags()
         &&& forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
     }
 
@@ -491,6 +565,7 @@ impl AllowedKeys {
             allowed.first_key == first_key,
             allowed.flags == flags,
             allowed.marks_words_with_keys(),
+            allowed.folds_all_flags(),
     {
         let word_count = flags.words.len();
         let mut words_with_keys = KeyFlags::create(word_count);
@@ -506,7 +581,88 @@ impl AllowedKeys {
                 words_with_keys.set(word);
             }
         }
-        AllowedKeys { first_key, flags, words_with_keys }
+        let folded = fold_words(&flags.words);
+        AllowedKeys { first_key, flags, words_with_keys, folded }
+    }
+
+    /// The folded word of a key, moved so that the bit of the key is the lowest.
+    #[inline(always)]
+    fn find_folded_bit(&self, key: u32) -> (moved: u64)
+        requires
+            self.folds_all_flags(),
+        ensures
+            self.has(key as i32 as int) ==> moved & 1u64 == 1u64,
+    {
+        let place = key.wrapping_sub(self.first_key as u32);
+        let slot = ((place >> 6) & 8191) as usize;
+        let shift = (place & 63) as u64;
+        proof {
+            assert(place >> 6 == place / 64) by (bit_vector);
+            assert((place >> 6) & 8191 == (place / 64) % 8192) by (bit_vector);
+            assert(place & 63 == place % 64) by (bit_vector);
+            if self.has(key as i32 as int) {
+                let first = self.first_key;
+                let first_bits = first as u32;
+                let number = key as i32;
+                assert(key as i64 == if number >= 0 {
+                    number as i64
+                } else {
+                    add(number as i64, 0x1_0000_0000i64)
+                }) by (bit_vector)
+                    requires
+                        number == key as i32,
+                ;
+                assert(first_bits as i64 == if first >= 0 {
+                    first as i64
+                } else {
+                    add(first as i64, 0x1_0000_0000i64)
+                }) by (bit_vector)
+                    requires
+                        first_bits == first as u32,
+                ;
+                assert(place as int == number as int - first as int);
+                let word = place as int / 64;
+                assert(has_bit(self.flags.words[word], place as int % 64));
+                assert(has_bit(self.folded@[word % 8192], place as int % 64));
+            }
+        }
+        self.folded[slot] >> shift
+    }
+
+    /// Whether the folded flags tell that none of the eight keys from `start` of `keys` on is
+    /// in the set. All eight are looked up before the only decision.
+    #[inline(always)]
+    pub fn has_none_of_eight(&self, keys: &[u32], start: usize) -> (has_none: bool)
+        requires
+            self.folds_all_flags(),
+            start + 8 <= keys.len(),
+        ensures
+            has_none ==> forall|j: int|
+                start <= j < start + 8 ==> !self.has(#[trigger] keys[j] as i32 as int),
+    {
+        let first = self.find_folded_bit(keys[start]);
+        let second = self.find_folded_bit(keys[start + 1]);
+        let third = self.find_folded_bit(keys[start + 2]);
+        let fourth = self.find_folded_bit(keys[start + 3]);
+        let fifth = self.find_folded_bit(keys[start + 4]);
+        let sixth = self.find_folded_bit(keys[start + 5]);
+        let seventh = self.find_folded_bit(keys[start + 6]);
+        let eighth = self.find_folded_bit(keys[start + 7]);
+        let any = ((first | second) | (third | fourth)) | ((fifth | sixth) | (seventh | eighth));
+        let has_none = any & 1 == 0;
+        proof {
+            if has_none {
+                assert(first & 1 == 0 && second & 1 == 0 && third & 1 == 0 && fourth & 1 == 0
+                    && fifth & 1 == 0 && sixth & 1 == 0 && seventh & 1 == 0 && eighth & 1 == 0)
+                    by (bit_vector)
+                    requires
+                        any == ((first | second) | (third | fourth)) | ((fifth | sixth) | (seventh
+                            | eighth)),
+                        any & 1 == 0,
+                ;
+            }
+        }
+        has_none
     }
 
     /// The same as `has_key`, for a set whose flags do not stay in the memory next to the
@@ -553,6 +709,151 @@ pub open spec fn are_filters_of(filters: Seq<AllowedKeys>, key_sets: Seq<KeySet>
     &&& forall|f: int| 0 <= f < filters.len() ==> (#[trigger] filters[f]).are_keys(key_sets[f])
 }
 
+/// One number for two keys: `first + second * factor` in 32 bits, which starts over at the
+/// smallest number past the largest one. Different pairs can have the same number.
+pub open spec fn combine(first: int, second: int, factor: int) -> int {
+    wrap_around(
+        first + wrap_around(second * factor, i32::MIN as int, i32::MAX as int),
+        i32::MIN as int,
+        i32::MAX as int,
+    )
+}
+
+/// The same for two values, which is NULL if one of them is not a number.
+pub open spec fn combined_value(first: Value, second: Value, factor: int) -> Value {
+    match (first, second) {
+        (Value::Integer(first), Value::Integer(second)) => Value::Integer(
+            combine(first, second, factor),
+        ),
+        _ => Value::Null,
+    }
+}
+
+#[inline(always)]
+fn combine_keys(first: i32, second: i32, factor: i32) -> (combined: i32)
+    ensures
+        combined == combine(first as int, second as int, factor as int),
+{
+    let moved = second.wrapping_mul(factor);
+    let combined = first.wrapping_add(moved);
+    proof {
+        let product = second as int * factor as int;
+        number_starts_over(product);
+        assert(moved == wrap_around(product, i32::MIN as int, i32::MAX as int));
+        number_starts_over(first as int + moved as int);
+    }
+    combined
+}
+
+/// What starting over makes of a number, said with the rest of its division.
+proof fn number_starts_over(number: int)
+    ensures
+        ({
+            let rest = number % 0x1_0000_0000;
+            wrap_around(number, i32::MIN as int, i32::MAX as int) == if rest > i32::MAX as int {
+                rest - 0x1_0000_0000
+            } else {
+                rest
+            }
+        }),
+{
+    let count = 0x1_0000_0000int;
+    let (times, rest) = (number / count, number % count);
+    let from_smallest = number - i32::MIN as int;
+    assert(number == times * count + rest) by (nonlinear_arith)
+        requires
+            times == number / count,
+            rest == number % count,
+            count > 0,
+    ;
+    if rest > i32::MAX as int {
+        assert((times + 1) * count == times * count + count) by (nonlinear_arith);
+        lemma_fundamental_div_mod_converse(
+            from_smallest,
+            count,
+            times + 1,
+            rest - 0x8000_0000,
+        );
+    } else {
+        lemma_fundamental_div_mod_converse(from_smallest, count, times, rest + 0x8000_0000);
+    }
+}
+
+/// The combined number of the keys at each place of two lists.
+fn combine_each(first: &Vec<i32>, second: &Vec<i32>, factor: i32) -> (combined: Vec<i32>)
+    requires
+        first.len() == second.len(),
+    ensures
+        combined.len() == first.len(),
+        forall|k: int|
+            0 <= k < combined.len() ==> #[trigger] combined[k] == combine(
+                first[k] as int,
+                second[k] as int,
+                factor as int,
+            ),
+{
+    let mut combined: Vec<i32> = Vec::with_capacity(first.len());
+    for k in 0..first.len()
+        invariant
+            first.len() == second.len(),
+            combined.len() == k,
+            forall|j: int|
+                0 <= j < k ==> #[trigger] combined[j] == combine(
+                    first[j] as int,
+                    second[j] as int,
+                    factor as int,
+                ),
+    {
+        combined.push(combine_keys(first[k], second[k], factor));
+    }
+    combined
+}
+
+/// A test of the keys that a row holds for two of the filters together: their combined number
+/// has to be one of `keys`.
+pub ghost struct PairTest {
+    /// The two filters.
+    pub first: int,
+    pub second: int,
+    pub factor: int,
+    pub keys: KeySet,
+}
+
+/// The two filters whose keys are tested together, and the factor of the second one.
+#[derive(Clone, Copy)]
+pub struct PairOfFilters {
+    pub first: usize,
+    pub second: usize,
+    pub factor: i32,
+}
+
+/// Whether `pair` is what `test` needs.
+pub open spec fn is_pair_of(pair: Option<PairOfFilters>, test: Option<PairTest>) -> bool {
+    match (pair, test) {
+        (None, None) => true,
+        (Some(pair), Some(test)) => {
+            &&& pair.first == test.first
+            &&& pair.second == test.second
+            &&& pair.factor == test.factor
+        },
+        _ => false,
+    }
+}
+
+/// Whether `filters` have the sets of keys of a selection: those of its filters, and then the
+/// one of its pair, if it tests one.
+pub open spec fn are_filters_for(filters: Seq<AllowedKeys>, selection: Selection) -> bool {
+    &&& filters.len() >= selection.key_sets.len()
+    &&& forall|f: int|
+        0 <= f < selection.key_sets.len() ==> (#[trigger] filters[f]).are_keys(
+            selection.key_sets[f],
+        )
+    &&& selection.pair matches Some(pair) ==> {
+        &&& filters.len() == selection.key_sets.len() + 1
+        &&& filters[selection.key_sets.len() as int].are_keys(pair.keys)
+    }
+}
+
 /// Which rows of a table a selective scan sends, and what of them.
 pub ghost struct Selection {
     pub table: ParquetTable,
@@ -565,6 +866,8 @@ pub ghost struct Selection {
     pub key_sets: Seq<KeySet>,
     /// Where the columns that are sent are in `columns`.
     pub sent_columns: Seq<usize>,
+    /// What the keys for two of the filters have to be together, if anything.
+    pub pair: Option<PairTest>,
 }
 
 impl Selection {
@@ -580,6 +883,22 @@ impl Selection {
         &&& forall|s: int|
             0 <= s < self.sent_columns.len() ==> (#[trigger] self.sent_columns[s])
                 < self.columns.len()
+        &&& self.pair matches Some(pair) ==> {
+            &&& 0 <= pair.first < self.key_sets.len()
+            &&& 0 <= pair.second < self.key_sets.len()
+        }
+    }
+
+    /// Whether the keys of a row for the two filters of the pair are allowed together.
+    pub open spec fn passes_pair(self, row: Row) -> bool {
+        self.pair matches Some(pair) ==> is_allowed_key(
+            pair.keys,
+            combined_value(
+                row[self.filter_columns[pair.first] as int],
+                row[self.filter_columns[pair.second] as int],
+                pair.factor,
+            ),
+        )
     }
 
     /// Whether a row with `columns` holds allowed keys in the columns of the first `count`
@@ -593,9 +912,11 @@ impl Selection {
                 )
     }
 
-    /// Whether a row with `columns` holds an allowed key in the column of every filter.
+    /// Whether a row with `columns` holds an allowed key in the column of every filter, and
+    /// allowed keys for the pair.
     pub open spec fn passes(self) -> spec_fn(Row) -> bool {
-        self.passes_first(self.key_sets.len() as int)
+        |row: Row|
+            (self.passes_first(self.key_sets.len() as int))(row) && self.passes_pair(row)
     }
 
     /// Whether no row of a row group holds an allowed key of filter `f`.
@@ -1253,12 +1574,102 @@ fn read_values_at_rows(
     Ok(values)
 }
 
+/// Positions of the rows that pass a test are those of an equal test.
+proof fn same_tests_pass_the_same(
+    indexes: Seq<u32>,
+    rows: Seq<Row>,
+    passes: spec_fn(Row) -> bool,
+    other: spec_fn(Row) -> bool,
+    end: int,
+)
+    requires
+        are_passing_positions(indexes, rows, passes, end),
+        forall|row: Row| #[trigger] passes(row) == other(row),
+    ensures
+        are_passing_positions(indexes, rows, other, end),
+{
+    assert forall|i: int| 0 <= i < indexes.len() implies 0 <= #[trigger] indexes[i] < end && other(
+        rows[indexes[i] as int],
+    ) by {
+        assert(passes(rows[indexes[i] as int]));
+    }
+    assert forall|position: u32|
+        position < end && #[trigger] other(rows[position as int]) implies indexes.contains(
+        position,
+    ) by {
+        assert(passes(rows[position as int]));
+    }
+}
+
+/// Keeps of the keys of each filter those at `sources`: the rows at `indexes` had them, and
+/// those at `kept` are left.
+fn pick_keys_of_filters(
+    keys: &mut Vec<Vec<i32>>,
+    sources: &Vec<u32>,
+    Ghost(rows): Ghost<Seq<Row>>,
+    Ghost(indexes): Ghost<Seq<u32>>,
+    Ghost(kept): Ghost<Seq<u32>>,
+    Ghost(filter_columns): Ghost<Seq<usize>>,
+)
+    requires
+        old(keys).len() <= filter_columns.len(),
+        are_keys_of_filters(old(keys)@, rows, indexes, filter_columns),
+        sources.len() == kept.len(),
+        forall|a: int|
+            0 <= a < kept.len() ==> (#[trigger] sources[a]) < indexes.len() && kept[a]
+                == indexes[sources[a] as int],
+    ensures
+        final(keys).len() == old(keys).len(),
+        are_keys_of_filters(final(keys)@, rows, kept, filter_columns),
+{
+    let count = keys.len();
+    let mut g: usize = 0;
+    while g < count
+        invariant
+            g <= count == keys.len() == old(keys).len(),
+            sources.len() == kept.len(),
+            forall|a: int|
+                0 <= a < kept.len() ==> (#[trigger] sources[a]) < indexes.len() && kept[a]
+                    == indexes[sources[a] as int],
+            forall|h: int|
+                0 <= h < g ==> are_keys_of_rows(
+                    (#[trigger] keys[h])@,
+                    rows,
+                    kept,
+                    filter_columns[h] as int,
+                ),
+            forall|h: int|
+                g <= h < count ==> are_keys_of_rows(
+                    (#[trigger] keys[h])@,
+                    rows,
+                    indexes,
+                    filter_columns[h] as int,
+                ),
+        decreases count - g,
+    {
+        let ghost earlier = keys[g as int]@;
+        let picked = pick_keys(&keys[g], sources);
+        proof {
+            let column = filter_columns[g as int] as int;
+            assert(are_keys_of_rows(earlier, rows, indexes, column));
+            assert forall|a: int| 0 <= a < picked.len() implies rows[kept[a] as int][column]
+                == Value::Integer(#[trigger] picked[a] as int) by {
+                let k = sources[a] as int;
+                assert(picked[a] == earlier[k]);
+            }
+        }
+        keys.set(g, picked);
+        g += 1;
+    }
+}
+
 /// Reads what is sent of `range`: the columns `sent_columns` of the rows that hold allowed keys
 /// in `filter_columns`. Fails if the range has more rows than a new column can have.
 fn select_rows_of_range(
     state: &mut SelectorState,
     filter_columns: &Vec<usize>,
     filters: &Vec<AllowedKeys>,
+    pair: &Option<PairOfFilters>,
     sent_columns: &Vec<usize>,
     sent_filters: &Vec<Option<usize>>,
     column_types: &Vec<Type>,
@@ -1272,7 +1683,8 @@ fn select_rows_of_range(
         filter_columns@ == selection@.filter_columns,
         sent_columns@ == selection@.sent_columns,
         column_types@ == selection@.column_types,
-        are_filters_of(filters@, selection@.key_sets),
+        are_filters_for(filters@, selection@),
+        is_pair_of(*pair, selection@.pair),
         are_filters_of_sent(sent_filters@, filter_columns@, sent_columns@),
         old(state).is_valid(selection@),
         is_range_of(*range, selection@.table, selection@.columns),
@@ -1408,12 +1820,14 @@ fn select_rows_of_range(
     }
     keys.push(found);
     let mut f: usize = 1;
-    while f < filters.len() && state.positions.len() > 0
+    let filter_count = filter_columns.len();
+    while f < filter_count && state.positions.len() > 0
         invariant
             selection.is_valid(),
             filter_columns@ == selection.filter_columns,
             column_types@ == selection.column_types,
-            are_filters_of(filters@, selection.key_sets),
+            are_filters_for(filters@, selection),
+            filter_count == filter_columns.len(),
             state.is_valid(selection),
             rows == range.requested_rows(),
             has_positions_from(*range, first as int, count as int),
@@ -1421,13 +1835,13 @@ fn select_rows_of_range(
             first + count <= u32::MAX,
             range.request().columns.len() == selection.columns.len(),
             types_of(*range) == selection.column_types,
-            1 <= f <= filters.len(),
+            1 <= f <= filter_count,
             state.positions.len() <= count,
             are_at(state.positions@, indexes, first as int),
             are_passing_positions(indexes, rows, selection.passes_first(f as int), count as int),
             keys.len() == f,
             are_keys_of_filters(keys@, rows, indexes, selection.filter_columns),
-        decreases filters.len() - f,
+        decreases filter_count - f,
     {
         let column = filter_columns[f];
         let at = RowsToRead::At(state.positions.as_slice());
@@ -1545,13 +1959,87 @@ fn select_rows_of_range(
         }
         f += 1;
     }
+    let ghost mut tested = selection.passes_first(f as int);
+    if state.positions.len() > 0 {
+        let ghost passes_before = selection.passes_first(f as int);
+        let ghost passes = selection.passes();
+        if let Some(pair) = pair {
+            proof {
+                assert(are_keys_of_rows(
+                    keys[pair.first as int]@,
+                    rows,
+                    indexes,
+                    selection.filter_columns[pair.first as int] as int,
+                ));
+                assert(are_keys_of_rows(
+                    keys[pair.second as int]@,
+                    rows,
+                    indexes,
+                    selection.filter_columns[pair.second as int] as int,
+                ));
+            }
+            let combined = combine_each(&keys[pair.first], &keys[pair.second], pair.factor);
+            let values = create_key_column(&mut state.memory.batches, &combined)?;
+            let ghost test = selection.pair->Some_0;
+            proof {
+                let first_keys = keys[pair.first as int]@;
+                let second_keys = keys[pair.second as int]@;
+                assert forall|k: int| 0 <= k < indexes.len() implies passes(
+                    rows[#[trigger] indexes[k] as int],
+                ) == is_allowed_key(test.keys, values.values()[k]) by {
+                    let row = rows[indexes[k] as int];
+                    assert(row[selection.filter_columns[test.first] as int] == Value::Integer(
+                        first_keys[k] as int,
+                    ));
+                    assert(row[selection.filter_columns[test.second] as int] == Value::Integer(
+                        second_keys[k] as int,
+                    ));
+                    assert(values.values()[k] == Value::Integer(combined[k] as int));
+                    assert(passes_before(row));
+                }
+            }
+            let mut found: Vec<i32> = Vec::new();
+            state.sources.clear();
+            let left = keep_allowed_rows(
+                &values,
+                &filters[filter_count],
+                first,
+                &mut state.positions,
+                &mut state.sources,
+                &mut found,
+                Ghost(test.keys),
+                Ghost(indexes),
+                Ghost(rows),
+                Ghost(passes_before),
+                Ghost(passes),
+            );
+            pick_keys_of_filters(
+                &mut keys,
+                &state.sources,
+                Ghost(rows),
+                Ghost(indexes),
+                Ghost(left@),
+                Ghost(selection.filter_columns),
+            );
+            proof {
+                indexes = left@;
+            }
+        } else {
+            proof {
+                same_tests_pass_the_same(indexes, rows, passes_before, passes, count as int);
+            }
+        }
+        proof {
+            tested = passes;
+        }
+    }
     if state.positions.len() == 0 {
         proof {
             assert(indexes =~= Seq::<u32>::empty());
             assert forall|i: int| 0 <= i < rows.len() implies !(selection.passes())(
                 #[trigger] rows[i],
             ) by {
-                if (selection.passes_first(f as int))(rows[i]) {
+                if tested(rows[i]) {
                     assert(indexes.contains(i as u32));
                 }
             }
@@ -1692,6 +2180,8 @@ pub struct RowSelector {
     filter_columns: Vec<usize>,
     /// The flags of the keys of each filter. All workers can hold the same ones.
     filters: Arc<Vec<AllowedKeys>>,
+    /// The filters whose keys are tested together. The flags for that come last in `filters`.
+    pair: Option<PairOfFilters>,
     sent_columns: Vec<usize>,
     /// For each column that is sent, the filter of the same column, if there is one: its keys
     /// are sent as they were read for the filter.
@@ -1726,7 +2216,8 @@ impl RowSelector {
         &&& self.filter_columns@ == self.selection@.filter_columns
         &&& self.sent_columns@ == self.selection@.sent_columns
         &&& self.column_types@ == self.selection@.column_types
-        &&& are_filters_of(self.filters@, self.selection@.key_sets)
+        &&& are_filters_for(self.filters@, self.selection@)
+        &&& is_pair_of(self.pair, self.selection@.pair)
         &&& are_filters_of_sent(self.sent_filters@, self.filter_columns@, self.sent_columns@)
         &&& self.selection@.can_prune_with(self.pruning)
         &&& self.state.is_valid(self.selection@)
@@ -1736,6 +2227,7 @@ impl RowSelector {
     pub fn create(
         filters: Arc<Vec<AllowedKeys>>,
         filter_columns: Vec<usize>,
+        pair: Option<PairOfFilters>,
         sent_columns: Vec<usize>,
         column_types: Vec<Type>,
         pruning: Option<RowGroupFilter>,
@@ -1747,7 +2239,8 @@ impl RowSelector {
             filter_columns@ == selection@.filter_columns,
             sent_columns@ == selection@.sent_columns,
             column_types@ == selection@.column_types,
-            are_filters_of(filters@, selection@.key_sets),
+            are_filters_for(filters@, selection@),
+            is_pair_of(pair, selection@.pair),
         ensures
             selector.is_valid(),
             selector.selection() == selection@,
@@ -1795,6 +2288,7 @@ impl RowSelector {
         RowSelector {
             filter_columns,
             filters,
+            pair,
             sent_columns,
             sent_filters,
             column_types,
@@ -1824,6 +2318,7 @@ impl RowSelector {
             &mut self.state,
             &self.filter_columns,
             &self.filters,
+            &self.pair,
             &self.sent_columns,
             &self.sent_filters,
             &self.column_types,
@@ -1883,6 +2378,7 @@ impl SelectRows {
             sent_columns@ == selection@.sent_columns,
             column_types@ == selection@.column_types,
             are_filters_of(filters@, selection@.key_sets),
+            selection@.pair is None,
         ensures
             operator.invariant(),
             operator.definition() == selects_rows(selection@),
@@ -1891,6 +2387,7 @@ impl SelectRows {
         let selector = RowSelector::create(
             Arc::new(filters),
             filter_columns,
+            None,
             sent_columns,
             column_types,
             pruning,

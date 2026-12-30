@@ -45,6 +45,7 @@ mod page_prune_row_groups;
 mod page_ranges;
 mod page_requested_ranges;
 mod page_select_for_plan;
+mod page_select_pairs;
 mod page_select_requested;
 mod page_select_rows;
 mod plan_parts;
@@ -78,17 +79,23 @@ use self::kit_join_sides::join_keeping_first;
 use self::kit_order::{sort_keys, sort_rows};
 use self::kit_pick::pick_columns_of;
 use self::kit_rows::{return_in_order, sends_exactly, sends_in_order};
-use self::kit_scalar::ExecNumberType;
+use self::kit_distinct_keys::scanned_numbers_are_numbers;
+use self::kit_scalar::{ExecNumberType, int32_numbers};
 use self::kit_scan::scan_rows;
 use self::kit_share::{run_with_source, share_rows};
-use self::kit_value::read_int32_constant;
+use self::kit_value::{ExecValue, read_int32_constant};
 use self::left_out_rows::{
-    addresses_near_stores, customers_near_stores, has_zip_of_store, have_widths, is_buyer,
+    STORE_FACTOR, addresses_near_stores, customer_and_store, customer_and_zip,
+    customer_with_store, customers_near_stores, has_numbers, has_zip_of_store, have_widths,
+    is_buyer, is_home, is_store_at_zip, keys_of_sales, neighbors_of_stores, number_of_pair,
+    numbers_of_neighbors, zips_of_customers,
     is_home_at_zip, returns_of_neighbors, rows_that_matter, rows_that_matter_make_the_same,
     sales_to_neighbors, store_sales_to_neighbors, ticket_alone, ticket_zip_and_address,
     tickets_near_home, tickets_of_neighbors,
 };
 use self::page_select_for_plan::select_rows_with_keys;
+use self::page_select_pairs::select_rows_with_keys_and_pairs;
+use self::page_select_rows::PairOfFilters;
 use self::plan_parts::{
     JoinedRows, address_columns, all_five_columns, average_of_sums, big_spenders,
     big_spenders_in_order, bound_of_sums, by_names, customer_columns, customer_store_and_item,
@@ -117,7 +124,10 @@ use sql_semantics::sql::function::PivotFunction;
 use sql_semantics::sql::number::ArithmeticOperator;
 use sql_semantics::sql::join::{product, semi_join};
 use sql_semantics::sql::operator::{filter, project, read_columns};
-use sql_semantics::sql::value::{Row, Rows};
+use sql_semantics::facts::projected_rows::projected_row_has_a_source;
+use sql_semantics::pipeline::column_value::is_null_or;
+use sql_semantics::sql::operator::evaluate_each;
+use sql_semantics::sql::value::{Row, Rows, Value};
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -191,8 +201,83 @@ fn find_stores_of_market(
     pick_columns_of(in_market, columns, Ghost(types@))
 }
 
+/// The type of the number of a pair.
+spec fn number_types() -> Seq<Type> {
+    seq![Type::Int32]
+}
+
+/// The numbers of the customers near stores, each with the stores that have the zip of the
+/// address.
+fn number_neighbors(
+    customers: RecordBatchOperatorSpec,
+    addresses: RecordBatchOperatorSpec,
+    stores: RecordBatchOperatorSpec,
+    Ghost(all): Ghost<JoinedRows>,
+) -> (numbers: RecordBatchOperatorSpec)
+    requires
+        customers.worker_count() == addresses.worker_count() == stores.worker_count(),
+        sends_exactly(customers, customers_near_stores(all), customer_types()),
+        sends_exactly(addresses, addresses_near_stores(all), address_types()),
+        sends_exactly(stores, all.stores, store_types()),
+    ensures
+        numbers.worker_count() == customers.worker_count(),
+        sends_exactly(numbers, numbers_of_neighbors(all), number_types()),
+{
+    let customer_types = create_customer_types();
+    let address_types = create_address_types();
+    let store_types = create_store_types();
+    let (keys, keys_of_addresses) = (vec![1], vec![0]);
+    let (kept, kept_of_addresses) = (vec![0], vec![2]);
+    let with_zip_types = vec![Type::Int32, Type::Utf8];
+    proof {
+        assert(equal_columns(keys@, 5, keys_of_addresses@) =~= is_home());
+        assert(joined_columns(kept@, 5, kept_of_addresses@) =~= customer_and_zip());
+        assert(pick_columns(customer_types@, kept@) + pick_columns(
+            address_types@,
+            kept_of_addresses@,
+        ) =~= with_zip_types@);
+    }
+    let with_zips = join_on_equal_columns(
+        customers,
+        addresses,
+        (&customer_types, &address_types),
+        (keys, keys_of_addresses),
+        (kept, kept_of_addresses),
+    );
+    assert(sends_exactly(with_zips, zips_of_customers(all), with_zip_types@));
+    let (keys, keys_of_stores) = (vec![1], vec![1]);
+    let (kept, kept_of_stores) = (vec![0], vec![0]);
+    let pair_types = vec![Type::Int32, Type::Int32];
+    proof {
+        assert(equal_columns(keys@, 2, keys_of_stores@) =~= is_store_at_zip());
+        assert(joined_columns(kept@, 2, kept_of_stores@) =~= customer_and_store());
+        assert(pick_columns(with_zip_types@, kept@) + pick_columns(store_types@, kept_of_stores@)
+            =~= pair_types@);
+    }
+    let pairs = join_on_equal_columns(
+        with_zips,
+        stores,
+        (&with_zip_types, &store_types),
+        (keys, keys_of_stores),
+        (kept, kept_of_stores),
+    );
+    assert(sends_exactly(pairs, neighbors_of_stores(all), pair_types@));
+    let moved = arithmetic(
+        column(1),
+        ArithmeticOperator::Multiply,
+        constant(ExecValue::Integer(STORE_FACTOR as i128)),
+        int32_numbers(),
+    );
+    let outputs = vec![arithmetic(column(0), ArithmeticOperator::Add, moved, int32_numbers())];
+    assert(expression_views(outputs@) =~= number_of_pair());
+    let types = vec![Type::Int32];
+    assert(types@ =~= number_types());
+    compute_rows(pairs, outputs, &pair_types, &types)
+}
+
 /// The sales of the stores to the customers near them: of all sales, those with the key of a
-/// store in the column of the store and the key of such a customer in that of the customer.
+/// store in the column of the store and the key of such a customer in that of the customer,
+/// and with the number of a pair that belongs together.
 /// The stores are the first filter, which is tested for every sale. With the customers first
 /// it takes as long.
 fn select_sales_to_neighbors(
@@ -200,14 +285,17 @@ fn select_sales_to_neighbors(
     tables: &[Arc<ParquetTable>],
     stores: RecordBatchOperatorSpec,
     customers: RecordBatchOperatorSpec,
+    numbers: RecordBatchOperatorSpec,
     Ghost(all): Ghost<JoinedRows>,
 ) -> (sales: RecordBatchOperatorSpec)
     requires
         are_tables_of_plan(tables@),
         stores.worker_count() == worker_count(*dispatcher),
         customers.worker_count() == worker_count(*dispatcher),
+        numbers.worker_count() == worker_count(*dispatcher),
         sends_exactly(stores, all.stores, store_types()),
         sends_exactly(customers, customers_near_stores(all), customer_types()),
+        sends_exactly(numbers, numbers_of_neighbors(all), number_types()),
         all.sales == project(rows_of_tables(tables@)[2], sale_columns()),
     ensures
         sales.worker_count() == worker_count(*dispatcher),
@@ -219,18 +307,20 @@ fn select_sales_to_neighbors(
     }
     let columns = vec![9, 2, 3, 7, 20];
     let types = create_sale_types();
-    let key_chains = vec![stores, customers];
-    let key_columns = vec![0, 0];
+    let key_chains = vec![stores, customers, numbers];
+    let key_columns = vec![0, 0, 0];
     let filter_columns = vec![3, 2];
-    let ghost key_rows = seq![all.stores, customers_near_stores(all)];
-    let ghost key_types = seq![store_types(), customer_types()];
+    let pair = PairOfFilters { first: 1, second: 0, factor: STORE_FACTOR };
+    let ghost key_rows = keys_of_sales(all);
+    let ghost key_types = seq![store_types(), customer_types(), number_types()];
     proof {
         assert(read_columns(columns@) =~= sale_columns());
         assert(pick_columns(tables[2].column_types(), columns@) =~= types@);
-        assert(key_columns@ =~= seq![0usize, 0]);
+        assert(pair == customer_with_store());
+        assert(key_columns@ =~= seq![0usize, 0, 0]);
         assert(filter_columns@ =~= seq![3usize, 2]);
     }
-    select_rows_with_keys(
+    select_rows_with_keys_and_pairs(
         dispatcher,
         &tables[2],
         columns,
@@ -238,6 +328,7 @@ fn select_sales_to_neighbors(
         key_chains,
         key_columns,
         filter_columns,
+        pair,
         Ghost(key_rows),
         Ghost(key_types),
     )
@@ -487,20 +578,64 @@ fn find_addresses_near_stores(
     )
 }
 
-/// The rows that the plan reads of each table have the columns that it reads.
-proof fn rows_of_plan_have_widths(tables: Seq<Rows>, constants: Row)
+/// The rows that the plan reads of each table have the columns that it reads, and numbers as
+/// their keys.
+proof fn rows_of_plan_have_widths(tables: Seq<Arc<ParquetTable>>, constants: Row)
+    requires
+        are_tables_of_plan(tables),
     ensures
-        have_widths(rows_of_plan(tables, constants)),
+        have_widths(rows_of_plan(rows_of_tables(tables), constants)),
 {
-    projected_rows_have_all_columns(
-        filter(project(tables[1], store_columns()), is_in_market(constants)),
-        store_without_market(),
-    );
-    projected_rows_have_all_columns(tables[2], sale_columns());
-    projected_rows_have_all_columns(tables[3], return_columns());
-    projected_rows_have_all_columns(tables[0], item_columns());
-    projected_rows_have_all_columns(tables[4], customer_columns());
-    projected_rows_have_all_columns(tables[5], address_columns());
+    let all_tables = rows_of_tables(tables);
+    let all = rows_of_plan(all_tables, constants);
+    let in_market = filter(project(all_tables[1], store_columns()), is_in_market(constants));
+    projected_rows_have_all_columns(in_market, store_without_market());
+    projected_rows_have_all_columns(all_tables[2], sale_columns());
+    projected_rows_have_all_columns(all_tables[3], return_columns());
+    projected_rows_have_all_columns(all_tables[0], item_columns());
+    projected_rows_have_all_columns(all_tables[4], customer_columns());
+    projected_rows_have_all_columns(all_tables[5], address_columns());
+    assert(accepts_table_types(1, tables[1].column_types()));
+    assert(accepts_table_types(2, tables[2].column_types()));
+    assert(accepts_table_types(4, tables[4].column_types()));
+    assert(all_tables[1] == table_rows(tables[1].rows_by_row_group()));
+    assert(all_tables[2] == table_rows(tables[2].rows_by_row_group()));
+    assert(all_tables[4] == table_rows(tables[4].rows_by_row_group()));
+    let of_stores = seq![0usize, 25, 10, 5, 24];
+    assert(read_columns(of_stores) =~= store_columns());
+    assert forall|store: Row| #[trigger] all.stores.count(store) > 0 implies store[0] == Value::Null
+        || store[0] is Integer by {
+        projected_row_has_a_source(in_market, store_without_market(), store);
+        let source = choose|source: Row| #[trigger]
+            in_market.count(source) > 0 && evaluate_each(store_without_market(), source) == store;
+        assert(project(all_tables[1], store_columns()).count(source) > 0);
+        scanned_numbers_are_numbers(&*tables[1], of_stores, source);
+        assert(tables[1].column_types()[of_stores[0] as int] == Type::Int32);
+        assert(is_null_or::<i32>(source, 0));
+        assert(store[0] == source[0]);
+    }
+    let of_customers = seq![0usize, 4, 14, 9, 8];
+    assert(read_columns(of_customers) =~= customer_columns());
+    assert forall|customer: Row| #[trigger] all.customers.count(customer) > 0 implies customer[0]
+        == Value::Null || customer[0] is Integer by {
+        scanned_numbers_are_numbers(&*tables[4], of_customers, customer);
+        assert(tables[4].column_types()[of_customers[0] as int] == Type::Int32);
+        assert(is_null_or::<i32>(customer, 0));
+    }
+    let of_sales = seq![9usize, 2, 3, 7, 20];
+    assert(read_columns(of_sales) =~= sale_columns());
+    assert forall|sale: Row| #[trigger] all.sales.count(sale) > 0 implies (sale[2] == Value::Null
+        || sale[2] is Integer) && (sale[3] == Value::Null || sale[3] is Integer) by {
+        scanned_numbers_are_numbers(&*tables[2], of_sales, sale);
+        assert(tables[2].column_types()[of_sales[2] as int] == Type::Int32);
+        assert(tables[2].column_types()[of_sales[3] as int] == Type::Int32);
+        assert(is_null_or::<i32>(sale, 2));
+        assert(is_null_or::<i32>(sale, 3));
+    }
+    assert(has_numbers(all.stores, 0));
+    assert(has_numbers(all.customers, 0));
+    assert(has_numbers(all.sales, 2));
+    assert(has_numbers(all.sales, 3));
 }
 
 /// The sales of the stores. The plan has the stores first: they are the side that is kept in
@@ -960,19 +1095,23 @@ pub fn answer_plan(
     proof {
         plan_is_sorted_big_spenders(all_tables, given, functions@);
         assert(functions[0].argument_types() =~= seq![Type::Utf8]);
-        rows_of_plan_have_widths(all_tables, given);
+        rows_of_plan_have_widths(tables@, given);
     }
 
-    // The stores of the market have three readers: the addresses with their zips, the scan of
-    // the sales, which has to know their keys, and the join of the sales with them.
+    // The stores of the market have four readers: the addresses with their zips, the scan of
+    // the sales, which has to know their keys, the pairs with their customers, and the join of
+    // the sales with them.
     let stores = find_stores_of_market(dispatcher, constants, tables);
-    let (mut store_readers, shared_stores) = share_rows(stores, 3);
+    let (mut store_readers, shared_stores) = share_rows(stores, 4);
     let ghost all_store_readers = store_readers@;
+    let stores_of_pairs = store_readers.pop().unwrap();
     let stores_of_sales = store_readers.pop().unwrap();
     let stores_with_keys = store_readers.pop().unwrap();
     let stores_with_zips = store_readers.pop().unwrap();
     proof {
+        assert(stores_of_pairs == all_store_readers[3]);
         assert(stores_of_sales == all_store_readers[2]);
+        assert(sends_exactly(stores_of_pairs, all.stores, store_types()));
         assert(stores_with_keys == all_store_readers[1]);
         assert(stores_with_zips == all_store_readers[0]);
         assert(sends_exactly(stores_of_sales, all.stores, store_types()));
@@ -980,21 +1119,24 @@ pub fn answer_plan(
         assert(sends_exactly(stores_with_zips, all.stores, store_types()));
     }
 
-    // The addresses with the zip of such a store: for the scan of the customers, and for the
-    // last join.
+    // The addresses with the zip of such a store: for the scan of the customers, for the pairs
+    // and the tickets, and for the last join.
     let near_addresses = find_addresses_near_stores(
         dispatcher,
         tables,
         stores_with_zips,
         Ghost(all),
     );
-    let (mut address_readers, shared_addresses) = share_rows(near_addresses, 3);
+    let (mut address_readers, shared_addresses) = share_rows(near_addresses, 4);
     let ghost all_address_readers = address_readers@;
+    let addresses_of_pairs = address_readers.pop().unwrap();
     let addresses_of_tickets = address_readers.pop().unwrap();
     let addresses_of_sales = address_readers.pop().unwrap();
     let addresses_with_keys = address_readers.pop().unwrap();
     proof {
+        assert(addresses_of_pairs == all_address_readers[3]);
         assert(addresses_of_tickets == all_address_readers[2]);
+        assert(sends_exactly(addresses_of_pairs, kept.addresses, address_types()));
         assert(addresses_of_sales == all_address_readers[1]);
         assert(addresses_with_keys == all_address_readers[0]);
         assert(sends_exactly(addresses_of_tickets, kept.addresses, address_types()));
@@ -1010,13 +1152,16 @@ pub fn answer_plan(
         addresses_with_keys,
         Ghost(all),
     );
-    let (mut customer_readers, shared_customers) = share_rows(near_customers, 3);
+    let (mut customer_readers, shared_customers) = share_rows(near_customers, 4);
     let ghost all_customer_readers = customer_readers@;
+    let customers_of_pairs = customer_readers.pop().unwrap();
     let customers_of_tickets = customer_readers.pop().unwrap();
     let customers_of_sales = customer_readers.pop().unwrap();
     let customers_with_keys = customer_readers.pop().unwrap();
     proof {
+        assert(customers_of_pairs == all_customer_readers[3]);
         assert(customers_of_tickets == all_customer_readers[2]);
+        assert(sends_exactly(customers_of_pairs, kept.customers, customer_types()));
         assert(customers_of_sales == all_customer_readers[1]);
         assert(customers_with_keys == all_customer_readers[0]);
         assert(sends_exactly(customers_of_tickets, kept.customers, customer_types()));
@@ -1025,12 +1170,21 @@ pub fn answer_plan(
     }
 
     // The sales of the stores to these customers: for the scan of the returns, which has to
-    // know their tickets, and for the join with the returns.
+    // know their tickets, and for the join with the returns. The scan is also given which
+    // customer lives near which store, so that it reads the other columns only of sales to a
+    // customer who lives near the store of the sale.
+    let numbers = number_neighbors(
+        customers_of_pairs,
+        addresses_of_pairs,
+        stores_of_pairs,
+        Ghost(all),
+    );
     let sales = select_sales_to_neighbors(
         dispatcher,
         tables,
         stores_with_keys,
         customers_with_keys,
+        numbers,
         Ghost(all),
     );
     let sales_of_market = join_stores_with_sales(
