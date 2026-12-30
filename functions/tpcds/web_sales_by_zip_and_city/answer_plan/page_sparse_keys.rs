@@ -11,6 +11,7 @@
 //! A column that is stored in another way is left to the reader of the spec library:
 //! `read_keys_at_rows` returns `None` then.
 
+use super::page_level_counts::{count_ones_below, has_bit, is_bit_set, ones_below};
 use super::page_column_rows::are_values_in_rows;
 use super::page_key_rows::a_page_has_the_value;
 use super::page_levels::{LevelCursor, LevelPlace, level_says, values_before};
@@ -339,6 +340,7 @@ fn find_values_of_rows(
     let row_count = positions.len();
     let mut cursor = LevelCursor::restore(level_bytes, place, max_level, row, values_done);
     let start_values = cursor.count_values();
+    let last_row = base + (positions[row_count - 1] as usize - first);
     let mut k: usize = 0;
     while k < row_count
         invariant
@@ -348,11 +350,13 @@ fn find_values_of_rows(
             start_values == values_done@,
             base + count <= usize::MAX,
             k <= row_count == positions.len() == value_of_row.len(),
+            row_count > 0,
+            last_row == base + (positions[row_count - 1] - first),
             forall|k: int| 0 <= k < positions.len() ==> first <= #[trigger] positions[k] < first + count,
             forall|j: int, k: int|
                 0 <= j < k < positions.len() ==> #[trigger] positions[j] < #[trigger] positions[k],
-            k == 0 ==> cursor.row() <= base,
-            k > 0 ==> cursor.row() == base + (positions[k - 1] - first) + 1,
+            k < row_count ==> cursor.row() <= base + (positions[k as int] - first),
+            k == row_count ==> cursor.row() == last_row + 1,
             forall|j: int|
                 0 <= j < k ==> is_value_of_row(
                     level_bytes@,
@@ -364,48 +368,101 @@ fn find_values_of_rows(
         decreases row_count - k,
     {
         let target = base + (positions[k] as usize - first);
-        proof {
-            if k > 0 {
-                assert(positions[k - 1] < positions[k as int]);
-            }
-        }
         let passed = cursor.count_rows();
         cursor.skip_rows(target - passed)?;
         proof {
-            cursor.values_are_counted();
+            if k < row_count - 1 {
+                assert(positions[k as int] < positions[row_count - 1]);
+            }
         }
         let earlier = cursor.count_values();
-        let has_key = cursor.next()?;
-        let ghost values_before_this = value_of_row@;
-        if has_key {
-            if earlier < start_values || earlier - start_values >= u32::MAX as usize {
-                return Err(create_error("a page has more values than can be counted"));
-            }
-            value_of_row[k] = (earlier - start_values) as u32;
-        } else {
-            value_of_row[k] = u32::MAX;
+        // Rows that are asked for are often next to each other, so the marks of the next rows
+        // are read once for all of them.
+        let (taken, bits) = cursor.take_word(last_row - target + 1)?;
+        if earlier < start_values || earlier - start_values >= u32::MAX as usize - 32 {
+            return Err(create_error("a page has more values than can be counted"));
         }
-        proof {
-            assert(is_value_of_row(
-                level_bytes@,
-                max_level@,
-                base + (positions[k as int] - first),
-                start_values as int,
-                value_of_row[k as int],
-            ));
-            assert forall|j: int| 0 <= j < k + 1 implies is_value_of_row(
-                level_bytes@,
-                max_level@,
-                base + (positions[j] - first),
-                start_values as int,
-                #[trigger] value_of_row[j],
-            ) by {
-                if j < k {
-                    assert(value_of_row[j] == values_before_this[j]);
+        let before = (earlier - start_values) as u32;
+        let ghost first_of_word = k;
+        let mut is_in_word = true;
+        while k < row_count && is_in_word
+            invariant
+                base + count <= usize::MAX,
+                first_of_word <= k <= row_count == positions.len() == value_of_row.len(),
+                first_of_word < row_count,
+                target == base + (positions[first_of_word as int] - first),
+                k == first_of_word ==> is_in_word,
+                0 < taken <= 32,
+                last_row == base + (positions[row_count - 1] - first),
+                target + taken <= last_row + 1,
+                before == earlier - start_values,
+                before < u32::MAX - 32,
+                forall|k: int|
+                    0 <= k < positions.len() ==> first <= #[trigger] positions[k] < first + count,
+                forall|j: int, k: int|
+                    0 <= j < k < positions.len() ==> #[trigger] positions[j] < #[trigger] positions[k],
+                forall|j: nat|
+                    j < taken ==> {
+                        &&& #[trigger] level_says(level_bytes@, max_level@, (target + j) as nat)
+                            == Some(is_bit_set(bits, j))
+                        &&& values_before(level_bytes@, max_level@, (target + j) as nat) == earlier
+                            + ones_below(bits, j)
+                    },
+                !is_in_word ==> k < row_count && base + (positions[k as int] - first) >= target
+                    + taken,
+                forall|j: int|
+                    first_of_word <= j < k ==> base + (#[trigger] positions[j] - first) < target
+                        + taken,
+                forall|j: int|
+                    0 <= j < k ==> is_value_of_row(
+                        level_bytes@,
+                        max_level@,
+                        base + (positions[j] - first),
+                        start_values as int,
+                        #[trigger] value_of_row[j],
+                    ),
+            decreases row_count - k + if is_in_word { 1int } else { 0 },
+        {
+            proof {
+                if first_of_word < k {
+                    assert(positions[first_of_word as int] < positions[k as int]);
                 }
             }
+            let offset = base + (positions[k] as usize - first) - target;
+            if offset >= taken {
+                is_in_word = false;
+            } else {
+                let ghost values_before_this = value_of_row@;
+                proof {
+                    assert(level_says(level_bytes@, max_level@, (target + offset as nat) as nat)
+                        == Some(is_bit_set(bits, offset as nat)));
+                }
+                value_of_row[k] = if has_bit(bits, offset) {
+                    before + count_ones_below(bits, offset) as u32
+                } else {
+                    u32::MAX
+                };
+                proof {
+                    assert forall|j: int| 0 <= j < k + 1 implies is_value_of_row(
+                        level_bytes@,
+                        max_level@,
+                        base + (positions[j] - first),
+                        start_values as int,
+                        #[trigger] value_of_row[j],
+                    ) by {
+                        if j < k {
+                            assert(value_of_row[j] == values_before_this[j]);
+                        }
+                    }
+                }
+                k += 1;
+            }
         }
-        k += 1;
+        proof {
+            if k == row_count {
+                assert(base + (positions[row_count - 1] - first) < target + taken);
+            }
+        }
     }
     let new_values = cursor.count_values();
     if new_values < start_values {

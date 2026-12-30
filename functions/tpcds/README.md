@@ -49,7 +49,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `bulk_shoppers` | q34 | 0.55 s | 0.135 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.163 s | the same 100 rows in the same order; also for other households, years and cities (0.12 s to 0.19 s), and for a NULL city. With a limit of 60,000 the first run finds too few rows and the sales to all customers are read: 0.52 s, the same rows as the plan |
 | `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.101 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
-| `big_spenders_on_a_color` | q24 | 2.52 s | 0.55 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.64 s) |
+| `big_spenders_on_a_color` | q24 | 2.52 s | 0.50 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.58 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
 | `store_item_averages_by_shopper` | q07 | 0.41 s | 0.11 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
 | `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.072 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
@@ -312,6 +312,15 @@ Notes:
   `customers_returning_most_on_web`, `item_revenue_shares_by_class`,
   `items_selling_alike_across_channels` and `states_buying_costly_items`, and
   `items_in_stock_sold_by_catalog` and `web_sales_by_zip_and_city`, did not, and keep theirs.
+- The rows that a filter keeps are often next to each other, as the rows of a ticket are. The
+  selective scan uses that in two places. `find_rows_of_values` (`page_key_rows.rs`) lists
+  four neighbouring rows at once, and passes the rows between tickets 32 and 8 at a time
+  instead of one by one. `find_values_of_rows` (`page_sparse_keys.rs`) reads the marks of up to
+  32 rows at once to find which of the rows have a value. `big_spenders_on_a_color`, where 214
+  million sales pass the first filter, went from 0.57 s to 0.50 s. The other plans that take
+  these files gained 0% to 3%. `catalog_shipping_delays` got slower (0.092 s to 0.096 s) and
+  keeps its files. In seven plans the prover reaches its limit on a loop of
+  `page_key_rows.rs`, so these keep their files too.
 - `big_spenders_on_a_color` is a plan on the kit. pivot joins the sales of the market's stores
   with all returns before the customer's zip leaves few of them. The function first finds the
   customers who live in a zip of one of the stores, and selects the sales by store and by

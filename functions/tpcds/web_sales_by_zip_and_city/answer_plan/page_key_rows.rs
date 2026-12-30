@@ -666,6 +666,53 @@ proof fn a_miss_is_not_listed(
 {
 }
 
+/// Goes past parts of `len` rows as long as no part can have the row that has a key and `wanted`
+/// rows with a key before it. Gives the row it got to, and how many rows before it have a key.
+#[inline(always)]
+fn pass_parts(
+    marks: &[u8],
+    done: usize,
+    count: usize,
+    row: usize,
+    keys_before: usize,
+    wanted: usize,
+    len: usize,
+) -> (passed: (usize, usize))
+    requires
+        0 < len <= 64,
+        done + count <= 8 * marks.len(),
+        done + count <= usize::MAX,
+        row <= count,
+        keys_before <= wanted,
+        keys_before == count_set_bits(marks@, done as int, row as nat),
+    ensures
+        row <= passed.0 <= count,
+        passed.1 <= wanted,
+        passed.1 == count_set_bits(marks@, done as int, passed.0 as nat),
+{
+    let mut at = row;
+    let mut seen = keys_before;
+    while wanted - seen >= len && count - at >= len
+        invariant
+            0 < len <= 64,
+            done + count <= 8 * marks.len(),
+            done + count <= usize::MAX,
+            row <= at <= count,
+            seen <= wanted,
+            seen == count_set_bits(marks@, done as int, at as nat),
+        decreases count - at,
+    {
+        let ones = count_set(marks, done + at, len);
+        proof {
+            set_bits_of_two_parts(marks@, done as int, at as nat, len as nat);
+            set_bits_are_bounded(marks@, done + at, len as nat);
+        }
+        seen += ones;
+        at += len;
+    }
+    (at, seen)
+}
+
 /// Goes on from the row at `row`, which has `keys_before` rows with a key before it among the
 /// rows from `done` on, to the row with a key that has `wanted` of them before it. The marks
 /// are counted a word at a time up to the word that has the row. It returns `count` if none of
@@ -692,25 +739,9 @@ fn find_row_with_keys_before(
             found as nat,
         ) == wanted,
 {
-    let mut at = row;
-    let mut seen = keys_before;
-    while wanted - seen >= 64 && count - at >= 64
-        invariant
-            done + count <= 8 * marks.len(),
-            done + count <= usize::MAX,
-            row <= at <= count,
-            seen <= wanted,
-            seen == count_set_bits(marks@, done as int, at as nat),
-        decreases count - at,
-    {
-        let ones = count_set(marks, done + at, 64);
-        proof {
-            set_bits_of_two_parts(marks@, done as int, at as nat, 64);
-            set_bits_are_bounded(marks@, done + at, 64);
-        }
-        seen += ones;
-        at += 64;
-    }
+    let (at, seen) = pass_parts(marks, done, count, row, keys_before, wanted, 64);
+    let (at, seen) = pass_parts(marks, done, count, at, seen, wanted, 32);
+    let (mut at, mut seen) = pass_parts(marks, done, count, at, seen, wanted, 8);
     while at < count
         invariant
             done + count <= 8 * marks.len(),
@@ -729,6 +760,22 @@ fn find_row_with_keys_before(
         at += 1;
     }
     count
+}
+
+/// Each of four marked rows has one marked row more before it than the row before it.
+proof fn four_marks_count_on(marks: Seq<u8>, first: int, row: nat)
+    requires
+        is_bit_set(marks, first + row),
+        is_bit_set(marks, first + row + 1),
+        is_bit_set(marks, first + row + 2),
+        is_bit_set(marks, first + row + 3),
+    ensures
+        count_set_bits(marks, first, row + 1) == count_set_bits(marks, first, row) + 1,
+        count_set_bits(marks, first, row + 2) == count_set_bits(marks, first, row) + 2,
+        count_set_bits(marks, first, row + 3) == count_set_bits(marks, first, row) + 3,
+        count_set_bits(marks, first, row + 4) == count_set_bits(marks, first, row) + 4,
+{
+    reveal_with_fuel(count_set_bits, 5);
 }
 
 /// Finds the rows of the keys that `hit_values` lists: `hit_values[a]` says how many rows with
@@ -826,6 +873,72 @@ fn find_rows_of_values(
             }
         }
         let ghost before = indexes;
+        if written - a >= 4 && count - row >= 4 && hit_values[a + 3] as usize == wanted + 3 && (
+        max_level == 0 || (has_mark_at(marks, done + row + 1) && has_mark_at(marks, done + row + 2)
+            && has_mark_at(marks, done + row + 3))) {
+            // Rows with an allowed key are often next to each other.
+            let at = (first + row) as u32;
+            let four_positions = [at, at + 1, at + 2, at + 3];
+            let four_keys = [
+                read_entry(dictionary, hit_places[a] as usize),
+                read_entry(dictionary, hit_places[a + 1] as usize),
+                read_entry(dictionary, hit_places[a + 2] as usize),
+                read_entry(dictionary, hit_places[a + 3] as usize),
+            ];
+            let ghost positions_before = positions@;
+            let ghost found_before = found@;
+            positions.extend_from_slice(&four_positions);
+            found.extend_from_slice(&four_keys);
+            proof {
+                let place = a as int;
+                assert(hit_values[place] < hit_values[place + 1]);
+                assert(hit_values[place + 1] < hit_values[place + 2]);
+                assert(hit_values[place + 2] < hit_values[place + 3]);
+                assert(positions@ =~= positions_before + four_positions@);
+                assert(found@ =~= found_before + four_keys@);
+                let next = seq![row as u32, (row + 1) as u32, (row + 2) as u32, (row + 3) as u32];
+                indexes = before + next;
+                if max_level > 0 {
+                    four_marks_count_on(marks@, done as int, row as nat);
+                }
+                assert forall|earlier: int| 0 <= earlier < a + 4 implies {
+                    &&& (#[trigger] indexes[earlier]) < row + 4
+                    &&& positions[earlier] == first + indexes[earlier]
+                    &&& has_key_at(marks@, max_level, done + indexes[earlier])
+                    &&& count_keys(marks@, max_level, done as int, indexes[earlier] as int)
+                        == hit_values[earlier]
+                    &&& found[earlier] == entry_key(dictionary@, hit_places[earlier] as int)
+                } by {
+                    if earlier < a {
+                        assert(indexes[earlier] == before[earlier]);
+                        assert(positions[earlier] == positions_before[earlier]);
+                        assert(found[earlier] == found_before[earlier]);
+                    } else {
+                        let step = earlier - a;
+                        assert(indexes[earlier] == next[step]);
+                        assert(positions[earlier] == four_positions[step]);
+                        assert(found[earlier] == four_keys[step]);
+                        assert(step == 0 || step == 1 || step == 2 || step == 3);
+                    }
+                }
+                assert forall|earlier: int, later: int| 0 <= earlier < later < a + 4 implies (
+                #[trigger] indexes[earlier]) < (#[trigger] indexes[later]) by {
+                    if earlier < a {
+                        assert(indexes[earlier] == before[earlier]);
+                    }
+                    if later < a {
+                        assert(indexes[later] == before[later]);
+                    }
+                }
+                if a + 4 < written {
+                    assert(hit_values[place + 3] < hit_values[place + 4]);
+                }
+            }
+            row += 4;
+            keys_before = wanted + 4;
+            a += 4;
+            continue ;
+        }
         positions.push((first + row) as u32);
         found.push(read_entry(dictionary, hit_places[a] as usize));
         proof {
