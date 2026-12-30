@@ -6,6 +6,8 @@ Proved parts that verified functions are made of. Nothing in the kit knows about
   arithmetic, unions, the sort and the limit. With them a plan is written by mirroring its
   definition node by node, and its proof is one assertion per node.
 - `page_*.rs`: a scan that decodes only the rows that have one of some keys (see "Reading pages").
+- the other files: facts about plans that read fewer rows or do their steps in another order, and
+  a few operators (see "Reading less than the plan").
 
 There is one copy of each file. A function names the ones it needs with `mod name;` in its
 `answer_plan.rs`, and `functions/function.py` puts them into the archive that pivot is sent. Every
@@ -321,3 +323,19 @@ stores differences where a column has too many distinct values in a row group fo
 Adding up cannot be left out, but writing the values can: `page_differences.rs` only adds up a
 part that has no row that is read, in registers, which takes about half the time of reading it.
 What is left of the time of either is mostly waiting for the bytes of the page.
+
+## Reading less than the plan
+
+| File | What it is for |
+| --- | --- |
+| `lost_rows_of_both.rs`, `lost_rows_of_filters.rs`, `group_lost_rows.rs` | rows that a scan left out, taken through joins, filters, projections and aggregates, for inputs whose rows are known exactly |
+| `lost_by_column.rs`, `column_values.rs` | the same where a row is left out because of the value in one column, and what is known of the values in a column |
+| `later_ids.rs`, `first_rows.rs` | a query that returns the first rows by an id only needs the rows up to a bound, if these are enough |
+| `fallback_gate.rs` | a second run that reads nothing unless the first one did not find enough rows |
+| `early_sums.rs`, `joined_sources.rs` | rows added up by their key before they are joined on it |
+| `repeated_rows.rs`, `distinct_rows.rs`, `unread_columns.rs` | a `GROUP BY` without functions does not count its rows; steps with fewer columns |
+| `see_wanted_keys.rs`, `seen_keys_chain.rs`, `semi_join_of_run.rs` | which of some keys a column has, read only until every key was seen |
+| `join_then_filter.rs` | a join on some of its conditions, and a filter with the others |
+| `first_value_of_rows.rs`, `mark_with_listed.rs` | a sub-query with one value; `text IN (..)` used as a value |
+| `date_bounds.rs`, `scanned_rows.rs`, `share_with_two.rs`, `chain_lists.rs` | the first and last key of a scan, published; what a scan reads; chains with two readers; several chains that send to one |
+| `keyed_rows.rs`, `joins_by_key.rs`, `key_groups.rs`, `row_facts.rs` | rows that have each key once, for operators that look rows up themselves |
