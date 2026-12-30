@@ -1,5 +1,5 @@
 use crate::GatherBarrier;
-use crate::memory::{MultiSlabBuffer, SlabAllocator, SlabVec};
+use crate::memory::{MultiSlabBuffer, QueryScratchBlock, SlabAllocator, SlabVec};
 use crate::operations::channels::Sender;
 use crate::operations::unary::join::JoinBuildFilter;
 use crate::operations::unary::join::JoinTable;
@@ -130,6 +130,7 @@ impl<K: JoinKey, const TRACK_MATCHED_BUILD_ROWS: bool, O>
         outputter: O,
         filter_arrays: WorkerFilterArrays,
         partitions: usize,
+        scratch_block: Arc<QueryScratchBlock>,
     ) -> Self {
         Self {
             key_columns,
@@ -139,7 +140,7 @@ impl<K: JoinKey, const TRACK_MATCHED_BUILD_ROWS: bool, O>
             // `partitions` is a power of two, so its trailing zeros are its log2.
             partition_shift: 64 - partitions.trailing_zeros(),
             build_row_batches: Vec::new(),
-            slab_allocator: SlabAllocator::new(false),
+            slab_allocator: SlabAllocator::new_in_scratch_block(scratch_block),
             outputter,
             saw_null_key: false,
             filter_arrays,

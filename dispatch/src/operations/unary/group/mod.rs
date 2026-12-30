@@ -121,7 +121,7 @@ pub use values::{
 };
 
 use crate::gather_barrier::GatherBarrier;
-use crate::memory::{SharedPartitionEvictor, Spiller};
+use crate::memory::{QueryScratchBlock, SharedPartitionEvictor, Spiller};
 use crate::operations::channels::Sender;
 use crate::operations::unary;
 use crate::operations::unary::group::hashtables::{
@@ -267,6 +267,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Group<K, V> {
         topk_threshold: Arc<TopKThreshold>,
         shared_bin_totals: Arc<SharedBinTotals>,
         evictor: SharedPartitionEvictor,
+        scratch_block: Arc<QueryScratchBlock>,
     ) -> Self {
         let shared_context = <V::SharedContext as SharedContext>::build(&value_slots, &value_arena);
         let value_output_types: Arc<[DataType]> =
@@ -291,6 +292,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Group<K, V> {
             radix,
             output::topk_pruning::prunable_topk_slot(output_limit, &value_slots),
             evictor,
+            scratch_block,
         );
         Self {
             key_cols,
@@ -561,6 +563,7 @@ mod tests {
                     topk_threshold.clone(),
                     shared_bin_totals.clone(),
                     evictor.clone(),
+                    Arc::new(QueryScratchBlock::new()),
                 )
             })
             .collect();
@@ -916,6 +919,7 @@ mod tests {
                     topk_threshold.clone(),
                     shared_bin_totals.clone(),
                     SharedPartitionEvictor::create_without_siblings(),
+                    Arc::new(QueryScratchBlock::new()),
                 )
             })
             .collect();

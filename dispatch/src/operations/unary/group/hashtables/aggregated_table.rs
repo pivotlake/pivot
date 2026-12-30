@@ -18,7 +18,9 @@
 
 use crate::RECORD_BATCH_SIZE;
 use crate::io::IORequesterError;
-use crate::memory::{NO_SLAB, SharedPartitionEvictor, SlabAllocator, SlabEntry, Spiller};
+use crate::memory::{
+    NO_SLAB, QueryScratchBlock, SharedPartitionEvictor, SlabAllocator, SlabEntry, Spiller,
+};
 use crate::operations::unary::group::RADIX_PARTITIONS;
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
 use crate::operations::unary::group::hashtables::hash_table::HashTable;
@@ -315,8 +317,9 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> AggregatedTable<K, V> {
         radix_config: RadixConfig,
         topk_aggregation_slot: Option<usize>,
         evictor: SharedPartitionEvictor,
+        scratch_block: Arc<QueryScratchBlock>,
     ) -> Self {
-        let mut allocator = SlabAllocator::new(true);
+        let mut allocator = SlabAllocator::new_in_scratch_block(scratch_block);
         let table = HashTable::new(&mut allocator, DEFAULT_CAPACITY, 0, &shared_context);
         Self {
             hash_state,
@@ -1058,6 +1061,7 @@ mod tests {
             SMALL_RADIX,
             None,
             SharedPartitionEvictor::create_without_siblings(),
+            Arc::new(QueryScratchBlock::new()),
         );
 
         // Unique keys make every post-switch fill 100% distinct, tripping the
@@ -1084,6 +1088,7 @@ mod tests {
             SMALL_RADIX,
             None,
             SharedPartitionEvictor::create_without_siblings(),
+            Arc::new(QueryScratchBlock::new()),
         );
 
         // Each key repeats twice back to back, so every fill dedups half its
@@ -1109,6 +1114,7 @@ mod tests {
             SMALL_RADIX,
             Some(0),
             SharedPartitionEvictor::create_without_siblings(),
+            Arc::new(QueryScratchBlock::new()),
         );
 
         // Deduplicating fills drain into buffers; every drained partial and
@@ -1136,6 +1142,7 @@ mod tests {
             SMALL_RADIX,
             Some(0),
             SharedPartitionEvictor::create_without_siblings(),
+            Arc::new(QueryScratchBlock::new()),
         );
 
         // Unique keys make every post-switch fill 100% distinct: the worker

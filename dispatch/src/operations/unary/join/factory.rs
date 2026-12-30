@@ -332,7 +332,7 @@ where
     type Unary =
         PipelineBreaker<RecordBatch, Out, JoinBuildConsumer<K, TRACK_MATCHED_BUILD_ROWS, O>>;
 
-    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(JoinBuildConsumer::new(
             self.key_columns,
             self.filter_columns,
@@ -340,6 +340,7 @@ where
             self.outputter,
             self.filter_arrays,
             self.partitions,
+            context.scratch_block.clone(),
         )))
     }
 }

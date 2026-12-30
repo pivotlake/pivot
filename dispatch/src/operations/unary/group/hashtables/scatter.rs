@@ -31,7 +31,7 @@ use std::marker::PhantomData;
 /// first one, which is kept small so a partition with a handful of rows wastes
 /// little.
 const SLAB_BYTES: usize = 64 * 1024;
-const FIRST_SLAB_BYTES: usize = SLAB_BYTES / 8;
+const FIRST_SLAB_BYTES: usize = SLAB_BYTES / 32;
 
 /// Copyable layout for scatter rows.
 ///

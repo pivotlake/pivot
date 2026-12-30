@@ -139,20 +139,25 @@ impl SharedArena {
 /// fills, it is returned to the shared arena and a new one is taken.
 pub struct WorkerArena {
     shared: Arc<SharedArena>,
-    active_buffer: WriteBuffer,
+    /// `None` until the first bytes that do not fit inline are pushed, so a
+    /// worker whose keys and values are all inline takes no buffer.
+    active_buffer: Option<WriteBuffer>,
     buffer_index: u32,
+    /// Where the next bytes go in `active_buffer`. Past the buffer's end
+    /// while there is no buffer, so the first push takes one the same way a
+    /// push into a full buffer does.
     cursor: usize,
 }
 
 impl WorkerArena {
-    /// Create a new worker arena, taking a fresh buffer from the shared arena.
+    /// Create a new worker arena. It takes its first buffer from the shared
+    /// arena when something is first written to it.
     pub fn new(shared: Arc<SharedArena>) -> Self {
-        let (wb, idx) = shared.take_buffer();
         Self {
             shared,
-            active_buffer: wb,
-            buffer_index: idx,
-            cursor: 0,
+            active_buffer: None,
+            buffer_index: 0,
+            cursor: BUFFER_SIZE + 1,
         }
     }
 
@@ -165,8 +170,9 @@ impl WorkerArena {
     #[cold]
     fn add_buffer(&mut self) {
         let (new_wb, idx) = self.shared.take_buffer();
-        let old = std::mem::replace(&mut self.active_buffer, new_wb);
-        self.shared.return_buffer(old);
+        if let Some(old) = self.active_buffer.replace(new_wb) {
+            self.shared.return_buffer(old);
+        }
         self.buffer_index = idx;
         self.cursor = 0;
     }
@@ -195,7 +201,7 @@ impl WorkerArena {
         unsafe {
             ptr::copy_nonoverlapping(
                 data.as_ptr(),
-                self.active_buffer.as_mut_ptr().add(offset),
+                self.get_active_buffer_ptr().add(offset),
                 data.len(),
             );
         }
@@ -219,11 +225,23 @@ impl WorkerArena {
             offset = 0;
         }
         self.cursor = offset + size;
-        unsafe { self.active_buffer.as_mut_ptr().add(offset) as *mut T }
+        unsafe { self.get_active_buffer_ptr().add(offset) as *mut T }
     }
 
     /// Return the active buffer to the shared arena. Must be called before dropping.
     pub fn flush(self) {
-        self.shared.return_buffer(self.active_buffer);
+        if let Some(active_buffer) = self.active_buffer {
+            self.shared.return_buffer(active_buffer);
+        }
+    }
+
+    /// The start of the active buffer. Only called after the cursor check
+    /// has taken a buffer, which it does on the first write.
+    #[inline(always)]
+    fn get_active_buffer_ptr(&mut self) -> *mut u8 {
+        self.active_buffer
+            .as_mut()
+            .expect("a write that fits has a buffer to go into")
+            .as_mut_ptr()
     }
 }

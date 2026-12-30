@@ -1,7 +1,55 @@
 use crate::memory::slab::slab_buffer::SlabBuffer;
 use crate::memory::slab::{MultiSlabBuffer, Slab, SlabBacking};
 use crate::memory::{BUFFER_SIZE, WriteBuffer, memory_ctx};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// One ring buffer that the allocators of one query share on one worker,
+/// for data that is usually far smaller than a buffer: the hash table of a
+/// group-by with a few groups, the rows of a small join build side.
+///
+/// An allocator created with [`SlabAllocator::new_in_scratch_block`] carves
+/// its slabs from this buffer for as long as they fit, each one after the
+/// last slab any of the query's allocators carved. The first allocation that
+/// does not fit moves that allocator to buffers of its own for good.
+///
+/// The buffer is taken from the pool when the first allocator is created,
+/// and its bytes are handed out once only: several allocators hold it, so
+/// none of them can tell when the slabs of the others are gone.
+pub struct QueryScratchBlock {
+    buffer: OnceLock<Arc<WriteBuffer>>,
+    /// Byte offset of the next free region in the buffer.
+    offset: AtomicUsize,
+}
+
+impl QueryScratchBlock {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            buffer: OnceLock::new(),
+            offset: AtomicUsize::new(0),
+        }
+    }
+
+    fn share_buffer(&self) -> Arc<WriteBuffer> {
+        self.buffer
+            .get_or_init(|| Arc::new(memory_ctx().get_write_buffer(true)))
+            .clone()
+    }
+
+    /// Set aside the next `bytes` bytes at an offset aligned to `align`, and
+    /// return that offset, or `None` when the buffer has no such room left.
+    fn reserve(&self, bytes: usize, align: usize) -> Option<usize> {
+        let mut reserved_at = 0;
+        self.offset
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |offset| {
+                reserved_at = (offset + align - 1) & !(align - 1);
+                (reserved_at + bytes <= BUFFER_SIZE).then_some(reserved_at + bytes)
+            })
+            .ok()
+            .map(|_| reserved_at)
+    }
+}
 
 /// Bump allocator that carves [`Slab`]s out of 2MB [`WriteBuffer`]s.
 ///
@@ -30,6 +78,11 @@ pub struct SlabAllocator {
     /// The NUMA node whose buffers this allocator takes, when that is not
     /// the calling worker's own node (see [`new_on_node`](Self::new_on_node)).
     other_node: Option<usize>,
+    /// The query's scratch block, for as long as `working_buffer` is that
+    /// block's buffer. Every allocation then reserves its bytes with the
+    /// block first, since the query's other allocators carve from the same
+    /// buffer, and `offset` is where the reserved bytes start.
+    scratch_block: Option<Arc<QueryScratchBlock>>,
 }
 
 impl SlabAllocator {
@@ -43,6 +96,22 @@ impl SlabAllocator {
             offset: 0,
             buffers_taken: 1,
             other_node: None,
+            scratch_block: None,
+        }
+    }
+
+    /// Creates an allocator that starts in `scratch_block`, the buffer its
+    /// query shares on this worker, and takes buffers of its own from the
+    /// first allocation that does not fit there.
+    pub fn new_in_scratch_block(scratch_block: Arc<QueryScratchBlock>) -> Self {
+        let working_buffer = scratch_block.share_buffer();
+        Self {
+            working_buffer_zeroed: working_buffer.zeroed,
+            working_buffer,
+            offset: 0,
+            buffers_taken: 0,
+            other_node: None,
+            scratch_block: Some(scratch_block),
         }
     }
 
@@ -66,6 +135,7 @@ impl SlabAllocator {
             offset: 0,
             buffers_taken: 1,
             other_node: Some(node),
+            scratch_block: None,
         }
     }
 
@@ -114,6 +184,7 @@ impl SlabAllocator {
 
     /// Discards the remaining space in the current buffer and acquires a fresh one.
     fn advance_to_new_buffer(&mut self, zeroed: bool) {
+        self.scratch_block = None;
         self.offset = 0;
         let working_buffer = Self::take_buffer(self.other_node, zeroed);
         self.working_buffer_zeroed = working_buffer.zeroed;
@@ -167,6 +238,13 @@ impl SlabAllocator {
             align.is_power_of_two(),
             "alignment {align} is not a power of two"
         );
+        if let Some(scratch_block) = &self.scratch_block {
+            match scratch_block.reserve(bytes, align) {
+                Some(reserved_at) => self.offset = reserved_at,
+                None => self.advance_to_new_buffer(zeroed),
+            }
+            return;
+        }
         self.rewind_if_unshared(zeroed);
         self.offset = (self.offset + align - 1) & !(align - 1);
         if self.remaining_in_buffer() < bytes {
@@ -198,7 +276,14 @@ impl SlabAllocator {
     /// Pack a byte range across ring buffers. When the length is a multiple
     /// of the alignment, every slab's address and length are aligned.
     pub fn get_aligned_slabs(&mut self, size: usize, align: usize) -> Vec<Slab> {
-        self.advance_offset_for_allocation(1, align, false);
+        // In the query's scratch block the whole size is reserved or none of
+        // it: bytes past a reservation may be another allocator's.
+        let bytes_needed_in_first_buffer = if self.scratch_block.is_some() {
+            size.max(1)
+        } else {
+            1
+        };
+        self.advance_offset_for_allocation(bytes_needed_in_first_buffer, align, false);
         self.get_slabs_of_size(size, false)
     }
 

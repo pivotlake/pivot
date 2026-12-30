@@ -120,7 +120,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> UnaryFactory<RecordBatch, Re
 
     fn build_unary(
         self,
-        _context: &OperatorBuildContext,
+        context: &OperatorBuildContext,
     ) -> BuiltUnary<PipelineBreaker<RecordBatch, RecordBatch, Group<K, V>>> {
         let group = Group::new(
             self.key_arena,
@@ -138,6 +138,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> UnaryFactory<RecordBatch, Re
             self.topk_threshold,
             self.shared_bin_totals,
             self.evictor.clone(),
+            context.scratch_block.clone(),
         );
         Built::with_evictor(PipelineBreaker::Consuming(group), Box::new(self.evictor))
     }

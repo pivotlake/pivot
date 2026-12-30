@@ -26,7 +26,7 @@ use crate::memory::read_buffer::ReadBuffer;
 use std::sync::{Arc, Weak};
 
 mod allocator;
-pub use allocator::SlabAllocator;
+pub use allocator::{QueryScratchBlock, SlabAllocator};
 
 mod slab_buffer;
 pub use slab_buffer::SlabBuffer;

@@ -1,6 +1,7 @@
 //! Scratch state shared by the factories building one worker's operator graph.
 
 use crate::Identifier;
+use crate::memory::QueryScratchBlock;
 use crate::operations::channels::Sender;
 use crate::operations::channels::row_counting::RowCountingSender;
 use crate::stats::{CustomStatSender, DataFlowLiveStats};
@@ -10,6 +11,7 @@ use crossbeam_deque::Worker;
 use std::any::TypeId;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// State that outlives a single factory's `build` but not the graph build as a
 /// whole, passed down the recursive build chain.
@@ -43,6 +45,8 @@ pub struct BuildContext {
     cte_senders: HashMap<usize, Vec<Rc<Worker<RecordBatch>>>>,
     /// The index the next operator to be built gets.
     next_operator_idx: Identifier,
+    /// Shared by every operator this build creates.
+    scratch_block: Arc<QueryScratchBlock>,
     /// The live stats of the dataflow being built; `None` when the query did
     /// not subscribe.
     live_stats: Option<DataFlowLiveStats>,
@@ -65,6 +69,9 @@ pub struct OperatorBuildContext {
     pub dataflow_id: Identifier,
     /// The operator's index in that dataflow, the same on every worker.
     pub operator_idx: Identifier,
+    /// The buffer the dataflow's operators share on this worker for data
+    /// that is usually small (see [`QueryScratchBlock`]).
+    pub scratch_block: Arc<QueryScratchBlock>,
     live_stats: Option<DataFlowLiveStats>,
 }
 
@@ -86,6 +93,7 @@ impl BuildContext {
             dataflow_id,
             cte_senders: HashMap::default(),
             next_operator_idx: 0,
+            scratch_block: Arc::new(QueryScratchBlock::new()),
             live_stats: None,
             rows_sent_counters: Vec::new(),
             plan_node_ids: Vec::new(),
@@ -119,6 +127,7 @@ impl BuildContext {
         OperatorBuildContext {
             dataflow_id: self.dataflow_id,
             operator_idx,
+            scratch_block: self.scratch_block.clone(),
             live_stats: self.live_stats.clone(),
         }
     }
