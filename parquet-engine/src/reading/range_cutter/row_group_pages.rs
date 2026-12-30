@@ -87,6 +87,8 @@ struct RangeContents {
     /// The rows to decode, counted the way the decoder emits them: row group
     /// rows for a whole row group, surviving rows for an index selection.
     rows: Range<u32>,
+    /// The row group rows from the first of `rows` to the last.
+    row_group_rows: Range<u32>,
     /// One entry per decoded leaf, in decode order.
     columns: Vec<RangeColumn>,
     /// The row group's ranges still to decode, shared by all of them.
@@ -110,6 +112,10 @@ impl DecodeRange {
 
     pub fn rows(&self) -> Range<u32> {
         self.0.rows.clone()
+    }
+
+    pub fn row_group_rows(&self) -> Range<u32> {
+        self.0.row_group_rows.clone()
     }
 
     pub fn claiming_worker(&self) -> usize {
@@ -188,16 +194,15 @@ impl RowGroupPages {
         let (ranges, rows_needed) = match metadata.selection() {
             RowSelection::All => split_ranges(0..row_group_rows),
             RowSelection::Range(rows) => split_ranges(rows.clone()),
-            // The surviving rows of a row group are decoded as one range:
-            // their masks address pages by row group position, so every page
-            // up to the last surviving row has to be in place.
-            RowSelection::Indices(indices) => match indices.last() {
-                Some(last_row) => {
-                    let every_surviving_row = 0..indices.len() as u32;
-                    (vec![every_surviving_row], vec![last_row + 1])
-                }
-                None => (Vec::new(), Vec::new()),
-            },
+            // A range of surviving rows needs the pages up to its last row.
+            RowSelection::Indices(indices) => {
+                let (ranges, _) = split_ranges(0..indices.len() as u32);
+                let rows_needed = ranges
+                    .iter()
+                    .map(|range| indices[range.end as usize - 1] + 1)
+                    .collect();
+                (ranges, rows_needed)
+            }
         };
         let columns = (0..plan.leaf_count())
             .map(|_| ColumnPages {
@@ -288,7 +293,12 @@ impl RowGroupPages {
     pub(crate) fn cut_range(&mut self, index: usize) -> DecodeRange {
         let rows = self.ranges[index].clone();
         let last_range = index + 1 == self.ranges.len();
-        let whole_row_group = matches!(self.metadata.selection(), RowSelection::Indices(_));
+        let row_group_rows = match self.metadata.selection() {
+            RowSelection::Indices(indices) => {
+                indices[rows.start as usize]..indices[rows.end as usize - 1] + 1
+            }
+            RowSelection::All | RowSelection::Range(_) => rows.clone(),
+        };
         let columns = self
             .columns
             .iter_mut()
@@ -296,11 +306,11 @@ impl RowGroupPages {
                 let mut pages = Vec::new();
                 for slot in column.pages.iter_mut() {
                     let Some(page) = slot else { continue };
-                    if !whole_row_group && !page.overlaps(&rows) {
+                    if !page.overlaps(&row_group_rows) {
                         continue;
                     }
                     pages.push(page.clone());
-                    if last_range || page.row_span().end <= rows.end {
+                    if last_range || page.row_span().end <= row_group_rows.end {
                         *slot = None;
                     }
                 }
@@ -314,6 +324,7 @@ impl RowGroupPages {
             metadata: self.metadata.clone(),
             plan: self.plan.clone(),
             rows,
+            row_group_rows,
             columns,
             ranges_left: self.ranges_left.clone(),
             outstanding_row_groups: self.outstanding_row_groups.clone(),

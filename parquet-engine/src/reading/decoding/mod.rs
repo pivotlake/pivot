@@ -270,6 +270,7 @@ pub(crate) mod tests {
     use bytes::Bytes;
     use dispatch::memory::init_test_free_pool;
     use dispatch::test_utils::run_unary_to_completion;
+    use std::ops::Range;
     use std::sync::atomic::AtomicUsize;
 
     pub(crate) fn make_test_table(schema: SchemaRef, num_rows: i64) -> Arc<ParquetTable> {
@@ -854,13 +855,51 @@ pub(crate) mod tests {
         let skipped = make_skipped_page(metadata.clone(), 0, 3, 0, 0);
         let mut kept = make_data_page(metadata.clone(), 0, encode_i32s(&[40, 50]), 2, 1, 3);
         if let DecompressedPageType::Data(data) = &mut kept.data {
-            data.filter_mask = Some(FilterMask::new(3, 5, &[3, 4]));
+            data.filter_mask = Some(FilterMask::new(3, 5, &[3, 4].into()));
         }
 
         let out = decode(vec![skipped, kept], 1024, Vec::new());
 
         let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
         assert_eq!(rows, vec![40, 50]);
+    }
+
+    /// More surviving rows than one decode range holds, in two pages. The
+    /// second range starts inside the first page.
+    #[test]
+    fn an_index_selection_of_several_ranges_emits_its_rows_once() {
+        init_test_free_pool(4);
+        let table = make_test_table(i32_schema(&["a"]), 60_000);
+        let selected_rows: Arc<[u32]> = (0..60_000).step_by(3).collect();
+        let rows = RowSelection::Indices(selected_rows.clone());
+        let metadata = crate::test_utils::first_row_group_metadata(&table, rows);
+        let pages = [0..55_000, 55_000..60_000]
+            .into_iter()
+            .enumerate()
+            .map(|(page_idx, page_rows): (usize, Range<u32>)| {
+                let values: Vec<i32> = page_rows.clone().map(|row| row as i32).collect();
+                let mut page = make_data_page(
+                    metadata.clone(),
+                    0,
+                    encode_i32s(&values),
+                    values.len(),
+                    page_idx,
+                    page_rows.start,
+                );
+                if let DecompressedPageType::Data(data) = &mut page.data {
+                    let mask = FilterMask::new(page_rows.start, page_rows.end, &selected_rows);
+                    data.filter_mask = Some(mask);
+                }
+                page
+            })
+            .collect();
+
+        let out = decode(pages, 1024, Vec::new());
+
+        let mut rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
+        rows.sort_unstable();
+        let expected: Vec<i32> = selected_rows.iter().map(|&row| row as i32).collect();
+        assert_eq!(rows, expected);
     }
 
     #[test]

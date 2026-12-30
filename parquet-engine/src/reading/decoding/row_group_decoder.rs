@@ -230,7 +230,9 @@ impl RowGroupDecoder {
 
     /// Takes on `range`. A range starting at the row this decoder stopped
     /// at continues from the page it has open; any other range repositions
-    /// every leaf at the range's first page.
+    /// every leaf at the range's first page. So does every range of an
+    /// index selection: its pages keep only the range's rows, so the page
+    /// two ranges share is a different page to each.
     ///
     /// A dictionary encoded page in a range that carries no dictionary
     /// could never be decoded, so it is an error rather than a wait.
@@ -248,7 +250,9 @@ impl RowGroupDecoder {
             }
         }
         let rows = range.rows();
-        let continues = rows.start as usize == self.end_row;
+        let row_group_rows = range.row_group_rows();
+        let continues = rows.start as usize == self.end_row
+            && !matches!(self.metadata.selection(), RowSelection::Indices(_));
         self.live_in_range = self.live_rows_of(&rows);
         self.next_row = rows.start as usize;
         self.end_row = rows.end as usize;
@@ -267,7 +271,7 @@ impl RowGroupDecoder {
                     continue;
                 }
                 self.next_page[leaf] = page.idx + 1;
-                let decompressed = self.page_to_decode(leaf, page, &rows);
+                let decompressed = self.page_to_decode(leaf, page, &row_group_rows);
                 self.leaf_decoders[leaf].insert_page(decompressed);
             }
         }
@@ -286,9 +290,10 @@ impl RowGroupDecoder {
             .expect("a range is finished once, after being attached")
     }
 
-    /// The stored page as the leaf decoder takes it. The first page of a
-    /// range that starts inside it gets a mask skipping the rows before the
-    /// range; an index selection's pages carry their own masks.
+    /// The stored page as the leaf decoder takes it, for a range of the row
+    /// group rows `rows`. The first page of a range that starts inside it
+    /// gets a mask skipping the rows before the range. An index selection's
+    /// pages carry their own masks, which are cut down to the range's rows.
     fn page_to_decode(
         &self,
         leaf: usize,
@@ -307,7 +312,10 @@ impl RowGroupDecoder {
                         ))
                     }
                     RowSelection::All | RowSelection::Range(_) => None,
-                    RowSelection::Indices(_) => data.filter_mask.clone(),
+                    RowSelection::Indices(_) => {
+                        let mask = data.filter_mask.as_ref();
+                        mask.map(|mask| mask.keeping_only_rows_in(rows))
+                    }
                 };
                 DecompressedPageType::Data(DataPage {
                     header: data.header.clone(),

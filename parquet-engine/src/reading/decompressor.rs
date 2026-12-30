@@ -429,7 +429,7 @@ mod tests {
     /// All-false filter mask → SkippedData without decompression.
     #[test]
     fn test_skip_on_all_false_filter_mask() {
-        let mask = FilterMask::new(0, 10, &[]);
+        let mask = FilterMask::new(0, 10, &[].into());
         let page = compressed_data_page(b"irrelevant", 10, Some(mask));
 
         let out = run_unary(Decompressor::default(), vec![page]);
@@ -444,7 +444,7 @@ mod tests {
     /// SkippedData preserves the original data page header.
     #[test]
     fn test_skipped_data_preserves_header() {
-        let mask = FilterMask::new(0, 5, &[]);
+        let mask = FilterMask::new(0, 5, &[].into());
         let page = compressed_data_page(b"irrelevant", 42, Some(mask));
 
         let out = run_unary(Decompressor::default(), vec![page]);
@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn test_filter_mask_passed_through() {
         init_test_free_pool(4);
-        let mask = FilterMask::new(0, 10, &[3]);
+        let mask = FilterMask::new(0, 10, &[3].into());
         let page = compressed_data_page(&[0u8; 32], 10, Some(mask));
 
         let out = run_unary(Decompressor::default(), vec![page]);
@@ -787,7 +787,7 @@ mod tests {
         run_unary(Decompressor::default(), vec![first_page]);
 
         let mut second_page =
-            compressed_data_page(&payload, 10, Some(FilterMask::new(0, 10, &[3])));
+            compressed_data_page(&payload, 10, Some(FilterMask::new(0, 10, &[3].into())));
         second_page.row_group = metadata.clone();
         let out = run_unary(Decompressor::default(), vec![second_page]);
 

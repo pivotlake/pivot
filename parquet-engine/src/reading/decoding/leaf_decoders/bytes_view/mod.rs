@@ -435,7 +435,7 @@ mod tests {
         // Rows: present, null, present, present; values for the present rows.
         let mut page =
             make_plain_page_with_def_levels(&[true, false, true, true], &["a", "c", "d"], 0);
-        set_filter(&mut page, FilterMask::new(0, 4, &[0, 2])); // keep rows 0 and 2
+        set_filter(&mut page, FilterMask::new(0, 4, &[0, 2].into())); // keep rows 0 and 2
 
         let mut allocator = SlabAllocator::new(true);
         let mut dec = BytesViewDecoder::<StringViewType>::new(1);
@@ -453,7 +453,7 @@ mod tests {
         init_test_free_pool(4);
         // Rows: null, present, null, present.
         let mut page = make_plain_page_with_def_levels(&[false, true, false, true], &["b", "d"], 0);
-        set_filter(&mut page, FilterMask::new(0, 4, &[0, 2])); // keep the two null rows
+        set_filter(&mut page, FilterMask::new(0, 4, &[0, 2].into())); // keep the two null rows
 
         let mut allocator = SlabAllocator::new(true);
         let mut dec = BytesViewDecoder::<StringViewType>::new(1);

@@ -875,7 +875,7 @@ mod tests {
             5,
             Encoding::PLAIN,
             0,
-            FilterMask::new(0, 5, &[1, 3]),
+            FilterMask::new(0, 5, &[1, 3].into()),
         );
 
         init_test_free_pool(4);
@@ -896,7 +896,7 @@ mod tests {
             5,
             Encoding::PLAIN,
             0,
-            FilterMask::new(0, 5, &[4]),
+            FilterMask::new(0, 5, &[4].into()),
         );
 
         init_test_free_pool(4);
@@ -917,7 +917,7 @@ mod tests {
             3,
             Encoding::PLAIN,
             0,
-            FilterMask::new(0, 3, &[0, 1, 2]),
+            FilterMask::new(0, 3, &[0, 1, 2].into()),
         );
 
         init_test_free_pool(4);
@@ -938,7 +938,7 @@ mod tests {
             5,
             Encoding::PLAIN,
             0,
-            FilterMask::new(0, 5, &[]),
+            FilterMask::new(0, 5, &[].into()),
         );
 
         init_test_free_pool(4);
@@ -961,7 +961,7 @@ mod tests {
             8,
             Encoding::RLE_DICTIONARY,
             0,
-            FilterMask::new(0, 8, &[0, 2, 5]),
+            FilterMask::new(0, 8, &[0, 2, 5].into()),
         );
 
         init_test_free_pool(4);
@@ -1095,7 +1095,7 @@ mod tests {
             5,
             Encoding::PLAIN,
             0,
-            FilterMask::new(0, 5, &[1, 3]),
+            FilterMask::new(0, 5, &[1, 3].into()),
         );
 
         init_test_free_pool(4);

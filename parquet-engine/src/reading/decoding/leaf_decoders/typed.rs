@@ -111,6 +111,16 @@ impl<L: LeafType> ReadPage<L> {
     {
         let current_len = builder.len();
         let mut read_left = size.min(self.remaining);
+        // Dictionary indices can be reached by position, so rows selected
+        // one by one are read without a stop at every run of the mask.
+        if let (ValueDecoder::Dictionary(indices), Some(mask)) =
+            (&mut self.decoder, &mut self.running_filter_mask_opt)
+            && let Some((selected_rows, next_row)) = mask.take_selected_rows(read_left)
+        {
+            let dict = dict.expect("No dict available!");
+            indices.read_selected(builder, dict, selected_rows, next_row);
+            read_left = 0;
+        }
         while read_left > 0 {
             let (keep, next_run) = match self.running_filter_mask_opt.as_mut() {
                 Some(m) => m.next_run(read_left),
@@ -902,7 +912,7 @@ mod tests {
         init_test_free_pool(4);
         let mut alloc = SlabAllocator::new(true);
         let mut dec = Dec::new(0);
-        let mask = FilterMask::new(0, 5, &[1, 3]);
+        let mask = FilterMask::new(0, 5, &[1, 3].into());
         dec.insert_page(filtered_data_page(
             encode_i32s(&[10, 20, 30, 40, 50]),
             5,
@@ -920,7 +930,7 @@ mod tests {
     fn test_filter_mask_all_false() {
         init_test_free_pool(4);
         let mut dec = Dec::new(0);
-        let mask = FilterMask::new(0, 5, &[]);
+        let mask = FilterMask::new(0, 5, &[].into());
         dec.insert_page(filtered_data_page(
             encode_i32s(&[10, 20, 30, 40, 50]),
             5,

@@ -505,6 +505,208 @@ impl RleDecoder {
         self.position.offset = offset;
     }
 
+    /// Decodes the values of `selected_rows` and steps over the values
+    /// between them, leaving the decoder just past the last one. The rows are
+    /// ascending positions in the numbering in which the decoder's next value
+    /// is row `next_row`.
+    ///
+    /// Rows a read selected one by one are spread thinly, so most runs hold
+    /// few of them or none. A run with none is stepped over by its header.
+    /// From a bit-packed run only the selected values are unpacked.
+    pub fn read_selected<B: ArrayBuilder, D: Dict<Builder = B, Item = B::Element>>(
+        &mut self,
+        builder: &mut B,
+        dict: &D,
+        mut selected_rows: &[u32],
+        mut next_row: u32,
+    ) {
+        let keys_in_range = (1u64 << self.bit_width) as usize <= dict.len();
+        while !selected_rows.is_empty() {
+            if self.run.is_none() {
+                self.read_selected_from_short_runs(
+                    builder,
+                    dict,
+                    &mut selected_rows,
+                    &mut next_row,
+                );
+            }
+            let run = self.get_or_set_next_run();
+            let run_rows = match &run {
+                Run::Rle { count, .. } => *count,
+                Run::BitPacked {
+                    remaining_in_run, ..
+                } => *remaining_in_run,
+            };
+            let run_end = next_row as usize + run_rows;
+            let selected_in_run = selected_rows
+                .iter()
+                .take_while(|&&row| (row as usize) < run_end)
+                .count();
+            let Some(&last_selected_in_run) = selected_rows[..selected_in_run].last() else {
+                let (_, rest_of_run) =
+                    run.skip(&self.data, self.bit_width, &mut self.position, run_rows);
+                self.run = rest_of_run;
+                next_row = run_end as u32;
+                continue;
+            };
+            let rows_to_read = (last_selected_in_run - next_row) as usize + 1;
+            self.run = match run {
+                Run::Rle { value, count } => {
+                    // A run's value fills whole bytes, so it can exceed both
+                    // the bit width and the dictionary, and slab-backed
+                    // dictionaries index with no bounds check of their own.
+                    assert!(
+                        (value as usize) < dict.len(),
+                        "dictionary key {value} out of range ({} entries)",
+                        dict.len()
+                    );
+                    fill_run(
+                        builder.spare_mut(selected_in_run),
+                        dict.entry(value as usize),
+                    );
+                    (count > rows_to_read).then(|| Run::Rle {
+                        value,
+                        count: count - rows_to_read,
+                    })
+                }
+                Run::BitPacked {
+                    remaining_in_run,
+                    partial,
+                    partial_count,
+                } => {
+                    let mut chunk_first_row = next_row;
+                    let mut selected_done = 0;
+                    let (_, rest_of_run) = decode_bitpacked(
+                        remaining_in_run,
+                        partial,
+                        partial_count,
+                        &mut self.buffer,
+                        &self.data,
+                        self.bit_width,
+                        &mut self.position,
+                        rows_to_read,
+                        |keys, count| {
+                            // Move the selected keys of the chunk to its
+                            // front. A key never moves to a later slot.
+                            let chunk_end_row = chunk_first_row + count as u32;
+                            let first_of_chunk = selected_done;
+                            while selected_done < selected_in_run
+                                && selected_rows[selected_done] < chunk_end_row
+                            {
+                                let row = selected_rows[selected_done];
+                                keys[selected_done - first_of_chunk] =
+                                    keys[(row - chunk_first_row) as usize];
+                                selected_done += 1;
+                            }
+                            push_entries_for_keys(
+                                builder,
+                                dict,
+                                &keys[..selected_done - first_of_chunk],
+                                keys_in_range,
+                            );
+                            chunk_first_row = chunk_end_row;
+                        },
+                    );
+                    rest_of_run
+                }
+            };
+            selected_rows = &selected_rows[selected_in_run..];
+            next_row += rows_to_read as u32;
+        }
+    }
+
+    /// Does the work of [`read_selected`](Self::read_selected) straight out
+    /// of the current buffer for as long as each run is short and whole (see
+    /// [`read_short_runs`](Self::read_short_runs)) and a selected row lies
+    /// past its end, so the run is used up. It stops at the first run that
+    /// is anything else, leaving the position on that run's header, and
+    /// `selected_rows` and `next_row` at what is left to read.
+    ///
+    /// No run may be pending when this is called.
+    fn read_selected_from_short_runs<B: ArrayBuilder, D: Dict<Builder = B, Item = B::Element>>(
+        &mut self,
+        builder: &mut B,
+        dict: &D,
+        selected_rows: &mut &[u32],
+        next_row: &mut u32,
+    ) {
+        // A position past the last buffer has no run to offer here.
+        let Some(buffer) = self.data.get(self.position.buffer_index) else {
+            return;
+        };
+        let bytes: &[u8] = buffer;
+        let bit_width = usize::from(self.bit_width);
+        let value_bytes = byte_width(self.bit_width) as usize;
+        let value_mask = ((1u64 << (8 * value_bytes)) - 1) as u32;
+        let key_mask = (1u64 << bit_width) - 1;
+        let entries = dict.len();
+        let keys_in_range = (1u64 << bit_width) as usize <= entries;
+        let mut offset = self.position.offset;
+
+        loop {
+            let Some(&[header, value @ ..]) = bytes
+                .get(offset..)
+                .and_then(<[u8]>::first_chunk::<SHORT_RUN_PREFIX>)
+            else {
+                break;
+            };
+            if header & 0x80 != 0 {
+                break;
+            }
+            let count = usize::from(header >> 1);
+            let is_repeated = header & 1 == 0;
+            let (run_rows, run_bytes) = if is_repeated {
+                (count, 1 + value_bytes)
+            } else {
+                (count * 8, 1 + count * bit_width)
+            };
+            // A key is unpacked from the eight bytes it starts in, so the
+            // run's last key needs them all inside the buffer.
+            if offset + run_bytes + size_of::<u64>() > bytes.len() {
+                break;
+            }
+            let run_end = *next_row as usize + run_rows;
+            let unread_rows: &[u32] = selected_rows;
+            let selected_in_run = unread_rows
+                .iter()
+                .take_while(|&&row| (row as usize) < run_end)
+                .count();
+            if selected_in_run == unread_rows.len() {
+                break;
+            }
+            let (in_run, after_run) = unread_rows.split_at(selected_in_run);
+            if in_run.is_empty() {
+                // Nothing to decode: the header alone steps over the run.
+            } else if is_repeated {
+                let key = u32::from_le_bytes(value) & value_mask;
+                // The value fills whole bytes, so it can exceed both the bit
+                // width and the dictionary, and slab-backed dictionaries
+                // index with no bounds check of their own.
+                assert!(
+                    (key as usize) < entries,
+                    "dictionary key {key} out of range ({entries} entries)"
+                );
+                fill_run(builder.spare_mut(in_run.len()), dict.entry(key as usize));
+            } else {
+                let packed = &bytes[offset + 1..];
+                let keys = &mut self.buffer[..in_run.len()];
+                for (key, &row) in keys.iter_mut().zip(in_run) {
+                    let first_bit = (row - *next_row) as usize * bit_width;
+                    let word = packed[first_bit / 8..]
+                        .first_chunk::<{ size_of::<u64>() }>()
+                        .expect("the run's keys end eight bytes before the buffer does");
+                    *key = ((u64::from_le_bytes(*word) >> (first_bit % 8)) & key_mask) as u32;
+                }
+                push_entries_for_keys(builder, dict, keys, keys_in_range);
+            }
+            *selected_rows = after_run;
+            *next_row = run_end as u32;
+            offset += run_bytes;
+        }
+
+        self.position.offset = offset;
+    }
+
     /// Decodes `size` values, looking up each index in `dict` and pushing
     /// the result into `builder`.
     pub fn read<I, B: ArrayBuilder<Element = I>, D: Dict<Builder = B, Item = I>>(
@@ -710,6 +912,109 @@ mod tests {
         }
 
         assert_eq!(result, mixed_short_runs_values());
+    }
+
+    fn push_selected(
+        allocator: &mut SlabAllocator,
+        decoder: &mut RleDecoder,
+        dict: &ViewDict<StringViewType>,
+        selected_rows: &[u32],
+        next_row: u32,
+    ) -> Vec<String> {
+        let mut buf = ViewBuilder::with_capacity(allocator, selected_rows.len());
+        dict.register_onto(&mut buf);
+        decoder.read_selected(&mut buf, dict, selected_rows, next_row);
+        extract_strings(buf)
+    }
+
+    /// Selected rows in repeated and bit-packed runs, with a run that holds
+    /// none of them between. The bytes after the runs let every run but the
+    /// last be read straight out of the buffer.
+    #[test]
+    fn reads_selected_rows_of_short_runs() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let dict = make_dict(&["AA", "BB", "CC", "DD"]);
+        let data = [&MIXED_SHORT_RUNS[..], &[0; 8]].concat();
+        let mut dec = new_decoder(data, 2);
+        let selected_rows = [1u32, 6, 7, 12, 17, 23, 25];
+
+        let result = push_selected(&mut allocator, &mut dec, &dict, &selected_rows, 0);
+
+        let values = mixed_short_runs_values();
+        let expected: Vec<&str> = selected_rows
+            .iter()
+            .map(|&row| values[row as usize])
+            .collect();
+        assert_eq!(result, expected);
+    }
+
+    /// The rows are positions in the caller's numbering: the decoder's next
+    /// value is the row it names.
+    #[test]
+    fn selected_rows_count_from_the_row_of_the_next_value() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let dict = make_dict(&["AA", "BB", "CC", "DD"]);
+        let mut dec = new_decoder(MIXED_SHORT_RUNS.to_vec(), 2);
+        let head = push_all(&mut allocator, &mut dec, &dict, 3);
+
+        let result = push_selected(&mut allocator, &mut dec, &dict, &[104, 110], 103);
+
+        assert_eq!(head, vec!["CC"; 3]);
+        assert_eq!(result, vec!["CC", "BB"]);
+    }
+
+    /// A read after the selected rows goes on from the value after the last
+    /// of them, inside a bit-packed group.
+    #[test]
+    fn a_read_after_selected_rows_goes_on_from_the_last_one() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let dict = make_dict(&["AA", "BB", "CC", "DD"]);
+        let mut dec = new_decoder(MIXED_SHORT_RUNS.to_vec(), 2);
+
+        let selected = push_selected(&mut allocator, &mut dec, &dict, &[2, 9], 0);
+        let rest = push_all(&mut allocator, &mut dec, &dict, 16);
+
+        assert_eq!(selected, vec!["CC", "AA"]);
+        assert_eq!(rest, mixed_short_runs_values()[10..].to_vec());
+    }
+
+    /// Selected rows around a bit-packed run that starts in one buffer and
+    /// ends in the next.
+    #[test]
+    fn reads_selected_rows_of_a_run_split_across_buffers() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let dict = make_dict(&["AA", "BB", "CC", "DD"]);
+        let data = make_data_multi_buffer(vec![
+            vec![10, 2, 3, 0xE4, 0xE4, 6, 1, 5, 0xE4],
+            vec![0xE4, 0xE4, 0xE4, 4, 0, 3, 0xE4, 0xE4, 6, 3, 4, 1],
+        ]);
+        let mut dec = RleDecoder::new(data, ReaderPosition::default(), 2);
+        let selected_rows: Vec<u32> = (0..47).step_by(3).collect();
+
+        let result = push_selected(&mut allocator, &mut dec, &dict, &selected_rows, 0);
+
+        let group = ["AA", "BB", "CC", "DD", "AA", "BB", "CC", "DD"];
+        let values = [
+            &["CC"; 5][..],
+            &group,
+            &["BB"; 3],
+            &group,
+            &group,
+            &["AA"; 2],
+            &group,
+            &["DD"; 3],
+            &["BB"; 2],
+        ]
+        .concat();
+        let expected: Vec<&str> = selected_rows
+            .iter()
+            .map(|&row| values[row as usize])
+            .collect();
+        assert_eq!(result, expected);
     }
 
     /// Repeated runs longer than one fill block, neither a whole number of

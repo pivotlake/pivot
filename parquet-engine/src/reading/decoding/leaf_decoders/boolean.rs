@@ -434,7 +434,7 @@ mod tests {
         let mut allocator = SlabAllocator::new(true);
         let values = pattern(40);
         let kept = [3u32, 4, 5, 13, 30, 31, 39];
-        let mask = FilterMask::new(0, 40, &kept);
+        let mask = FilterMask::new(0, 40, &kept.into());
         let mut decoder = BooleanLeafDecoder::new(0);
         decoder.insert_page(data_page(
             vec![Bytes::from(pack_bits(&values))],
@@ -489,7 +489,7 @@ mod tests {
         page.extend(stream);
         let values = [packed.clone(), vec![false; 9], packed].concat();
         let kept = [2u32, 7, 8, 16, 17, 24];
-        let mask = FilterMask::new(0, 25, &kept);
+        let mask = FilterMask::new(0, 25, &kept.into());
         let mut decoder = BooleanLeafDecoder::new(0);
         decoder.insert_page(data_page(
             vec![Bytes::from(page)],
