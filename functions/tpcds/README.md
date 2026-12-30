@@ -41,7 +41,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_growing_on_web` | q11 | 14.65 s | 0.18 s | the same 100 rows in the same order; also for another year (14.54 s → 0.19 s) and for a NULL year (no rows, 0.19 s). For the last year of sales, where fewer than 100 customers are found among the first ones, it reads all customers: 6.91 s → 8.90 s |
 | `items_selling_below_average` | q65 | 3.22 s | 0.38 s | the same 100 rows in the same order; also for another month (3.40 s → 0.40 s) |
 | `best_and_worst_items` | q44 | 2.23 s | 0.315 s | the same 10 rows in the same order; also for another store (2.23 s → 0.55 s) |
-| `customers_by_sales_after_returns` | q93 | 1.45 s | 0.59 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.59 s) |
+| `customers_by_sales_after_returns` | q93 | 1.45 s | 0.34 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.34 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.37 s | the same 100 rows in the same order; also for another month (3.01 s → 0.48 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
 | `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
@@ -261,6 +261,16 @@ Notes:
   for every sale, and that read is a third of its time; a fifth is the test of each ticket in a
   table of flags of 30 MB for each worker, and a sixth the returns, which are read twice (once
   for the keys, once for the join).
+- `customers_by_sales_after_returns` now looks at the first customers only, 0.57 s to 0.34 s. The
+  answer starts with the customers whose sum is NULL, by their key, and one customer in thirty
+  has such a sum, so the first hundred have small keys. The function sums the sales to customers
+  with a key of at most 250 times the rows that are asked for. If enough of those sums are NULL,
+  and a sale without a customer shows that the group without a key has a sum, no later customer
+  can be in the answer. Otherwise a gate lets the plan with all customers run. Keys below one
+  would come first as well: a second scan looks for them, and leaves out every row group. That
+  scan waits until the number to compare with is published (`wait_for_chain.rs`). Without the
+  wait it read the whole table and a call took 1.66 s. A reason that no return has now takes
+  0.039 s, not 0.025 s, because both plans run.
 - `frequent_shoppers` and `shoppers_by_coupon_and_profit` are whole plans on the kit, about 900
   lines each, of which about 350 name the parts of the plan. With plain scans they took 1.0 s and
   2.7 s, slower than pivot's plans. With the selective scan under them (filters in the order
