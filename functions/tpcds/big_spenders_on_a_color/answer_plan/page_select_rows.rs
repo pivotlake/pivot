@@ -502,6 +502,27 @@ pub open spec fn has_bits_of(folded: Seq<u64>, words: Seq<u64>, count: int) -> b
         )
 }
 
+/// How many words of flags are folded at most. The keys in more words than this are taken to be
+/// so many that they would set about every bit of the folded flags.
+const MOST_FOLDED_WORDS: usize = 0x10_0000;
+
+/// Folded flags that are all set, which are right for any words.
+fn set_all_folded(Ghost(words): Ghost<Seq<u64>>) -> (folded: Box<[u64; FOLDED_WORDS]>)
+    ensures
+        has_bits_of(folded@, words, words.len() as int),
+{
+    proof {
+        assert forall|place: int| 0 <= place < 64 implies #[trigger] has_bit(u64::MAX, place) by {
+            let shift = place as u64;
+            assert((0xffff_ffff_ffff_ffffu64 >> shift) & 1u64 == 1u64) by (bit_vector)
+                requires
+                    shift < 64,
+            ;
+        }
+    }
+    Box::new([u64::MAX; FOLDED_WORDS])
+}
+
 /// Lays the words on top of each other.
 fn fold_words(words: &Vec<u64>) -> (folded: Box<[u64; FOLDED_WORDS]>)
     ensures
@@ -581,7 +602,11 @@ impl AllowedKeys {
                 words_with_keys.set(word);
             }
         }
-        let folded = fold_words(&flags.words);
+        let folded = if flags.words.len() > MOST_FOLDED_WORDS {
+            set_all_folded(Ghost(flags.words@))
+        } else {
+            fold_words(&flags.words)
+        };
         AllowedKeys { first_key, flags, words_with_keys, folded }
     }
 

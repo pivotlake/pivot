@@ -938,7 +938,7 @@ impl SeeWantedKeys {
             made[0].filters.clone()
         } else {
             // The chain has no row, so no key is wanted.
-            let allowed = AllowedKeys { first_key: 0, flags: KeyFlags::create(0) };
+            let allowed = AllowedKeys::create(0, KeyFlags::create(0));
             proof {
                 let keys = search.keys;
                 assert(rows_of_chains[0].len() == 0);

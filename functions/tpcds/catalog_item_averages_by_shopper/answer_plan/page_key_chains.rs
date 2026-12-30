@@ -1018,7 +1018,7 @@ pub fn list_keys_of_chain(
         i += 1;
     }
     assert(items@.take(i as int) =~= items@);
-    let allowed = AllowedKeys { first_key, flags };
+    let allowed = AllowedKeys::create(first_key, flags);
     proof {
         assert forall|key: i32| #[trigger] allowed.has(key as int) == keys(key as int) by {
             let with_key = rows_with_key(rows, key_column, key as int);

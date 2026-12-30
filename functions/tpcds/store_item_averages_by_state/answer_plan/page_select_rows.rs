@@ -359,12 +359,177 @@ impl KeyFlags {
         }
         None
     }
+
+    /// The first flag at `start` or after it that is set, among those of the first `most_words`
+    /// words.
+    pub fn find_next(&self, start: usize, most_words: usize) -> (next: Option<usize>)
+        requires
+            most_words <= MOST_WORDS_WITH_KEYS,
+        ensures
+            match next {
+                Some(place) => {
+                    &&& start <= place < self@.len()
+                    &&& place < most_words * 64
+                    &&& self@[place as int]
+                    &&& forall|other: int| start <= other < place ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int|
+                    start <= other < self@.len() && other < most_words * 64 ==> !#[trigger] self@[other],
+            },
+    {
+        let word_count = if self.words.len() < most_words {
+            self.words.len()
+        } else {
+            most_words
+        };
+        let mut place = start;
+        while place / 64 < word_count
+            invariant
+                start <= place,
+                word_count <= most_words <= MOST_WORDS_WITH_KEYS,
+                word_count <= self.words.len(),
+                word_count == self.words.len() || word_count == most_words,
+                forall|other: int|
+                    start <= other < place && other < word_count * 64 ==> !#[trigger] self@[other],
+            decreases word_count * 64 - place,
+        {
+            let index = place / 64;
+            if place % 64 == 0 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place <= other < place + 64 implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                place += 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                place += 1;
+            }
+        }
+        None
+    }
+
+    /// The last flag at `start` or before it that is set.
+    pub fn find_previous(&self, start: usize) -> (previous: Option<usize>)
+        requires
+            start < self@.len(),
+        ensures
+            match previous {
+                Some(place) => {
+                    &&& place <= start
+                    &&& self@[place as int]
+                    &&& forall|other: int| place < other <= start ==> !#[trigger] self@[other]
+                },
+                None => forall|other: int| 0 <= other <= start ==> !#[trigger] self@[other],
+            },
+    {
+        let mut place = start;
+        loop
+            invariant
+                place <= start < self@.len(),
+                forall|other: int| place < other <= start ==> !#[trigger] self@[other],
+            decreases place,
+        {
+            let index = place / 64;
+            if place % 64 == 63 && self.words[index] == 0 {
+                proof {
+                    assert forall|other: int| place - 63 <= other <= place implies !#[trigger] self@[other] by {
+                        zero_has_no_bit(other % 64);
+                    }
+                }
+                if place < 64 {
+                    return None;
+                }
+                place -= 64;
+            } else {
+                if self.has(place) {
+                    return Some(place);
+                }
+                if place == 0 {
+                    return None;
+                }
+                place -= 1;
+            }
+        }
+    }
 }
 
 /// A set of keys: those from `first_key` on whose flag is set.
 pub struct AllowedKeys {
     pub first_key: i32,
     pub flags: KeyFlags,
+    /// One flag for each word of `flags`, set where that word has a flag that is set. These are
+    /// 64 times fewer, so they stay in the memory next to the processor where the flags do
+    /// not, and a set of few keys that are far from each other has few such words.
+    pub words_with_keys: KeyFlags,
+    /// The words of `flags`, laid on top of each other every `FOLDED_WORDS` words. A key whose
+    /// bit is not set here is not in the set. There are always as many words as this, so
+    /// finding one takes no comparison.
+    pub folded: Box<[u64; FOLDED_WORDS]>,
+}
+
+/// How many words the folded flags have: 64 KiB of them.
+pub const FOLDED_WORDS: usize = 8192;
+
+/// A word that others were laid on has the bits of each.
+proof fn laid_words_keep_their_bits(word: u64, added: u64)
+    ensures
+        forall|place: int|
+            0 <= place < 64 ==> #[trigger] has_bit(word | added, place) == (has_bit(word, place)
+                || has_bit(added, place)),
+{
+    assert forall|place: int| 0 <= place < 64 implies #[trigger] has_bit(word | added, place) == (
+    has_bit(word, place) || has_bit(added, place)) by {
+        let shift = place as u64;
+        assert((((word | added) >> shift) & 1u64 == 1u64) == ((word >> shift) & 1u64 == 1u64 || (
+        added >> shift) & 1u64 == 1u64)) by (bit_vector)
+            requires
+                shift < 64,
+        ;
+    }
+}
+
+/// Whether every bit of the words is set in the word of `folded` that they are laid on.
+pub open spec fn has_bits_of(folded: Seq<u64>, words: Seq<u64>, count: int) -> bool {
+    forall|word: int, place: int|
+        0 <= word < count && 0 <= place < 64 && #[trigger] has_bit(words[word], place) ==> has_bit(
+            folded[word % 8192],
+            place,
+        )
+}
+
+/// Lays the words on top of each other.
+fn fold_words(words: &Vec<u64>) -> (folded: Box<[u64; FOLDED_WORDS]>)
+    ensures
+        has_bits_of(folded@, words@, words.len() as int),
+{
+    let mut folded = Box::new([0u64; FOLDED_WORDS]);
+    for word in 0..words.len()
+        invariant
+            has_bits_of(folded@, words@, word as int),
+    {
+        let ghost before = folded@;
+        let slot = word % FOLDED_WORDS;
+        let laid = folded[slot] | words[word];
+        proof {
+            laid_words_keep_their_bits(folded[slot as int], words[word as int]);
+        }
+        folded[slot] = laid;
+        proof {
+            assert forall|earlier: int, place: int|
+                0 <= earlier < word + 1 && 0 <= place < 64 && #[trigger] has_bit(
+                    words[earlier],
+                    place,
+                ) implies has_bit(folded@[earlier % 8192], place) by {
+                if earlier < word {
+                    assert(has_bit(before[earlier % 8192], place));
+                }
+            }
+        }
+    }
+    folded
 }
 
 impl AllowedKeys {
@@ -373,9 +538,157 @@ impl AllowedKeys {
         &&& self.flags@[key - self.first_key]
     }
 
+    /// Whether every word of the flags that has a flag set is marked in `words_with_keys`.
+    pub open spec fn marks_words_with_keys(&self) -> bool {
+        forall|word: int|
+            0 <= word < self.flags.words.len() && (#[trigger] self.flags.words[word]) != 0 ==> word
+                < self.words_with_keys@.len() && self.words_with_keys@[word]
+    }
+
+    /// Whether every flag that is set is set in the folded flags too.
+    pub open spec fn folds_all_flags(&self) -> bool {
+        has_bits_of(self.folded@, self.flags.words@, self.flags.words.len() as int)
+    }
+
     /// Whether these are `keys`, as far as 32 bits can tell.
     pub open spec fn are_keys(&self, keys: KeySet) -> bool {
-        forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
+        &&& self.marks_words_with_keys()
+        &&& self.folds_all_flags()
+        &&& forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
+    }
+
+    /// The set of the keys from `first_key` on whose flag is set in `flags`.
+    pub fn create(first_key: i32, flags: KeyFlags) -> (allowed: Self)
+        ensures
+            allowed.first_key == first_key,
+            allowed.flags == flags,
+            allowed.marks_words_with_keys(),
+            allowed.folds_all_flags(),
+    {
+        let word_count = flags.words.len();
+        let mut words_with_keys = KeyFlags::create(word_count);
+        for word in 0..word_count
+            invariant
+                word_count == flags.words.len(),
+                words_with_keys@.len() >= word_count,
+                forall|earlier: int|
+                    0 <= earlier < word && (#[trigger] flags.words[earlier]) != 0
+                        ==> words_with_keys@[earlier],
+        {
+            if flags.words[word] != 0 {
+                words_with_keys.set(word);
+            }
+        }
+        let folded = fold_words(&flags.words);
+        AllowedKeys { first_key, flags, words_with_keys, folded }
+    }
+
+    /// The folded word of a key, moved so that the bit of the key is the lowest.
+    #[inline(always)]
+    fn find_folded_bit(&self, key: u32) -> (moved: u64)
+        requires
+            self.folds_all_flags(),
+        ensures
+            self.has(key as i32 as int) ==> moved & 1u64 == 1u64,
+    {
+        let place = key.wrapping_sub(self.first_key as u32);
+        let slot = ((place >> 6) & 8191) as usize;
+        let shift = (place & 63) as u64;
+        proof {
+            assert(place >> 6 == place / 64) by (bit_vector);
+            assert((place >> 6) & 8191 == (place / 64) % 8192) by (bit_vector);
+            assert(place & 63 == place % 64) by (bit_vector);
+            if self.has(key as i32 as int) {
+                let first = self.first_key;
+                let first_bits = first as u32;
+                let number = key as i32;
+                assert(key as i64 == if number >= 0 {
+                    number as i64
+                } else {
+                    add(number as i64, 0x1_0000_0000i64)
+                }) by (bit_vector)
+                    requires
+                        number == key as i32,
+                ;
+                assert(first_bits as i64 == if first >= 0 {
+                    first as i64
+                } else {
+                    add(first as i64, 0x1_0000_0000i64)
+                }) by (bit_vector)
+                    requires
+                        first_bits == first as u32,
+                ;
+                assert(place as int == number as int - first as int);
+                let word = place as int / 64;
+                assert(has_bit(self.flags.words[word], place as int % 64));
+                assert(has_bit(self.folded@[word % 8192], place as int % 64));
+            }
+        }
+        self.folded[slot] >> shift
+    }
+
+    /// Whether the folded flags tell that none of the eight keys from `start` of `keys` on is
+    /// in the set. All eight are looked up before the only decision.
+    #[inline(always)]
+    pub fn has_none_of_eight(&self, keys: &[u32], start: usize) -> (has_none: bool)
+        requires
+            self.folds_all_flags(),
+            start + 8 <= keys.len(),
+        ensures
+            has_none ==> forall|j: int|
+                start <= j < start + 8 ==> !self.has(#[trigger] keys[j] as i32 as int),
+    {
+        let first = self.find_folded_bit(keys[start]);
+        let second = self.find_folded_bit(keys[start + 1]);
+        let third = self.find_folded_bit(keys[start + 2]);
+        let fourth = self.find_folded_bit(keys[start + 3]);
+        let fifth = self.find_folded_bit(keys[start + 4]);
+        let sixth = self.find_folded_bit(keys[start + 5]);
+        let seventh = self.find_folded_bit(keys[start + 6]);
+        let eighth = self.find_folded_bit(keys[start + 7]);
+        let any = ((first | second) | (third | fourth)) | ((fifth | sixth) | (seventh | eighth));
+        let has_none = any & 1 == 0;
+        proof {
+            if has_none {
+                assert(first & 1 == 0 && second & 1 == 0 && third & 1 == 0 && fourth & 1 == 0
+                    && fifth & 1 == 0 && sixth & 1 == 0 && seventh & 1 == 0 && eighth & 1 == 0)
+                    by (bit_vector)
+                    requires
+                        any == ((first | second) | (third | fourth)) | ((fifth | sixth) | (seventh
+                            | eighth)),
+                        any & 1 == 0,
+                ;
+            }
+        }
+        has_none
+    }
+
+    /// The same as `has_key`, for a set whose flags do not stay in the memory next to the
+    /// processor: the flag of a key is only looked up if its word has a key at all.
+    #[inline(always)]
+    pub fn has_far_key(&self, key: i32) -> (has: bool)
+        requires
+            self.marks_words_with_keys(),
+        ensures
+            has == self.has(key as int),
+    {
+        let offset = key as i64 - self.first_key as i64;
+        if offset < 0 {
+            return false;
+        }
+        let place = offset as usize;
+        let word = place / 64;
+        if !self.words_with_keys.has(word) {
+            proof {
+                if word < self.flags.words.len() {
+                    assert(self.flags.words[word as int] == 0);
+                    zero_has_no_bit(place as int % 64);
+                    assert(!self.flags@[place as int]);
+                }
+            }
+            return false;
+        }
+        self.flags.has(place)
     }
 
     #[inline(always)]
@@ -648,7 +961,7 @@ fn find_allowed_rows(
             {
                 end += 1;
             }
-            if filter.has_key(key) {
+            if filter.has_far_key(key) {
                 while i < end
                     invariant
                         i <= end <= count == column@.len() == values.values().len() == rows@.len(),
@@ -1017,11 +1330,17 @@ impl SelectorState {
     }
 }
 
+/// A column is read with the reader of whole pages when at least one row in so many of a range
+/// is read. Reading a page at single rows costs about four times as much for a row as decoding
+/// it with all the others.
+pub const DENSE_SHARE: usize = 4;
+
 /// Reads the values that `column` of `range` has in the rows at `positions`: positions in the
 /// row group, which ascend and are among the `count` rows of the range from `first` on. A
 /// column of 32-bit whole numbers or of short decimals is read from its pages as they are
-/// stored, where they are stored in a way that is read so; any other one with the reader that
-/// keeps `kept`.
+/// stored, where they are stored in a way that is read so and fewer than one row in
+/// `DENSE_SHARE` is read; any other one with the reader that keeps `kept`, which decodes whole
+/// pages.
 fn read_values_at_rows(
     memory: &mut DecoderMemory,
     kept: &mut KeptColumn,
@@ -1056,7 +1375,7 @@ fn read_values_at_rows(
 {
     let at = RowsToRead::At(positions);
     assert(at.are_in_order());
-    let from_pages = if can_read_at_rows(column_type) {
+    let from_pages = if can_read_at_rows(column_type) && positions.len() < count / DENSE_SHARE {
         read_keys_at_rows(
             kept_keys,
             &mut memory.batches,
@@ -1525,7 +1844,8 @@ fn select_rows_of_range(
 /// next range of the same row group.
 pub struct RowSelector {
     filter_columns: Vec<usize>,
-    filters: Vec<AllowedKeys>,
+    /// The flags of the keys of each filter. All workers can hold the same ones.
+    filters: Arc<Vec<AllowedKeys>>,
     sent_columns: Vec<usize>,
     /// For each column that is sent, the filter of the same column, if there is one: its keys
     /// are sent as they were read for the filter.
@@ -1568,7 +1888,7 @@ impl RowSelector {
 
     /// Only a worker can create one, because it gets memory of the worker's ring.
     pub fn create(
-        filters: Vec<AllowedKeys>,
+        filters: Arc<Vec<AllowedKeys>>,
         filter_columns: Vec<usize>,
         sent_columns: Vec<usize>,
         column_types: Vec<Type>,
@@ -1723,7 +2043,7 @@ impl SelectRows {
             operator.history() == Seq::<Taken<DecodeRange, RecordBatch>>::empty(),
     {
         let selector = RowSelector::create(
-            filters,
+            Arc::new(filters),
             filter_columns,
             sent_columns,
             column_types,

@@ -98,7 +98,7 @@ impl KeyCounts {
                 flags.set(i);
             }
         }
-        let allowed = AllowedKeys { first_key: 0, flags };
+        let allowed = AllowedKeys::create(0, flags);
         proof {
             assert forall|key: i32| #[trigger]
                 allowed.has(key as int) == keys_of_rows(self.rows@)(key as int) by {

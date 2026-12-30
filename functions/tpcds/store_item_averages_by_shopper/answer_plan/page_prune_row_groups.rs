@@ -402,9 +402,10 @@ pub open spec fn has_no_key_from(keys: KeySet, first: int, last: int) -> bool {
 /// Gaps of `allowed`: each is a number below and a number above, with no key between the two.
 /// These are the gaps between two neighbouring keys that are at least one part in `MOST_GAPS`
 /// of the distance from the smallest to the largest key, in rising order, and at most
-/// `MOST_GAPS` of them. Where that width is 128 or more, such a gap has a whole word of flags
-/// without a key, and only those words are looked for; otherwise the flags are few, and every
-/// key is looked at.
+/// `MOST_GAPS` of them. Where that width is 128 or more, such a gap has whole words of flags
+/// without a key, one after the other: at least one word less than the width has words. So one
+/// of them is at a multiple of that number, and only those words are looked at; otherwise the
+/// flags are few, and every key is looked at.
 pub fn find_gaps(allowed: &AllowedKeys, keys: Ghost<KeySet>) -> (gaps: Vec<(i32, i32)>)
     requires
         allowed.are_keys(keys@),
@@ -436,6 +437,11 @@ pub fn find_gaps(allowed: &AllowedKeys, keys: Ghost<KeySet>) -> (gaps: Vec<(i32,
         distance / MOST_GAPS
     };
     let looks_for_words = least_width >= 128;
+    let stride = if looks_for_words {
+        least_width / 64 - 1
+    } else {
+        1
+    };
     let word_count = flags.words.len();
     let mut place = first;
     while place < last && gaps.len() < MOST_GAPS
@@ -444,6 +450,7 @@ pub fn find_gaps(allowed: &AllowedKeys, keys: Ghost<KeySet>) -> (gaps: Vec<(i32,
             flags == &allowed.flags,
             first_key == allowed.first_key,
             word_count == flags.words.len(),
+            0 < stride <= MOST_WORDS_WITH_KEYS,
             first <= place <= last < flags@.len(),
             last < MOST_WORDS_WITH_KEYS * 64,
             first_key + last <= i32::MAX,
@@ -460,14 +467,28 @@ pub fn find_gaps(allowed: &AllowedKeys, keys: Ghost<KeySet>) -> (gaps: Vec<(i32,
     {
         // Where a gap can be: after the key at `place`, or at the next word without a key.
         let start = if looks_for_words {
-            let mut word = place / 64 + 1;
+            let words_before = place / 64;
+            let strides_before = words_before / stride;
+            proof {
+                assert(strides_before * stride <= words_before < strides_before * stride + stride)
+                    by (nonlinear_arith)
+                    requires
+                        strides_before == words_before / stride,
+                        stride > 0,
+                ;
+                assert((strides_before + 1) * stride == strides_before * stride + stride)
+                    by (nonlinear_arith);
+            }
+            let mut word = (strides_before + 1) * stride;
             while word < word_count && word <= last / 64 && flags.words[word] != 0
                 invariant
                     word_count == flags.words.len(),
+                    0 < stride <= MOST_WORDS_WITH_KEYS,
+                    last < MOST_WORDS_WITH_KEYS * 64,
                     place / 64 < word,
-                decreases word_count - word,
+                decreases word_count + stride - word,
             {
-                word += 1;
+                word += stride;
             }
             if word >= word_count || word > last / 64 {
                 return gaps;

@@ -36,6 +36,7 @@ use sql_semantics::pipeline::map::{can_return, returned_result, sends_results};
 use sql_semantics::pipeline::operator::{Taken, items_sent, items_taken};
 use sql_semantics::pipeline::sources::a_vec_has_its_items;
 use sql_semantics::query::rows_of_workers;
+use sql_semantics::simd::prefetch::prefetch;
 use sql_semantics::sql::expression::{CompareType, compare};
 use sql_semantics::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
@@ -678,6 +679,10 @@ pub open spec fn are_flags_of(flags: Seq<bool>, first_key: int, rows: Rows, colu
         ).len() > 0)
 }
 
+/// How many keys before a key its flag is asked for. The flags of many keys that are far from
+/// each other are not in the memory next to the processor, and all workers wait for them.
+const KEYS_AHEAD: u32 = 32;
+
 /// Sets the flags of the numbers in `column` of `batch`, where `flags` are those of the rows
 /// `done`. With `is_distinct`, it fails if a number has its flag already.
 fn flag_keys(
@@ -744,6 +749,14 @@ fn flag_keys(
             are_flags_of(marked@, first_key as int, seen, key_column),
             is_distinct ==> has_each_key_once(seen, key_column),
     {
+        if count - r > KEYS_AHEAD {
+            if let Some(later_key) = values.read(r + KEYS_AHEAD) {
+                let offset = later_key as i64 - first_key as i64;
+                if offset >= 0 {
+                    prefetch(marked.words.as_slice(), (offset / 64) as usize);
+                }
+            }
+        }
         let ghost row = batch.rows()[r as int];
         let ghost next = seen.insert(row);
         let ghost flags_before = marked@;

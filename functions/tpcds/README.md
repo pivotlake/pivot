@@ -30,7 +30,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | Function | Query | Before | With the function | Answers |
 | --- | --- | --- | --- | --- |
 | `evening_store_visits` | q96 | 0.85 s | 0.66 s | the same row; also for other arguments (0.78 s → 0.69 s) |
-| `evening_store_visits_by_selection` | q96 | 0.85 s | 0.31 s | the same row; the same function on the selective scan |
+| `evening_store_visits_by_selection` | q96 | 0.85 s | 0.29 s | the same row; the same function on the selective scan |
 | `store_sales_by_day` | q43 | 1.55 s | 0.165 s | the same 100 rows in the same order; also for other arguments (1.25 s → 0.165 s) |
 | `catalog_shipping_delays` | q99 | 2.07 s | 0.110 s | the same 100 rows in the same order; also for another year (1.98 s → 0.10 s). With a limit of 700 the first run finds too few groups and the sales of all warehouses are read: 0.35 s, the same rows as the plan |
 | `web_shipping_delays` | q62 | 1.03 s | 0.13 s | the same 100 rows in the same order |
@@ -44,28 +44,28 @@ query as it is, with its literals as arguments, and returns its answer.
 | `customers_by_sales_after_returns` | q93 | 1.45 s | 0.34 s | the same 100 rows in the same order; also for another reason (1.44 s → 0.34 s) |
 | `stores_by_return_delay` | q50 | 1.57 s | 0.31 s | the same 100 rows in the same order; also for another month (3.01 s → 0.47 s) |
 | `counties_growing_on_web` | q31 | 1.22 s | 0.17 s | the same 297 rows in the same order; also for another year (1.23 s → 0.17 s) |
-| `frequent_shoppers` | q73 | 0.52 s | 0.095 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
+| `frequent_shoppers` | q73 | 0.52 s | 0.075 s | the same 589 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_by_coupon_and_profit` | q79 | 1.47 s | 0.107 s | the same 100 rows in the same order; also for other values (1.93 s → 0.13 s), for a NULL value (1.34 s → 0.107 s) and for values that no household has (no rows, 0.062 s). For more than four vehicles the first run finds too few rows and the second is needed: 0.156 s. With a limit of 3,000 it takes 0.23 s, and with one of 300,000, which needs all three runs, 2.26 s (2.94 s in plain SQL), with the same rows |
 | `bulk_shoppers` | q34 | 0.55 s | 0.135 s | the same 24,231 rows in the same order; a plan on the kit with the selective scan |
 | `shoppers_away_from_home` | q46 | 0.91 s | 0.163 s | the same 100 rows in the same order; also for other households, years and cities (0.12 s to 0.19 s), and for a NULL city. With a limit of 60,000 the first run finds too few rows and the sales to all customers are read: 0.52 s, the same rows as the plan |
-| `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.124 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
+| `shoppers_away_from_home_by_tax` | q68 | 0.91 s | 0.101 s | the same 100 rows in the same order; a plan on the kit with the selective scan |
 | `big_spenders_on_a_color` | q24 | 2.52 s | 0.55 s | the same 403 rows in the same order; also for another market and color (2.86 s → 0.64 s) |
 | `brands_selling_less` | q75 | 5.40 s | 1.34 s | the same 30 rows in the same order; also for another category and year (5.35 s → 1.29 s) |
-| `store_item_averages_by_shopper` | q07 | 0.41 s | 0.12 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
-| `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.076 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
-| `store_item_averages_by_state` | q27 | 0.33 s | 0.15 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
-| `customers_returning_most_to_stores` | q01 | 0.29 s | 0.094 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
+| `store_item_averages_by_shopper` | q07 | 0.41 s | 0.11 s | the same 100 rows in the same order; also for other arguments (0.41 s → 0.12 s) and for NULL arguments (no rows, 0.035 s) |
+| `catalog_item_averages_by_shopper` | q26 | 0.22 s | 0.072 s | the same 100 rows in the same order; also for other arguments (0.22 s → 0.076 s) and for NULL arguments (no rows, 0.034 s) |
+| `store_item_averages_by_state` | q27 | 0.33 s | 0.125 s | the same 100 rows in the same order; also for other arguments (0.33 s → 0.22 s) |
+| `customers_returning_most_to_stores` | q01 | 0.29 s | 0.083 s | the same 100 rows in the same order; also for another year and state (0.29 s → 0.11 s) |
 | `store_averages_for_shopper_groups` | q13 | 0.48 s | 0.205 s | the same row; also for other arguments (0.49 s → 0.21 s) |
 | `store_quantity_for_shopper_groups` | q48 | 0.38 s | 0.208 s | the same row; also for other arguments (0.37 s → 0.20 s) |
-| `customer_counts_by_store_revenue` | q54 | 0.29 s | 0.095 s | the same 100 rows in the same order; also for another class (0.28 s → 0.068 s), and no rows for a NULL argument or a class that no item has |
-| `catalog_sales_by_zip` | q15 | 0.45 s | 0.12 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.12 s) |
+| `customer_counts_by_store_revenue` | q54 | 0.29 s | 0.083 s | the same 100 rows in the same order; also for another class (0.28 s → 0.068 s), and no rows for a NULL argument or a class that no item has |
+| `catalog_sales_by_zip` | q15 | 0.45 s | 0.105 s | the same 100 rows in the same order; also for another quarter and year (0.45 s → 0.12 s) |
 | `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
-| `items_in_stock_sold_in_stores` | q82 | 0.25 s | 0.042 s | the same 24 rows in the same order; also for other arguments (0.29 s → 0.036 s), with a NULL maker and with makers that have no items |
+| `items_in_stock_sold_in_stores` | q82 | 0.25 s | 0.036 s | the same 24 rows in the same order; also for other arguments (0.29 s → 0.036 s), with a NULL maker and with makers that have no items |
 | `items_in_stock_sold_by_catalog` | q37 | 0.17 s | 0.036 s | the same 4 rows in the same order; also for other arguments (0.14 s → 0.041 s), with a NULL maker and with makers that have no items |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.650 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_minute_at_meals` | q71 | 0.19 s | 0.17 s | the same 209,234 rows; also for another manager and month (338,369 rows), where rows that tie in the query's order can change places, as they do between two runs of the query |
 | `maker_sales_across_channels` | q33 | 0.12 s | 0.08 s | the same 100 rows in the same order; also for another category, month and time zone (0.34 s → 0.23 s), and for a NULL category or time zone and a year without sales (no rows) |
-| `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
+| `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.07 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 | `states_buying_costly_items` | q06 | 0.235 s | 0.077 s | the same 52 rows in the same order; also for another month (0.225 s → 0.075 s) and another year (0.57 s → 0.16 s), and no rows for a NULL argument or a month that no year has |
 | `category_item_sales_across_channels` | q60 | 0.143 s | 0.075 s | the same 100 rows in the same order; also for another category, month and time zone (0.156 s → 0.076 s), and no rows for a NULL category |
 | `customers_returning_most_by_catalog` | q81 | 0.306 s | 0.143 s | the same 100 rows in the same order; also for another year and state (0.293 s → 0.125 s), and no rows for NULL arguments |
@@ -302,6 +302,16 @@ Notes:
   tickets instead: with 2.7 million of 240 million tickets, about half of those are set. The
   finer table made `big_spenders_on_a_color` slower and did not help
   `items_sold_again_next_year`, so these keep the kit's.
+- The flags of a filter's keys are set by one worker while the others wait (`page_key_tables.rs`).
+  With millions of tickets that was 25 to 50 ms, most of it waiting for memory, so
+  `page_key_chains.rs` asks for the flag of a later key while it sets one. Setting the flags
+  while the keys come does not help `customers_by_sales_after_returns`: its returns are shared
+  by two readers, and these only start when all returns are there.
+- The page files of a function are copies, and older ones miss what was sped up later. Eleven
+  plans got 3% to 21% faster with the files of the kit and nothing else. The four of
+  `customers_returning_most_on_web`, `item_revenue_shares_by_class`,
+  `items_selling_alike_across_channels` and `states_buying_costly_items`, and
+  `items_in_stock_sold_by_catalog` and `web_sales_by_zip_and_city`, did not, and keep theirs.
 - `big_spenders_on_a_color` is a plan on the kit. pivot joins the sales of the market's stores
   with all returns before the customer's zip leaves few of them. The function first finds the
   customers who live in a zip of one of the stores, and selects the sales by store and by
