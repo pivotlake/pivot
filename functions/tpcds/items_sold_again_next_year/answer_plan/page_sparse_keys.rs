@@ -37,11 +37,14 @@ use sql_semantics::pipeline::ring_memory::{
 use sql_semantics::scan::decoding::joined_buffers::join_buffers;
 use sql_semantics::scan::decoding::packed_numbers::{MAX_WIDTH, read_packed_number};
 use sql_semantics::scan::decoding::page_parts::find_page_parts;
-use sql_semantics::scan::decoding::runs::{Run, RunReader, are_next_numbers, next_numbers_of_run};
+use sql_semantics::scan::decoding::runs::{
+    Run, RunReader, are_next_numbers, next_numbers_of_run, numbers_after_more,
+};
 use sql_semantics::scan::decoding::varints::skip_bytes;
 use sql_semantics::scan::delta_encoding::numbers_from_differences;
 use sql_semantics::scan::page_encoding::{
-    ValueEncoding, bytes_at, count_values, encoded_value, page_levels, page_positions,
+    ValueEncoding, after, bytes_at, count_values, encoded_value, numbers_in_runs, page_levels,
+    page_positions, repeat, unpack, varint,
     plain_value, split_page, value_in_page, value_of_32_bits, value_of_digits,
 };
 use sql_semantics::scan::scan_operators::RowsToDecode;
@@ -127,6 +130,192 @@ fn read_number_of_run(run: Run<'_>, width: u32, offset: usize) -> (number: u32)
     }
 }
 
+/// How many numbers the run has that starts at `start`, and where the next one does. `None` if
+/// not all of it is there, or if its header has more than one byte. The kind of the run and the
+/// shortest length of a packed one are decided by branches: a processor that guesses them
+/// right looks at the next header before it has this one.
+#[inline(always)]
+fn find_end_of_small_run(bytes: &[u8], width: u32, start: usize) -> (found: Option<(usize, usize)>)
+    requires
+        width <= MAX_WIDTH,
+        start < bytes.len(),
+    ensures
+        found matches Some((count, end)) ==> {
+            &&& start < end <= bytes.len()
+            &&& are_next_numbers(
+                numbers_in_runs(after(bytes@, start as nat), width as nat),
+                numbers_in_runs(after(bytes@, end as nat), width as nat),
+                count,
+            )
+        },
+{
+    let header = bytes[start];
+    if header >= 128 {
+        return None;
+    }
+    let ghost rest = after(bytes@, start as nat);
+    let half = (header / 2) as usize;
+    let left = bytes.len() - start - 1;
+    let ghost run = after(rest, 1);
+    proof {
+        assert(varint(rest) == Some((header as nat, 1nat)));
+        assert(half * width <= 64 * MAX_WIDTH) by (nonlinear_arith)
+            requires
+                half <= 64,
+                width <= MAX_WIDTH,
+        ;
+    }
+    let (count, len) = if header % 2 == 0 {
+        (half, (width as usize + 7) / 8)
+    } else if header == 3 {
+        (8, width as usize)
+    } else {
+        (half * 8, half * width as usize)
+    };
+    if len > left {
+        return None;
+    }
+    let end = start + 1 + len;
+    proof {
+        let later = numbers_in_runs(after(bytes@, end as nat), width as nat);
+        assert(after(run, len as nat) =~= after(bytes@, end as nat));
+        let numbers = if header % 2 == 0 {
+            repeat(number_of(run.take(len as int)), half as nat)
+        } else {
+            unpack(run, width as nat, count as nat)
+        };
+        let whole = header as nat;
+        assert(whole / 2 == half && whole % 2 == header % 2);
+        if header == 3 {
+            assert(half * width == width) by (nonlinear_arith)
+                requires
+                    half == 1,
+            ;
+        }
+        assert(len == if whole % 2 == 0 {
+            (width as nat + 7) / 8
+        } else {
+            whole / 2 * width as nat
+        });
+        assert(count == if whole % 2 == 0 {
+            whole / 2
+        } else {
+            whole / 2 * 8
+        });
+        assert(run == after(rest, 1nat));
+        assert(len <= run.len());
+        assert(numbers_in_runs(rest, width as nat) == numbers + later);
+        assert((numbers + later).skip(count as int) =~= later);
+    }
+    Some((count, end))
+}
+
+/// Leaves out the next runs, as many as have `most` numbers together at the most, and returns
+/// how many numbers they have. None are left out if there are numbers left of the last run.
+#[inline(never)]
+fn pass_whole_runs(reader: &mut RunReader, bytes: &[u8], most: usize) -> (count: usize)
+    requires
+        old(reader).is_in(bytes@),
+    ensures
+        count <= most,
+        final(reader).is_in(bytes@),
+        final(reader).width() == old(reader).width(),
+        are_next_numbers(
+            old(reader).numbers_left(bytes@),
+            final(reader).numbers_left(bytes@),
+            count,
+        ),
+{
+    let ghost all = reader.numbers_left(bytes@);
+    let width = reader.get_width();
+    proof {
+        assert(all.skip(0) =~= all);
+    }
+    let Some(start) = reader.find_next_run() else {
+        return 0;
+    };
+    let mut next = start;
+    let mut passed: usize = 0;
+    while next < bytes.len()
+        invariant
+            width <= MAX_WIDTH,
+            passed <= most,
+            next <= bytes.len(),
+            are_next_numbers(
+                all,
+                numbers_in_runs(after(bytes@, next as nat), width as nat),
+                passed,
+            ),
+        decreases bytes.len() - next,
+    {
+        let Some((count, end)) = find_end_of_small_run(bytes, width, next) else {
+            break ;
+        };
+        if count > most - passed {
+            break ;
+        }
+        proof {
+            numbers_after_more(
+                all,
+                numbers_in_runs(after(bytes@, next as nat), width as nat),
+                numbers_in_runs(after(bytes@, end as nat), width as nat),
+                passed,
+                count,
+            );
+        }
+        next = end;
+        passed += count;
+    }
+    reader.go_to_run(bytes, next);
+    passed
+}
+
+/// Leaves out the next `count` numbers of `reader`: what is left of the run that it is in, then
+/// all runs that end before the number after them, of which only the lengths are looked at, and
+/// then the start of the run that has that number. Fails if there are less numbers.
+fn leave_out_numbers(reader: &mut RunReader, bytes: &[u8], count: usize) -> (result: Result<
+    (),
+    UnaryError,
+>)
+    requires
+        old(reader).is_in(bytes@),
+    ensures
+        final(reader).width() == old(reader).width(),
+        result is Ok ==> {
+            &&& final(reader).is_in(bytes@)
+            &&& count <= old(reader).numbers_left(bytes@).len()
+            &&& final(reader).numbers_left(bytes@) == old(reader).numbers_left(bytes@).skip(
+                count as int,
+            )
+        },
+{
+    let ghost all = reader.numbers_left(bytes@);
+    proof {
+        assert(all.skip(0) =~= all);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let Some(run) = reader.read_run(bytes, count)? else {
+        return Err(create_error("a page has less numbers than rows"));
+    };
+    let first = run.count();
+    let ghost width = reader.width();
+    proof {
+        assert(first == run.numbers(width).len());
+        next_numbers_of_run(all, all, run.numbers(width), reader.numbers_left(bytes@), 0);
+    }
+    let ghost after_first = reader.numbers_left(bytes@);
+    let passed = pass_whole_runs(reader, bytes, count - first);
+    let ghost after_passed = reader.numbers_left(bytes@);
+    reader.skip_numbers(bytes, count - first - passed)?;
+    proof {
+        assert(after_passed =~= all.skip(first + passed));
+        assert(reader.numbers_left(bytes@) =~= all.skip(count as int));
+    }
+    Ok(())
+}
+
 /// Reads, for each row, one of the next `value_count` numbers that `reader` has in `bytes`: the
 /// one at the place that `value_of_row` says, where `u32::MAX` stands for none. The places
 /// ascend. The numbers between them are left out one run at a time, and `reader` is left after
@@ -192,7 +381,7 @@ fn read_numbers_at(
             if target < consumed || target >= value_count {
                 return Err(create_error("the keys of the rows of a page are not in their order"));
             }
-            reader.skip_numbers(bytes, target - consumed)?;
+            leave_out_numbers(reader, bytes, target - consumed)?;
             proof {
                 assert(all.skip(consumed as int).skip(target - consumed) =~= all.skip(target as int));
             }
@@ -286,7 +475,7 @@ fn read_numbers_at(
             }
         }
     }
-    reader.skip_numbers(bytes, value_count - consumed)?;
+    leave_out_numbers(reader, bytes, value_count - consumed)?;
     proof {
         assert(all.skip(consumed as int).skip(value_count - consumed) =~= all.skip(
             value_count as int,

@@ -62,7 +62,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `web_sales_by_zip_and_city` | q45 | 0.41 s | 0.07 s | the same 100 rows in the same order; also for another quarter and year (0.42 s → 0.07 s) |
 | `items_in_stock_sold_in_stores` | q82 | 0.25 s | 0.042 s | the same 24 rows in the same order; also for other arguments (0.29 s → 0.036 s), with a NULL maker and with makers that have no items |
 | `items_in_stock_sold_by_catalog` | q37 | 0.17 s | 0.036 s | the same 4 rows in the same order; also for other arguments (0.14 s → 0.041 s), with a NULL maker and with makers that have no items |
-| `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.715 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
+| `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.650 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 | `states_buying_costly_items` | q06 | 0.235 s | 0.077 s | the same 52 rows in the same order; also for another month (0.225 s → 0.075 s) and another year (0.57 s → 0.16 s), and no rows for a NULL argument or a month that no year has |
 | `category_item_sales_across_channels` | q60 | 0.143 s | 0.075 s | the same 100 rows in the same order; also for another category, month and time zone (0.156 s → 0.076 s), and no rows for a NULL category |
@@ -458,3 +458,14 @@ Notes:
   (`totals_of_first_ids.rs`). If too few ids are found, a second pass behind a gate runs the
   plan for the whole category. 0.143 s to 0.075 s, of which 0.05 s is the read of the items,
   the days and the addresses: a call that finds no item takes that long.
+
+Two changes of the page files came from `items_sold_again_next_year` (0.741 s to 0.650 s), which
+looks for the rows of a few hundred items in four tables:
+
+- Eight keys are tested at once against the flags of the allowed keys folded into 64 KiB
+  (`AllowedKeys::has_none_of_eight`). Finding a word there takes no comparison, and there is one
+  decision for all eight. A key that shares its bit with an allowed one is looked up as before.
+- The runs between two rows that are read are passed in a loop that branches on the kind of each
+  run (`pass_whole_runs`). The same loop without branches, the library's `pass_runs`, was slower
+  here than opening each run: the place of a header depends on the one before it, and only a
+  guessed branch lets the processor go on without it.
