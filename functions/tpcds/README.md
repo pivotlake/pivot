@@ -63,6 +63,7 @@ query as it is, with its literals as arguments, and returns its answer.
 | `items_in_stock_sold_in_stores` | q82 | 0.25 s | 0.042 s | the same 24 rows in the same order; also for other arguments (0.29 s → 0.036 s), with a NULL maker and with makers that have no items |
 | `items_in_stock_sold_by_catalog` | q37 | 0.17 s | 0.036 s | the same 4 rows in the same order; also for other arguments (0.14 s → 0.041 s), with a NULL maker and with makers that have no items |
 | `items_sold_again_next_year` | q64 | 1.34 s (2.10 s as the third query after others) | 0.650 s | the same 11,492 rows as a set: the query's order leaves ties, and the query itself returns them in two orders; also for another year (11,994 rows) |
+| `brand_sales_by_minute_at_meals` | q71 | 0.19 s | 0.17 s | the same 209,234 rows; also for another manager and month (338,369 rows), where rows that tie in the query's order can change places, as they do between two runs of the query |
 | `brand_sales_by_year_for_maker` | q03 | 0.36 s | 0.08 s | the same 100 rows in the same order; also for another maker and month (0.36 s → 0.08 s) |
 | `states_buying_costly_items` | q06 | 0.235 s | 0.077 s | the same 52 rows in the same order; also for another month (0.225 s → 0.075 s) and another year (0.57 s → 0.16 s), and no rows for a NULL argument or a month that no year has |
 | `category_item_sales_across_channels` | q60 | 0.143 s | 0.075 s | the same 100 rows in the same order; also for another category, month and time zone (0.156 s → 0.076 s), and no rows for a NULL category |
@@ -374,6 +375,10 @@ Notes:
   its row groups in memory where the query needs two (3.8 s, 1.2 s, 0.92 s, 0.91 s against 2.4 s,
   1.45 s, 1.37 s, 1.34 s). What is left is reading: every row group of the four tables has rows
   of a wanted item, so all of them are fetched and their item columns decoded.
+- `brand_sales_by_minute_at_meals` only reads the sales of the manager's items from the three
+  tables of sales: `unite_with_lost.rs` carries the sales that the scans leave out through the
+  `UNION ALL`, up to the join with the items, which drops them. Most of the time that is left
+  goes into sorting the rows and sending them to the client.
 - `brand_sales_by_year_for_maker` is `brand_sales_in_month_by_selection` for a month of every
   year, with the maker's items as the first filter and the days as the second. The days'
   smallest and largest key span the whole table, but the selective scan also leaves out a row
