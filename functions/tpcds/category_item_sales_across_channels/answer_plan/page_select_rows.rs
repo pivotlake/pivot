@@ -464,6 +464,72 @@ pub struct AllowedKeys {
     /// 64 times fewer, so they stay in the memory next to the processor where the flags do
     /// not, and a set of few keys that are far from each other has few such words.
     pub words_with_keys: KeyFlags,
+    /// The words of `flags`, laid on top of each other every `FOLDED_WORDS` words. A key whose
+    /// bit is not set here is not in the set. There are always as many words as this, so
+    /// finding one takes no comparison.
+    pub folded: Box<[u64; FOLDED_WORDS]>,
+}
+
+/// How many words the folded flags have: 64 KiB of them.
+pub const FOLDED_WORDS: usize = 8192;
+
+/// A word that others were laid on has the bits of each.
+proof fn laid_words_keep_their_bits(word: u64, added: u64)
+    ensures
+        forall|place: int|
+            0 <= place < 64 ==> #[trigger] has_bit(word | added, place) == (has_bit(word, place)
+                || has_bit(added, place)),
+{
+    assert forall|place: int| 0 <= place < 64 implies #[trigger] has_bit(word | added, place) == (
+    has_bit(word, place) || has_bit(added, place)) by {
+        let shift = place as u64;
+        assert((((word | added) >> shift) & 1u64 == 1u64) == ((word >> shift) & 1u64 == 1u64 || (
+        added >> shift) & 1u64 == 1u64)) by (bit_vector)
+            requires
+                shift < 64,
+        ;
+    }
+}
+
+/// Whether every bit of the words is set in the word of `folded` that they are laid on.
+pub open spec fn has_bits_of(folded: Seq<u64>, words: Seq<u64>, count: int) -> bool {
+    forall|word: int, place: int|
+        0 <= word < count && 0 <= place < 64 && #[trigger] has_bit(words[word], place) ==> has_bit(
+            folded[word % 8192],
+            place,
+        )
+}
+
+/// Lays the words on top of each other.
+fn fold_words(words: &Vec<u64>) -> (folded: Box<[u64; FOLDED_WORDS]>)
+    ensures
+        has_bits_of(folded@, words@, words.len() as int),
+{
+    let mut folded = Box::new([0u64; FOLDED_WORDS]);
+    for word in 0..words.len()
+        invariant
+            has_bits_of(folded@, words@, word as int),
+    {
+        let ghost before = folded@;
+        let slot = word % FOLDED_WORDS;
+        let laid = folded[slot] | words[word];
+        proof {
+            laid_words_keep_their_bits(folded[slot as int], words[word as int]);
+        }
+        folded[slot] = laid;
+        proof {
+            assert forall|earlier: int, place: int|
+                0 <= earlier < word + 1 && 0 <= place < 64 && #[trigger] has_bit(
+                    words[earlier],
+                    place,
+                ) implies has_bit(folded@[earlier % 8192], place) by {
+                if earlier < word {
+                    assert(has_bit(before[earlier % 8192], place));
+                }
+            }
+        }
+    }
+    folded
 }
 
 impl AllowedKeys {
@@ -479,9 +545,15 @@ impl AllowedKeys {
                 < self.words_with_keys@.len() && self.words_with_keys@[word]
     }
 
+    /// Whether every flag that is set is set in the folded flags too.
+    pub open spec fn folds_all_flags(&self) -> bool {
+        has_bits_of(self.folded@, self.flags.words@, self.flags.words.len() as int)
+    }
+
     /// Whether these are `keys`, as far as 32 bits can tell.
     pub open spec fn are_keys(&self, keys: KeySet) -> bool {
         &&& self.marks_words_with_keys()
+        &&& self.folds_all_flags()
         &&& forall|key: i32| #[trigger] self.has(key as int) == keys(key as int)
     }
 
@@ -491,6 +563,7 @@ impl AllowedKeys {
             allowed.first_key == first_key,
             allowed.flags == flags,
             allowed.marks_words_with_keys(),
+            allowed.folds_all_flags(),
     {
         let word_count = flags.words.len();
         let mut words_with_keys = KeyFlags::create(word_count);
@@ -506,7 +579,88 @@ impl AllowedKeys {
                 words_with_keys.set(word);
             }
         }
-        AllowedKeys { first_key, flags, words_with_keys }
+        let folded = fold_words(&flags.words);
+        AllowedKeys { first_key, flags, words_with_keys, folded }
+    }
+
+    /// The folded word of a key, moved so that the bit of the key is the lowest.
+    #[inline(always)]
+    fn find_folded_bit(&self, key: u32) -> (moved: u64)
+        requires
+            self.folds_all_flags(),
+        ensures
+            self.has(key as i32 as int) ==> moved & 1u64 == 1u64,
+    {
+        let place = key.wrapping_sub(self.first_key as u32);
+        let slot = ((place >> 6) & 8191) as usize;
+        let shift = (place & 63) as u64;
+        proof {
+            assert(place >> 6 == place / 64) by (bit_vector);
+            assert((place >> 6) & 8191 == (place / 64) % 8192) by (bit_vector);
+            assert(place & 63 == place % 64) by (bit_vector);
+            if self.has(key as i32 as int) {
+                let first = self.first_key;
+                let first_bits = first as u32;
+                let number = key as i32;
+                assert(key as i64 == if number >= 0 {
+                    number as i64
+                } else {
+                    add(number as i64, 0x1_0000_0000i64)
+                }) by (bit_vector)
+                    requires
+                        number == key as i32,
+                ;
+                assert(first_bits as i64 == if first >= 0 {
+                    first as i64
+                } else {
+                    add(first as i64, 0x1_0000_0000i64)
+                }) by (bit_vector)
+                    requires
+                        first_bits == first as u32,
+                ;
+                assert(place as int == number as int - first as int);
+                let word = place as int / 64;
+                assert(has_bit(self.flags.words[word], place as int % 64));
+                assert(has_bit(self.folded@[word % 8192], place as int % 64));
+            }
+        }
+        self.folded[slot] >> shift
+    }
+
+    /// Whether the folded flags tell that none of the eight keys from `start` of `keys` on is
+    /// in the set. All eight are looked up before the only decision.
+    #[inline(always)]
+    pub fn has_none_of_eight(&self, keys: &[u32], start: usize) -> (has_none: bool)
+        requires
+            self.folds_all_flags(),
+            start + 8 <= keys.len(),
+        ensures
+            has_none ==> forall|j: int|
+                start <= j < start + 8 ==> !self.has(#[trigger] keys[j] as i32 as int),
+    {
+        let first = self.find_folded_bit(keys[start]);
+        let second = self.find_folded_bit(keys[start + 1]);
+        let third = self.find_folded_bit(keys[start + 2]);
+        let fourth = self.find_folded_bit(keys[start + 3]);
+        let fifth = self.find_folded_bit(keys[start + 4]);
+        let sixth = self.find_folded_bit(keys[start + 5]);
+        let seventh = self.find_folded_bit(keys[start + 6]);
+        let eighth = self.find_folded_bit(keys[start + 7]);
+        let any = ((first | second) | (third | fourth)) | ((fifth | sixth) | (seventh | eighth));
+        let has_none = any & 1 == 0;
+        proof {
+            if has_none {
+                assert(first & 1 == 0 && second & 1 == 0 && third & 1 == 0 && fourth & 1 == 0
+                    && fifth & 1 == 0 && sixth & 1 == 0 && seventh & 1 == 0 && eighth & 1 == 0)
+                    by (bit_vector)
+                    requires
+                        any == ((first | second) | (third | fourth)) | ((fifth | sixth) | (seventh
+                            | eighth)),
+                        any & 1 == 0,
+                ;
+            }
+        }
+        has_none
     }
 
     /// The same as `has_key`, for a set whose flags do not stay in the memory next to the

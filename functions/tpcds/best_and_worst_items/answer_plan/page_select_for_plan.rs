@@ -386,7 +386,7 @@ impl SelectorParts {
                     forall|g: int|
                         0 <= g < f ==> (#[trigger] without_keys[g]).are_keys(selection.key_sets[g]),
             {
-                let allowed = AllowedKeys { first_key: 0, flags: KeyFlags::create(0) };
+                let allowed = AllowedKeys::create(0, KeyFlags::create(0));
                 proof {
                     let rows = key_rows[f as int];
                     assert(rows.len() == 0);

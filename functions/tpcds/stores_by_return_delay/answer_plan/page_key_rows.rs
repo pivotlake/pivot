@@ -149,6 +149,7 @@ fn list_rows_with_allowed_keys(
     passes: Ghost<spec_fn(Row) -> bool>,
 ) -> (result: (usize, Ghost<Seq<u32>>))
     requires
+        filter.folds_all_flags(),
         read.len() <= KEYS_AT_ONCE,
         first_position + read.len() <= u32::MAX,
         0 <= start@,
@@ -178,6 +179,7 @@ fn list_rows_with_allowed_keys(
     }
     while j < read.len()
         invariant
+            filter.folds_all_flags(),
             j <= read.len() <= KEYS_AT_ONCE,
             first_position + read.len() <= u32::MAX,
             0 <= start@,
@@ -198,6 +200,22 @@ fn list_rows_with_allowed_keys(
                 },
         decreases read.len() - j,
     {
+        // Where few keys are allowed, most groups of eight have none.
+        if j % 8 == 0 && read.len() - j >= 8 && filter.has_none_of_eight(read, j) {
+            proof {
+                assert forall|k: int| start@ + j <= k < start@ + j + 8 implies !(passes@)(
+                    #[trigger] rows@[k],
+                ) by {
+                    let place = k - start@;
+                    assert(!filter.has(read[place] as i32 as int));
+                    assert((passes@)(rows@[start@ + place]) == filter.has(
+                        read[place] as i32 as int,
+                    ));
+                }
+            }
+            j += 8;
+            continue ;
+        }
         let key = read[j] as i32;
         let wide = listed as u64;
         let place = (wide & 255) as usize;

@@ -4,7 +4,11 @@
 //! (`join_with_distinct_keys_reads_the_rows`). A scan that only sends rows with a key has done
 //! that work already, so a chain needs no join for it.
 //!
-//! The lemma is about values, not about SQL's comparison alone: it needs the column of the rows
+//! Where the plan has other joins between the scan and the join that only checks a key, a proof
+//! looks at one row at a time: `one_row_is_joined_with_its_key` says what that join makes of
+//! one row and all the keys.
+//!
+//! Both lemmas are about values, not about SQL's comparison alone: they need the column of the rows
 //! and the key column to hold numbers of 32 bits or NULL. `scanned_numbers_are_numbers` says
 //! that of the rows of a table, and `has_each_key_once` says it of the keys.
 
@@ -56,7 +60,7 @@ pub open spec fn rows_with_a_key(rows: Rows, column: int, keys: Rows, key_column
 }
 
 /// The values of `columns` on a row that has a key, and nothing for a row that has none.
-spec fn columns_of_row_with_key(
+pub open spec fn columns_of_row_with_key(
     column: int,
     keys: Rows,
     key_column: int,
@@ -85,7 +89,7 @@ proof fn value_is_null_or_whole(row: Row, column: int)
 }
 
 /// The columns of the rows with a key are the columns of each row that has one.
-proof fn rows_with_a_key_are_read_one_by_one(
+pub proof fn rows_with_a_key_are_read_one_by_one(
     rows: Rows,
     column: int,
     keys: Rows,
@@ -157,7 +161,7 @@ proof fn a_pair_is_joined_if_it_has_one_number(
 
 /// What the join makes of one row and all the keys: the columns of the row if it has a key,
 /// once, and nothing otherwise.
-proof fn one_row_is_joined_with_its_key(
+pub proof fn one_row_is_joined_with_its_key(
     row: Row,
     keys: Rows,
     (column, key_column): (int, int),

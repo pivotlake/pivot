@@ -473,3 +473,7 @@ looks for the rows of a few hundred items in four tables:
   run (`pass_whole_runs`). The same loop without branches, the library's `pass_runs`, was slower
   here than opening each run: the place of a header depends on the one before it, and only a
   guessed branch lets the processor go on without it.
+
+Thirteen more functions that select rows by key take these page files and nothing else. They
+answer 2 to 10 ms sooner, but for one that was 2 ms slower, which is within what two runs
+differ by.
