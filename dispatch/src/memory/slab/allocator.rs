@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 /// allocator that needs more moves to buffers of its own, where it can reuse
 /// the bytes of slabs that are gone, so one that keeps allocating (a hash
 /// table that grows) does not use up the block for the query's others.
-pub(crate) const SCRATCH_BLOCK_BYTES_PER_ALLOCATOR: usize = 512 * 1024;
+pub(crate) const SCRATCH_BLOCK_BYTES_PER_ALLOCATOR: usize = 768 * 1024;
 
 /// One ring buffer that the allocators of one query share on one worker,
 /// for data that is usually far smaller than a buffer: the hash table of a
