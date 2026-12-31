@@ -366,9 +366,9 @@ struct ReadRequest {
 
 /// What a read of a row group knows of the rows deleted from its file.
 #[derive(Clone)]
-enum DeletedRows {
+enum DeletedRowsState {
     /// None of the rows read is deleted.
-    None,
+    NoneDeleted,
     /// The file's deleted positions are still to be read.
     Unread,
     /// The file's deleted positions, all read.
@@ -393,7 +393,7 @@ pub struct QueryRowGroupMetadata {
     projection: Arc<Projection>,
     /// The rows deleted from the file, held for as long as the row group is
     /// read.
-    deleted_rows: DeletedRows,
+    deleted_rows: DeletedRowsState,
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
     /// A row group of a delete file holds the delete file's id here, which
@@ -419,8 +419,8 @@ impl QueryRowGroupMetadata {
     ) -> Self {
         let row_group_metadata = table.row_groups[index].clone();
         let deleted_rows = match (&row_group_metadata.deletes, &selection) {
-            (None, _) | (_, RowSelection::Indices(_)) => DeletedRows::None,
-            (Some(_), RowSelection::All | RowSelection::Range(_)) => DeletedRows::Unread,
+            (None, _) | (_, RowSelection::Indices(_)) => DeletedRowsState::NoneDeleted,
+            (Some(_), RowSelection::All | RowSelection::Range(_)) => DeletedRowsState::Unread,
         };
         Self {
             row_group_metadata,
@@ -451,7 +451,7 @@ impl QueryRowGroupMetadata {
     /// Whether the positions deleted from this row group's file are still to
     /// be read before its rows are.
     pub fn awaits_deleted_rows(&self) -> bool {
-        matches!(self.deleted_rows, DeletedRows::Unread)
+        matches!(self.deleted_rows, DeletedRowsState::Unread)
     }
 
     /// This row group, which awaits its file's deleted positions, as one
@@ -462,45 +462,45 @@ impl QueryRowGroupMetadata {
             self.awaits_deleted_rows(),
             "a row group's live rows are counted in place of reading its file's deleted positions"
         );
-        self.deleted_rows = DeletedRows::Counted { live_rows };
+        self.deleted_rows = DeletedRowsState::Counted { live_rows };
         self
     }
 
-    /// Hold `deleted`, every position deleted from this row group's file,
-    /// for as long as the row group is read. A row group none of them falls
-    /// in holds nothing.
-    pub fn hold_deleted_rows(&mut self, deleted: &Arc<DeletionBitmap>) {
-        self.deleted_rows = if deleted.any_deleted_in(self.row_group_metadata.file_positions()) {
-            DeletedRows::Read(deleted.clone())
+    /// Set `file_deleted_rows`, every position deleted from this row group's
+    /// file, as what the row group is read with, kept for as long as it is
+    /// read. A row group none of them falls in keeps nothing.
+    pub fn set_deleted_rows(&mut self, file_deleted_rows: &Arc<DeletionBitmap>) {
+        let positions = self.row_group_metadata.file_positions();
+        self.deleted_rows = if file_deleted_rows.any_deleted_in(positions) {
+            DeletedRowsState::Read(file_deleted_rows.clone())
         } else {
-            DeletedRows::None
+            DeletedRowsState::NoneDeleted
         };
     }
 
-    /// The deleted positions of the file, when any may fall in this row
-    /// group.
-    fn deleted_positions(&self) -> Option<&DeletionBitmap> {
+    /// The rows deleted from the file, when any may fall in this row group.
+    fn get_file_deleted_rows(&self) -> Option<&DeletionBitmap> {
         match &self.deleted_rows {
-            DeletedRows::None => None,
-            DeletedRows::Read(deleted) => Some(deleted),
-            DeletedRows::Unread => {
+            DeletedRowsState::NoneDeleted => None,
+            DeletedRowsState::Read(deleted) => Some(deleted),
+            DeletedRowsState::Unread => {
                 panic!("a row group's rows are read once its file's deleted positions are")
             }
-            DeletedRows::Counted { .. } => {
+            DeletedRowsState::Counted { .. } => {
                 panic!("which rows of a row group are deleted is not known where they are counted")
             }
         }
     }
 
-    /// Whether any of the file's deleted positions may fall in this row
+    /// Whether any of the rows deleted from the file may fall in this row
     /// group.
-    pub fn may_hold_deleted_rows(&self) -> bool {
-        self.deleted_positions().is_some()
+    pub fn has_deleted_rows(&self) -> bool {
+        self.get_file_deleted_rows().is_some()
     }
 
     /// How many of this row group's rows a scan returns: those not deleted.
     pub fn live_rows(&self) -> i64 {
-        if let DeletedRows::Counted { live_rows } = self.deleted_rows {
+        if let DeletedRowsState::Counted { live_rows } = self.deleted_rows {
             return live_rows as i64;
         }
         self.num_rows() - self.count_deleted_in(0..self.num_rows() as u32) as i64
@@ -508,7 +508,7 @@ impl QueryRowGroupMetadata {
 
     /// How many of this row group's `rows` are deleted.
     fn count_deleted_in(&self, rows: Range<u32>) -> u64 {
-        self.deleted_positions().map_or(0, |deleted| {
+        self.get_file_deleted_rows().map_or(0, |deleted| {
             deleted.count_deleted_in(self.file_positions_of(rows))
         })
     }
@@ -517,7 +517,7 @@ impl QueryRowGroupMetadata {
     pub fn deleted_rows_in(&self, rows: Range<u32>) -> impl Iterator<Item = u32> + '_ {
         let file_row_offset = self.row_group_metadata.file_row_offset;
         let positions = self.file_positions_of(rows);
-        self.deleted_positions()
+        self.get_file_deleted_rows()
             .into_iter()
             .flat_map(move |deleted| deleted.list_deleted_in(positions.clone()))
             .map(move |position| (position - file_row_offset) as u32)
@@ -527,7 +527,7 @@ impl QueryRowGroupMetadata {
     /// live, when any of them is deleted.
     pub fn live_rows_in(&self, rows: Range<u32>) -> Option<BooleanBuffer> {
         let positions = self.file_positions_of(rows);
-        self.deleted_positions()
+        self.get_file_deleted_rows()
             .and_then(|deleted| deleted.live_rows_in(positions))
     }
 
@@ -665,7 +665,7 @@ mod tests {
         })]);
         let mut row_group = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let deleted_from_file = read_bitmap_of(&[61, 63, 65, 68].into_iter().collect());
-        row_group.hold_deleted_rows(&Arc::new(deleted_from_file));
+        row_group.set_deleted_rows(&Arc::new(deleted_from_file));
 
         let deleted: Vec<u32> = row_group.deleted_rows_in(0..6).collect();
         let live = row_group.live_rows_in(0..6).unwrap();

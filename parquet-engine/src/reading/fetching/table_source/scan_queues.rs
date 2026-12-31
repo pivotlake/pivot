@@ -205,7 +205,7 @@ impl ScanQueues {
         let node_count = self.expected_reads.count_nodes();
         let mut nodes_to_notify = vec![false; node_count];
         for mut row_group in row_groups {
-            row_group.hold_deleted_rows(deleted_rows);
+            row_group.set_deleted_rows(deleted_rows);
             let metadata = row_group.get_metadata();
             let node = affinity_node(metadata, node_count);
             let source = if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {

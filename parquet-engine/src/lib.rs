@@ -180,7 +180,7 @@ pub(crate) mod test_utils {
     ) -> QueryRowGroupMetadata {
         let file_row_offset = row_group.get_metadata().file_row_offset;
         let positions = deleted.iter().map(|row| file_row_offset + *row as u64);
-        row_group.hold_deleted_rows(&Arc::new(read_bitmap_of(&positions.collect())));
+        row_group.set_deleted_rows(&Arc::new(read_bitmap_of(&positions.collect())));
         row_group
     }
 

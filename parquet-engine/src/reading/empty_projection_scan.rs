@@ -280,7 +280,7 @@ fn emit_live_rows<E>(
     add_row_group_metadata: bool,
     mut send: impl FnMut(RecordBatch) -> Result<(), E>,
 ) -> Result<(), E> {
-    if add_row_group_metadata && row_group.may_hold_deleted_rows() {
+    if add_row_group_metadata && row_group.has_deleted_rows() {
         // The surviving rows by position, since the deleted ones leave gaps.
         let rows = 0..row_group.num_rows() as u32;
         let mut deleted = row_group.deleted_rows_in(rows.clone()).peekable();
