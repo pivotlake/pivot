@@ -21,56 +21,6 @@ use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
-/// How many of a scan's row groups are left: still to be claimed, and still
-/// waiting for their file's deleted rows. The scan's queues share the counts
-/// with each [`DataFileAwaitingDeletes`], which counts its row groups off
-/// when it is dropped with them.
-pub(super) struct RowGroupsLeft {
-    /// The row groups neither claimed nor pruned yet: those in a queue and
-    /// those waiting for their file's deleted positions (see
-    /// [`Self::note_claimed`]).
-    unclaimed: AtomicUsize,
-    /// The row groups that still wait for their file's deleted rows: the
-    /// count when the queues were filled, less each one that has taken them
-    /// since or was pruned (see [`Self::note_deletes_settled`]).
-    awaiting_deletes: AtomicUsize,
-}
-
-impl RowGroupsLeft {
-    /// Count `row_groups` row groups as claimed or pruned, and wake the pool
-    /// when the last one goes. A worker can park without having finished its
-    /// pipeline while a row group is left: it found the queues not empty and
-    /// then nothing to claim, because another worker took the row group in
-    /// between or a Top-N scan's throttle turned it away. Neither the drain
-    /// nor the finish cascade wakes such a worker on its own: a claim sends
-    /// it nothing, and the finish protocol needs *every* worker to run its
-    /// own finalization. Without this wake the query hangs with the pool
-    /// parked one step short of done.
-    pub(super) fn note_claimed(&self, row_groups: usize) {
-        let unclaimed = &self.unclaimed;
-        if row_groups > 0 && unclaimed.fetch_sub(row_groups, Ordering::Relaxed) == row_groups {
-            dispatch::waker::waker_set().notify_all();
-        }
-    }
-
-    /// Count `row_groups` fewer row groups as waiting for their file's
-    /// deleted rows: each has them at hand from here on, or was pruned. No row
-    /// group starts to wait once the queues are filled, so the count only
-    /// falls. The pool is woken when it runs out, for the workers that found
-    /// nothing to claim while it had not: every worker then owes its finish.
-    pub(super) fn note_deletes_settled(&self, row_groups: usize) {
-        let awaited = &self.awaiting_deletes;
-        if row_groups > 0 && awaited.fetch_sub(row_groups, Ordering::AcqRel) == row_groups {
-            dispatch::waker::waker_set().notify_all();
-        }
-    }
-
-    /// Whether a row group still waits for its file's deleted rows.
-    fn has_row_groups_awaiting_deletes(&self) -> bool {
-        self.awaiting_deletes.load(Ordering::Acquire) > 0
-    }
-}
-
 /// Everything a scan of one table still has to claim, shared by its workers.
 /// A row group is queued as its index in the table, on its own or with the
 /// other row groups of a file that waits in a queue.
@@ -123,15 +73,38 @@ pub(super) struct ScanQueues {
     ///
     /// [`InMemoryInjector::steal`]: super::InMemoryInjector#method.steal
     fetched_positions_by_node: Vec<Injector<FetchedPositions>>,
-    /// How many of the scan's row groups are left to claim and how many
-    /// still wait for their file's deleted rows, shared with each data file
-    /// a worker has claimed.
-    row_groups_left: Arc<RowGroupsLeft>,
+    /// The row groups that still wait for their file's deleted rows: the
+    /// count when the queues were filled, less each one that has taken them
+    /// since or was pruned (see [`ScanQueues::note_deletes_settled`]). The
+    /// row groups of a data file dropped before they are queued stay
+    /// counted: only operators that gave up their work drop one, and those
+    /// finish without asking the count.
+    row_groups_awaiting_deletes: AtomicUsize,
+    /// The row groups neither claimed nor pruned yet: those in a queue and
+    /// those waiting for their file's deleted positions (see
+    /// [`ScanQueues::note_claimed`]).
+    unclaimed_row_groups: AtomicUsize,
     filter: Option<RowGroupFilter>,
     speculation: Option<Arc<SpeculationGate>>,
 }
 
 impl ScanQueues {
+    /// Count `row_groups` row groups as claimed or pruned, and wake the pool
+    /// when the last one goes. A worker can park without having finished its
+    /// pipeline while a row group is left: it found the queues not empty and
+    /// then nothing to claim, because another worker took the row group in
+    /// between or a Top-N scan's throttle turned it away. Neither the drain
+    /// nor the finish cascade wakes such a worker on its own: a claim sends
+    /// it nothing, and the finish protocol needs *every* worker to run its
+    /// own finalization. Without this wake the query hangs with the pool
+    /// parked one step short of done.
+    pub(super) fn note_claimed(&self, row_groups: usize) {
+        let unclaimed = &self.unclaimed_row_groups;
+        if row_groups > 0 && unclaimed.fetch_sub(row_groups, Ordering::Relaxed) == row_groups {
+            dispatch::waker::waker_set().notify_all();
+        }
+    }
+
     /// The metadata the row group at `row_group_index` of the table, which
     /// waits for no deleted position, is read through. A row group of a
     /// file with deletes is one whose live rows are counted: it emits that
@@ -222,11 +195,15 @@ impl ScanQueues {
     /// against a worker's read-ahead budget, go back once they are queued.
     fn queue_row_groups_with_pinned_deletes(
         &self,
-        mut data_file_awaiting_deletes: DataFileAwaitingDeletes,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
         deleted_rows: &Arc<DeletionBitmap>,
     ) {
-        // The row groups leave the data file, so its drop counts none.
-        let row_group_indices = std::mem::take(&mut data_file_awaiting_deletes.row_group_indices);
+        let DataFileAwaitingDeletes {
+            row_group_indices,
+            reservation,
+            read_ahead_charge,
+            ..
+        } = data_file_awaiting_deletes;
         let row_group_count = row_group_indices.len();
         let node_count = self.expected_reads.count_nodes();
         let mut nodes_to_notify = vec![false; node_count];
@@ -250,11 +227,11 @@ impl ScanQueues {
         }
         // The row groups are queued before they stop counting as waiting,
         // so the scan never looks drained in between.
-        self.row_groups_left.note_deletes_settled(row_group_count);
-        drop(data_file_awaiting_deletes.reservation.take());
+        self.note_deletes_settled(row_group_count);
+        drop(reservation);
         // The data file counts against the budget until its row groups are
         // queued.
-        drop(data_file_awaiting_deletes.read_ahead_charge.take());
+        drop(read_ahead_charge);
         // A push into a queue, unlike a channel send, wakes nobody.
         for (node, should_notify) in nodes_to_notify.into_iter().enumerate() {
             if should_notify {
@@ -398,7 +375,7 @@ impl ScanQueues {
     ) -> Option<FetcherInput> {
         match next {
             PlannedItem::RowGroup(index) => {
-                self.row_groups_left.note_claimed(1);
+                self.note_claimed(1);
                 if self.prune(&self.table.row_groups[index], custom_stat_sender) {
                     return None;
                 }
@@ -416,7 +393,6 @@ impl ScanQueues {
                     reservation: ticket.hold_for_file(),
                     read_ahead_charge: None,
                     file_index,
-                    row_groups_left: self.row_groups_left.clone(),
                 };
                 Some(FetcherInput::DataFileAwaitingDeletes(
                     data_file_awaiting_deletes,
@@ -438,7 +414,7 @@ impl ScanQueues {
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<FetcherInput> {
-        self.row_groups_left.note_claimed(1);
+        self.note_claimed(1);
         if self.prune(row_group.get_metadata(), custom_stat_sender) {
             return None;
         }
@@ -545,9 +521,21 @@ impl ScanQueues {
             })
             .collect();
         let pruned_row_groups = file.row_group_indices.len() - kept_row_groups.len();
-        self.row_groups_left.note_claimed(pruned_row_groups);
-        self.row_groups_left.note_deletes_settled(pruned_row_groups);
+        self.note_claimed(pruned_row_groups);
+        self.note_deletes_settled(pruned_row_groups);
         (!kept_row_groups.is_empty()).then_some(kept_row_groups)
+    }
+
+    /// Count `row_groups` fewer row groups as waiting for their file's
+    /// deleted rows: each has them at hand from here on, or was pruned. No row
+    /// group starts to wait once the queues are filled, so the count only
+    /// falls. The pool is woken when it runs out, for the workers that found
+    /// nothing to claim while it had not: every worker then owes its finish.
+    pub(super) fn note_deletes_settled(&self, row_groups: usize) {
+        let awaited = &self.row_groups_awaiting_deletes;
+        if row_groups > 0 && awaited.fetch_sub(row_groups, Ordering::AcqRel) == row_groups {
+            dispatch::waker::waker_set().notify_all();
+        }
     }
 }
 
@@ -738,7 +726,7 @@ impl ScanDeleteQueues {
     /// hold such a row group.
     pub fn has_row_groups_awaiting_deletes(&self) -> bool {
         let queues = self.queues.get();
-        queues.is_none_or(|queues| queues.row_groups_left.has_row_groups_awaiting_deletes())
+        queues.is_none_or(|queues| queues.row_groups_awaiting_deletes.load(Ordering::Acquire) > 0)
     }
 }
 
@@ -959,10 +947,8 @@ pub(super) fn fill_scan_queues(
         planned_data_files,
         deleted_rows_cache_misses: Injector::new(),
         fetched_positions_by_node: (0..delete_queue_count).map(|_| Injector::new()).collect(),
-        row_groups_left: Arc::new(RowGroupsLeft {
-            unclaimed: AtomicUsize::new(order.len()),
-            awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
-        }),
+        row_groups_awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
+        unclaimed_row_groups: AtomicUsize::new(order.len()),
         filter,
         speculation: outstanding_row_groups.map(|outstanding| {
             Arc::new(SpeculationGate {

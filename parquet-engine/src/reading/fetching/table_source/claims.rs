@@ -2,7 +2,6 @@
 //! a data file whose deleted positions are still to be read, with the row
 //! groups that wait for them.
 
-use super::scan_queues::RowGroupsLeft;
 use super::speculation::SpeculationReservation;
 use crate::reading::deleted_positions::DeletedRowsKey;
 use crate::types::deletes::DataFileDeletes;
@@ -32,9 +31,11 @@ pub(super) struct PlannedDataFile {
 /// positions are read.
 ///
 /// One dropped with its row groups, as an operator that gave up its work
-/// drops what it claims, counts them off the scan's: nothing reads their
-/// deleted positions and no worker waits for them. The data file's slot of
-/// a Top-N scan's allowance goes back with it.
+/// drops what it claims, gives back the data file's slot of a Top-N scan's
+/// allowance. Its row groups stay counted among those that wait for
+/// deleted rows: a scan one worker's operators give up is given up by
+/// every worker's, and an operator that gave up its work finishes
+/// whatever the count.
 pub struct DataFileAwaitingDeletes {
     pub(super) deletes: Arc<DataFileDeletes>,
     /// The data file, as the caches identify it.
@@ -55,9 +56,6 @@ pub struct DataFileAwaitingDeletes {
     /// The data file's index among the scan's
     /// [planned data files](super::scan_queues::ScanQueues::planned_data_files).
     pub(super) file_index: usize,
-    /// The count of the scan's row groups that are left, which the data
-    /// file's row groups are counted off when it is dropped with them.
-    pub(super) row_groups_left: Arc<RowGroupsLeft>,
 }
 
 impl DataFileAwaitingDeletes {
@@ -84,14 +82,6 @@ impl DataFileAwaitingDeletes {
             "a data file's deletes are charged once"
         );
         self.read_ahead_charge = Some(read_ahead_charge);
-    }
-}
-
-impl Drop for DataFileAwaitingDeletes {
-    fn drop(&mut self) {
-        let row_group_count = self.row_group_indices.len();
-        self.row_groups_left.note_claimed(row_group_count);
-        self.row_groups_left.note_deletes_settled(row_group_count);
     }
 }
 

@@ -1962,6 +1962,28 @@ fn a_scan_a_limit_abandons_stops_with_deleted_positions_still_to_be_read() {
     assert_eq!(rows, 1);
 }
 
+#[test]
+fn a_scan_a_limit_abandons_stops_with_files_in_memory_whose_deleted_rows_the_caches_let_go_of() {
+    let dir = TempDir::new().unwrap();
+    let pool = spin_up_four_workers();
+    let dispatcher = pool.dispatcher();
+    let table = write_files_with_positions_stored_both_ways(&dir);
+    scan_sorted_values(dispatcher, &table);
+
+    let scan = table_input_with_filter(
+        dispatcher,
+        &table,
+        Projection::all(1),
+        false,
+        Some(drop_cached_deletes_at_every_claim()),
+    );
+    let batches = scan.limit(1, 0).collect().unwrap();
+
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 1);
+    pool.exit();
+}
+
 /// Eight data files of three rows in two row groups, every other one with
 /// its second row deleted by a blob named `deleted-….bin`, and the
 /// values a scan of them returns.

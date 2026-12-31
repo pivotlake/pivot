@@ -1176,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_in_memory_claimed_and_dropped_is_left_to_no_fetcher_and_awaited_by_no_worker() {
+    fn a_file_in_memory_claimed_and_dropped_is_left_to_no_fetcher() {
         dispatch::memory::init_test_free_pool(8);
         let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
@@ -1190,7 +1190,6 @@ mod tests {
         drop(in_memory.steal().unwrap());
 
         assert!(delete_queues.take_deleted_rows_cache_miss().is_none());
-        assert!(!delete_queues.has_row_groups_awaiting_deletes());
         assert!(Receiver::is_empty(&in_memory) && Receiver::is_empty(&reads));
     }
 
