@@ -643,13 +643,10 @@ impl RleDecoder {
         let keys_in_range = (1u64 << bit_width) as usize <= entries;
         let mut offset = self.position.offset;
 
-        loop {
-            let Some(&[header, value @ ..]) = bytes
-                .get(offset..)
-                .and_then(<[u8]>::first_chunk::<SHORT_RUN_PREFIX>)
-            else {
-                break;
-            };
+        while let Some(&[header, value @ ..]) = bytes
+            .get(offset..)
+            .and_then(<[u8]>::first_chunk::<SHORT_RUN_PREFIX>)
+        {
             if header & 0x80 != 0 {
                 break;
             }
