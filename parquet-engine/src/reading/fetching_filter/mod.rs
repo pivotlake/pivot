@@ -8,8 +8,10 @@
 //!
 //! 1. The first read decodes the columns of the cheapest conditions, for
 //!    every row.
-//! 2. The [`FetchingFilter`](operator::FetchingFilter) checks those
-//!    conditions and keeps the rows that pass.
+//! 2. A [`ConditionFilter`](condition_filter::ConditionFilter) checks
+//!    those conditions on each decoded batch, and the
+//!    [`FetchingFilter`](operator::FetchingFilter) keeps the rows that
+//!    pass.
 //! 3. The next read decodes more columns, for the kept rows only. It
 //!    takes them from the row group as it was fetched, so it does not
 //!    wait for storage. If it checks further conditions, steps 2 and 3
@@ -24,8 +26,8 @@
 //! `a`, `s`, `t`: the cheapest condition's column first, and the column no
 //! condition reads last.
 //!
-//! A read covers the whole row group. Its rows arrive at the
-//! `FetchingFilter` as decoded batches of up to 8,192 rows.
+//! A read covers the whole row group. Its rows are decoded in batches of
+//! up to 8,192 rows.
 //!
 //! ```text
 //! read 1: decode column a, for every row
@@ -35,15 +37,21 @@
 //!
 //! read 2: decode column s, for those 50,000 rows
 //!   each batch [s]:
-//!     put s after the columns kept for the same rows: [a, s]
-//!     check s LIKE '%x%' and keep the rows that pass
+//!     check s LIKE '%x%'
+//!     put s of the rows that pass after the columns kept for them: [a, s]
 //!   after the last batch: 2,000 rows are kept, as [a, s]
 //!
 //! read 3, the last: decode column t, for those 2,000 rows
 //!   each batch [t]:
+//!     no condition is left
 //!     put t after the columns kept for the same rows: [a, s, t]
-//!     no condition is left, so emit the rows as [t, s, a]
+//!     emit the rows as [t, s, a]
 //! ```
+//!
+//! A condition is checked on the batch of the read that decodes its
+//! columns, without the columns of earlier reads. The plan makes that
+//! possible: conditions that have a column in common are checked in the
+//! same read.
 //!
 //! The kept rows also have a last column with the position of each row
 //! in the row group. The next read decodes the rows at those positions,
@@ -52,8 +60,8 @@
 //! The batches of read 2 are not the batches of read 1. Read 2 decodes
 //! only the 50,000 rows that passed, so its batches start and end at
 //! different rows. A batch of read 2 says which of the kept rows it holds
-//! by their index among them, and the columns kept for those rows are
-//! collected from the kept batches they lie in.
+//! by their index among them, and that is how the columns kept for a row
+//! are found.
 //!
 //! # Adapting to the data
 //!
@@ -64,7 +72,10 @@
 //!
 //! # The stages of one worker
 //!
-//! The dashed box is the state the gate and the `FetchingFilter` share:
+//! The dashed box is the state the gate and the `FetchingFilter` share.
+//! Any worker may run the stages between the two for a row group, so the
+//! conditions are checked on as many workers as there are batches to
+//! check:
 //!
 //! ```text
 //!  RowGroupFetcher: fetches a row group, with every column
@@ -79,6 +90,11 @@
 //!        │   └╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┘ kept, how many rows passed
 //!        ▼         ┆
 //!  index, decompress, cut, decode ◀────────────────────────────┐
+//!        │         ┆                                           │
+//!        ▼         ┆                                           │
+//!  ┌─────────────────────┐ checks the conditions of the        │
+//!  │ ConditionFilter     │ batch's read, on the worker         │
+//!  └─────────────────────┘ that decoded the batch              │
 //!        │         ┆                                           │
 //!        ▼         ┆                                           │
 //!  ┌─────────────────────┐   the next read of a row group:     │
@@ -96,8 +112,9 @@
 //!   the worker's state and lets only its first read through.
 //! - **A row group stays with the worker whose gate took it.** Each
 //!   worker has its own [`FetchingFilterState`]. Any worker may decode a
-//!   batch, but the batch returns to the `FetchingFilter` of that worker,
-//!   which holds the row group's kept rows and starts its later reads.
+//!   batch and check its conditions, but the rows that pass return to
+//!   the `FetchingFilter` of that worker, which holds the row group's
+//!   kept rows and starts its later reads.
 //! - **The indexers wait for reads that may still come.** An indexer
 //!   must not finish while a row group may still get another read, so
 //!   the scan counts its unfinished row groups. The state counts a row
@@ -107,29 +124,23 @@
 //!
 //! The modules: [`plan`] orders the columns and the conditions before the
 //! scan runs, [`gate`] is the `FetchedRowGroupGate`, [`state`] plans each
-//! read, [`operator`] is the `FetchingFilter`, and [`reads_to_index`] is
-//! what the indexers take reads from.
+//! read, [`condition_filter`] is the `ConditionFilter`, [`operator`] is
+//! the `FetchingFilter`, and [`reads_to_index`] is what the indexers take
+//! reads from.
 
 mod gate;
 mod operator;
 mod plan;
-mod reads_to_index;
-mod state;
 
 pub use plan::FetchingFilterPlan;
 
 use crate::reading::decoding::DecodedBatch;
 use crate::reading::scan::{decode_pages, fetch_row_groups, take_row_groups};
 use crate::{IndexerFactory, RowGroupBuffer, RowGroupFilter, ScanEqualityPredicate};
-use dispatch::{
-    DataFlowDispatcher, RecordBatchOperatorSpec, mpsc_channel_to, return_to_worker_mpsc, stealable,
-};
-use gate::FetchedRowGroupGate;
-use operator::FetchingFilterFactory;
-use reads_to_index::ReadsToIndex;
-use state::FetchingFilterState;
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec, mpsc_channel_to, stealable};
+use gate::{FetchedRowGroupGate, ReadsUnderWay};
+use operator::{FetchingFilterFactory, ReadProgress};
+use std::sync::Arc;
 
 /// Builds a scan of the table of `plan` that applies the plan's conditions
 /// itself (see the module docs for how).
@@ -146,13 +157,11 @@ pub fn table_input_with_fetching_filter(
     let plan = Arc::new(plan);
     let worker_count = dispatcher.worker_count();
     let topology = dispatcher.topology();
-    let unfinished_row_groups = Arc::new(AtomicUsize::new(0));
-    let states: Vec<_> = (0..worker_count)
-        .map(|_| {
-            let state = FetchingFilterState::new(plan.clone(), unfinished_row_groups.clone());
-            Arc::new(Mutex::new(state))
-        })
-        .collect();
+    let reads_under_way = ReadsUnderWay::new(plan.table.row_groups.len());
+    // Each worker's gate hears from the `FetchingFilter`s of all workers.
+    let (send_read_progress, read_progress): (Vec<_>, Vec<_>) = (0..worker_count)
+        .map(mpsc_channel_to::<ReadProgress>)
+        .unzip();
 
     // The fetchers are an ordinary scan's. They fetch every column the
     // scan emits.
@@ -164,31 +173,16 @@ pub fn table_input_with_fetching_filter(
         None,
         &[],
     );
-    // Each worker's gate and `FetchingFilter` share the worker's state.
-    let gates = states.iter().map(|state| FetchedRowGroupGate {
-        state: state.clone(),
+    let gates = read_progress.into_iter().map(|read_progress| {
+        FetchedRowGroupGate::new(plan.clone(), reads_under_way.clone(), read_progress)
     });
-    let first_reads = take_row_groups(dispatcher, fetched, gates.collect());
-    // Each worker's `FetchingFilter` sends the later reads of its row
-    // groups to the worker's indexer.
-    let (send_later_reads, later_reads): (Vec<_>, Vec<_>) = (0..worker_count)
-        .map(mpsc_channel_to::<RowGroupBuffer>)
-        .unzip();
-    let reads_to_index = stealable::<RowGroupBuffer>(topology)
-        .into_iter()
-        .zip(later_reads);
-    let reads_to_index = reads_to_index.map(|(first_reads, later_reads)| ReadsToIndex {
-        first_reads,
-        later_reads,
-        unfinished_row_groups: unfinished_row_groups.clone(),
-    });
-    let pages = first_reads.chain(
-        reads_to_index.collect(),
+    let reads = take_row_groups(dispatcher, fetched, gates.collect());
+    let pages = reads.chain(
+        stealable::<RowGroupBuffer>(topology).into_iter().collect(),
         IndexerFactory::create_for_workers(worker_count),
     );
     // The decoders append each row's position in its row group to the
-    // batch. The `FetchingFilter` needs the positions of the rows that pass
-    // to select them in the next read.
+    // batch. The next read selects the rows that pass by their positions.
     let decoded = decode_pages::<DecodedBatch>(
         pages,
         stealable(topology).into_iter().collect(),
@@ -197,14 +191,15 @@ pub fn table_input_with_fetching_filter(
         eq_predicates,
         None,
     );
-    let fetching_filters =
-        FetchingFilterFactory::create_for_workers(&plan, states, send_later_reads);
-    RecordBatchOperatorSpec::from_spec(
-        decoded.chain(
-            return_to_worker_mpsc::<DecodedBatch>(worker_count)
-                .into_iter()
-                .collect(),
-            fetching_filters,
-        ),
-    )
+    // A batch's conditions are checked on the worker that decoded it, or
+    // on an idle worker that takes the batch over.
+    let fetching_filters = (0..worker_count).map(|_| FetchingFilterFactory {
+        plan: plan.clone(),
+        reads_under_way: reads_under_way.clone(),
+        gates: send_read_progress.clone(),
+    });
+    RecordBatchOperatorSpec::from_spec(decoded.chain(
+        stealable::<DecodedBatch>(topology).into_iter().collect(),
+        fetching_filters.collect(),
+    ))
 }

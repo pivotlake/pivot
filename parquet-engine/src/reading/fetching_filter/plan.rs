@@ -6,27 +6,18 @@ use crate::ParquetTable;
 use crate::reading::fetching::has_data_files_awaiting_deletes;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use dispatch::Projection;
-use planner::compile::ExprFn;
 use planner::expression::Expression;
+use planner::operator::ConditionPlan;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Conditions that are checked together, in the same read.
-pub(super) struct ConditionGroup {
-    /// The conditions. Each entry builds a worker's evaluator of one
-    /// condition.
-    pub(super) conditions: Vec<ExprFn>,
-    /// The columns a read has to bring to check this group after the
-    /// groups before it. They are the columns these conditions read that
-    /// no earlier group reads. The last group also has the integer, date
-    /// and time columns that no condition reads (see
-    /// [`FetchingFilterPlan::try_new`]). A range of the plan's read order,
-    /// never empty.
-    pub(super) columns: Range<usize>,
-}
-
 /// The plan of a scan with a `FetchingFilter`. Every worker of the scan
 /// shares it.
+///
+/// The plan splits the conditions into "condition groups". A group is the
+/// conditions that are checked together, and a read of a row group checks
+/// one group or several consecutive ones.
 pub struct FetchingFilterPlan {
     pub(super) table: Arc<ParquetTable>,
     /// The columns the scan emits, in the order its reads bring them. This
@@ -36,12 +27,22 @@ pub struct FetchingFilterPlan {
     ///
     /// A read always brings the next few columns in this order. So the
     /// rows kept between reads always hold the first few, with no column
-    /// missing in between. The conditions name a column by its index in
-    /// this order.
+    /// missing in between.
     pub(super) columns_in_read_order: Projection,
-    /// The conditions, grouped. The reads of a row group check the groups
-    /// in this order.
-    pub(super) condition_groups: Vec<ConditionGroup>,
+    /// For each condition group, in the order the groups are checked: the
+    /// columns a read has to bring to check it. They are the columns the
+    /// group's conditions read. The last group also has the integer, date
+    /// and time columns that no condition reads (see [`Self::try_new`]).
+    /// Each entry is a range of the read order, never empty, and starts
+    /// where the entry before it ends.
+    pub(super) columns_of_condition_groups: Vec<Range<usize>>,
+    /// The conditions of every run of consecutive condition groups, ready
+    /// to be checked on a decoded batch of a read that checks those
+    /// groups. The key is the range of groups.
+    ///
+    /// The conditions name a column by its index in such a batch. The
+    /// batch starts with the first column of the read's first group.
+    pub(super) conditions_of_reads: HashMap<Range<usize>, Arc<ConditionPlan>>,
     /// Where each column the scan emits is in the read order. Entry `i` is
     /// the read-order index of the `i`-th column the scan emits.
     pub(super) read_order_of_output_columns: Vec<usize>,
@@ -101,6 +102,11 @@ impl FetchingFilterPlan {
         let last_group = column_groups.last_mut();
         let last_group = last_group.expect("a condition reads a column, so there is a group");
         last_group.extend(integer_or_time_columns);
+        let reads_everything_at_once =
+            column_groups.len() == 1 && column_groups[0].len() == output_column_count;
+        if reads_everything_at_once {
+            return None;
+        }
 
         // The read order: the columns of each group, then the other
         // columns no condition reads.
@@ -110,27 +116,24 @@ impl FetchingFilterPlan {
         for (read_order_index, &output_column) in read_order.iter().enumerate() {
             read_order_of_output_columns[output_column] = read_order_index;
         }
-
-        let mut plan = Self {
+        let mut columns_of_condition_groups: Vec<Range<usize>> = Vec::new();
+        for columns in &column_groups {
+            let groups = &columns_of_condition_groups;
+            let first_column = groups.last().map_or(0, |previous| previous.end);
+            columns_of_condition_groups.push(first_column..first_column + columns.len());
+        }
+        let conditions_of_reads = Self::compile_conditions_of_reads(
+            conditions,
+            &read_order_of_output_columns,
+            &columns_of_condition_groups,
+        );
+        Some(Self {
             table: table.clone(),
             columns_in_read_order: projection.select_outputs(&read_order),
-            condition_groups: Vec::with_capacity(column_groups.len()),
+            columns_of_condition_groups,
+            conditions_of_reads: conditions_of_reads.ok()?,
             read_order_of_output_columns,
-        };
-        for columns in &column_groups {
-            let groups = &mut plan.condition_groups;
-            let first_column = groups.last().map_or(0, |previous| previous.columns.end);
-            groups.push(ConditionGroup {
-                conditions: Vec::new(),
-                columns: first_column..first_column + columns.len(),
-            });
-        }
-        for condition in conditions {
-            plan.add_condition(condition.clone()).ok()?;
-        }
-        let reads_everything_at_once =
-            column_groups.len() == 1 && column_groups[0].len() == output_column_count;
-        (!reads_everything_at_once).then_some(plan)
+        })
     }
 
     /// Splits the columns the conditions read into groups. Each group is
@@ -145,34 +148,41 @@ impl FetchingFilterPlan {
     ///   one group. These columns are small and cheap to compare, so a
     ///   separate read for each condition would cost more than it saves.
     ///   Every other condition starts a group of its own.
+    /// - Groups that have a column in common become one group. A
+    ///   condition then never reads a column that an earlier read
+    ///   brought, so it can be checked on a decoded batch alone.
     /// - The groups are ordered by the compressed size of their columns,
     ///   smallest first. The cheapest read then gets to rule rows out
-    ///   before the more expensive columns are fetched. The size of a
+    ///   before the more expensive columns are decoded. The size of a
     ///   group is the sum over the table's row groups: one row group can
     ///   hold unusually much or little of a column.
-    /// - A column stays only in the first group that has it, since a
-    ///   later read does not bring it again. A group left with no column
-    ///   is dropped.
     fn group_columns_by_read(
         table: &Arc<ParquetTable>,
         projection: &Projection,
         columns_of_conditions: Vec<Vec<usize>>,
     ) -> Vec<Vec<usize>> {
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut cheap_columns = Vec::new();
+        let mut columns_checked_together: Vec<Vec<usize>> = Vec::new();
+        let mut integer_or_time_columns = Vec::new();
         for columns in columns_of_conditions {
             if Self::are_integer_or_time_columns(table, projection, &columns) {
-                cheap_columns.extend(columns);
+                integer_or_time_columns.extend(columns);
             } else {
-                groups.push(columns);
+                columns_checked_together.push(columns);
             }
         }
-        if !cheap_columns.is_empty() {
-            groups.push(cheap_columns);
+        if !integer_or_time_columns.is_empty() {
+            columns_checked_together.push(integer_or_time_columns);
         }
-        for group in &mut groups {
-            group.sort_unstable();
-            group.dedup();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for mut columns in columns_checked_together {
+            let (with_common_column, without): (Vec<_>, Vec<_>) = groups
+                .into_iter()
+                .partition(|group| group.iter().any(|column| columns.contains(column)));
+            columns.extend(with_common_column.concat());
+            columns.sort_unstable();
+            columns.dedup();
+            groups = without;
+            groups.push(columns);
         }
         groups.sort_by_cached_key(|columns| {
             let columns = Arc::new(projection.select_outputs(columns));
@@ -184,14 +194,6 @@ impl FetchingFilterPlan {
                 })
                 .sum::<usize>()
         });
-        let mut is_in_earlier_group = vec![false; projection.column_indices.len()];
-        for group in &mut groups {
-            group.retain(|&column| !is_in_earlier_group[column]);
-            for &column in group.iter() {
-                is_in_earlier_group[column] = true;
-            }
-        }
-        groups.retain(|group| !group.is_empty());
         groups
     }
 
@@ -211,21 +213,48 @@ impl FetchingFilterPlan {
         })
     }
 
-    /// Adds `condition` to the group it is checked with.
+    /// Compiles the conditions of every run of consecutive condition
+    /// groups (see `conditions_of_reads`).
     ///
-    /// The columns the condition reads are renumbered to their index in
-    /// the read order. The condition can be checked once all of them have
-    /// been read. So it joins the group that brings the last of them.
-    fn add_condition(&mut self, mut condition: Expression) -> Result<(), planner::compile::Error> {
-        let mut last_column = 0;
-        condition.visit_column_refs_mut(&mut |column| {
-            column.column_idx = self.read_order_of_output_columns[column.column_idx];
-            last_column = last_column.max(column.column_idx);
-        });
-        let mut groups = self.condition_groups.iter_mut();
-        let group = groups.find(|group| group.columns.contains(&last_column));
-        let group = group.expect("a column a condition reads belongs to a group");
-        group.conditions.push(condition.compile()?);
-        Ok(())
+    /// `conditions` name a column by its index among the columns the scan
+    /// emits. `columns_of_condition_groups` is the plan's.
+    fn compile_conditions_of_reads(
+        conditions: &[Expression],
+        read_order_of_output_columns: &[usize],
+        columns_of_condition_groups: &[Range<usize>],
+    ) -> Result<HashMap<Range<usize>, Arc<ConditionPlan>>, planner::compile::Error> {
+        // Each condition goes to the group that brings its columns, and
+        // names a column by its index in the read order from here on.
+        let group_count = columns_of_condition_groups.len();
+        let mut conditions_of_groups: Vec<Vec<Expression>> = vec![Vec::new(); group_count];
+        for condition in conditions {
+            let mut condition = condition.clone();
+            let mut read_column = 0;
+            condition.visit_column_refs_mut(&mut |column| {
+                column.column_idx = read_order_of_output_columns[column.column_idx];
+                read_column = column.column_idx;
+            });
+            let mut groups = columns_of_condition_groups.iter();
+            let group = groups.position(|columns| columns.contains(&read_column));
+            let group = group.expect("a column a condition reads belongs to a group");
+            conditions_of_groups[group].push(condition);
+        }
+
+        let mut conditions_of_reads = HashMap::new();
+        for first_group in 0..group_count {
+            // A batch of a read that starts with this group has the
+            // group's first column as its column 0.
+            let first_column = columns_of_condition_groups[first_group].start;
+            for end_group in first_group + 1..=group_count {
+                let mut conditions = conditions_of_groups[first_group..end_group].concat();
+                for condition in &mut conditions {
+                    condition
+                        .visit_column_refs_mut(&mut |column| column.column_idx -= first_column);
+                }
+                let conditions = Arc::new(ConditionPlan::new(&conditions)?);
+                conditions_of_reads.insert(first_group..end_group, conditions);
+            }
+        }
+        Ok(conditions_of_reads)
     }
 }

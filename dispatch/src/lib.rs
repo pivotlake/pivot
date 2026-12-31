@@ -107,10 +107,10 @@ pub use memory::{MemoryBlockState, MemoryBlockStatus, block_size_bytes};
 pub use memory::{MemoryContextFactory, init_memory_context, memory_ctx};
 pub use memory::{SpillDirectory, SpillDirectoryError};
 pub use numa::{Topology, default_worker_count, dominant_node};
-pub use operations::channels::{MpscSender, Sender};
+pub use operations::channels::{Error as ChannelError, MpscSender, Sender};
 pub use operations::nullary::Result as NullaryResult;
 pub use operations::unary::filter::{
-    RowDelivery, RowSelection, SelectionScratch, collect_selected_indices,
+    Filter, FilterFactory, RowDelivery, RowSelection, SelectionScratch, collect_selected_indices,
 };
 pub use operations::{
     Built, BuiltNullary, BuiltUnary, Error as OperationError, JoinBuildFilter, JoinKind,

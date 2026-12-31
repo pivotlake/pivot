@@ -63,7 +63,7 @@ const GATHER_COST_IN_KERNEL_PASSES: f64 = 4.0;
 
 /// A filter's conditions compiled, with what the shrink decision between
 /// them needs, shared by every worker's [`RowSelector`].
-struct ConditionPlan {
+pub struct ConditionPlan {
     filters: Vec<ExprFn>,
     /// Per condition, the kernel passes the conditions after it run.
     /// Conditions apply progressively: each one's survivors are what the
@@ -77,7 +77,7 @@ struct ConditionPlan {
 }
 
 impl ConditionPlan {
-    fn new(conditions: &[Expression]) -> Result<Self, Error> {
+    pub fn new(conditions: &[Expression]) -> Result<Self, Error> {
         let filters = conditions
             .iter()
             .map(|e| e.compile())
@@ -106,7 +106,7 @@ impl ConditionPlan {
     }
 
     /// A worker's selector over the plan: its own evaluators and scratch.
-    fn selector(self: &Arc<Self>) -> RowSelector {
+    pub fn selector(self: &Arc<Self>) -> RowSelector {
         RowSelector {
             eval_fns: self.filters.iter().map(|f| f()).collect(),
             plan: self.clone(),
@@ -120,7 +120,7 @@ impl ConditionPlan {
 
 /// Selects the rows of a batch that pass every condition of a
 /// [`ConditionPlan`], on one worker.
-struct RowSelector {
+pub struct RowSelector {
     plan: Arc<ConditionPlan>,
     eval_fns: Vec<ExprEvalFn>,
     selection_scratch: Vec<u32>,
@@ -138,7 +138,7 @@ impl RowSelector {
     /// batch so the mask is of the compacted rows, their ascending positions
     /// in the input batch written into the scratch's positions. A condition
     /// that evaluates to something other than a BOOLEAN column is an error.
-    fn select(
+    pub fn select(
         &mut self,
         batch: &RecordBatch,
         allocator: &mut SlabAllocator,
@@ -258,13 +258,13 @@ impl RowSelector {
 /// the next condition's mask, counting the selected rows, and collecting
 /// their positions each cost one pass, and the words are the batch's mask as
 /// they lie. A null condition result always excludes its row.
-pub struct ConditionMask<'a> {
+struct ConditionMask<'a> {
     selected_row_bits: &'a mut Vec<u64>,
     active: bool,
 }
 
 impl<'a> ConditionMask<'a> {
-    pub fn over(selected_row_bits: &'a mut Vec<u64>) -> Self {
+    fn over(selected_row_bits: &'a mut Vec<u64>) -> Self {
         Self {
             selected_row_bits,
             active: false,
@@ -281,7 +281,7 @@ impl<'a> ConditionMask<'a> {
 
     /// Intersect a condition's mask into the selection and return how many
     /// rows remain selected.
-    pub fn intersect(&mut self, mask: &BooleanArray, rows: usize) -> usize {
+    fn intersect(&mut self, mask: &BooleanArray, rows: usize) -> usize {
         if !self.active {
             let word_count = rows.div_ceil(64);
             self.selected_row_bits.clear();
@@ -301,7 +301,7 @@ impl<'a> ConditionMask<'a> {
     }
 
     /// The ascending selected row positions, written into `selected_indices`.
-    pub fn collect_indices(&self, selected_indices: &mut Vec<u32>) {
+    fn collect_indices(&self, selected_indices: &mut Vec<u32>) {
         selected_indices.clear();
         let selected_count: usize = self
             .selected_row_bits
