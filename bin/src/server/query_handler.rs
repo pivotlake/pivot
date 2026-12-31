@@ -480,11 +480,11 @@ impl PivotQueryHandler {
             StatementOutput::Set { name, value } => apply_set(client, &name, value.as_deref())?,
             StatementOutput::CopyFromStdin(ingest) => {
                 // The CopyInResponse's format code tells clients whether the
-                // payload is text rows (which psql reads from the terminal or
-                // a file as is) or binary (the Arrow IPC stream, exempt from
-                // any text handling).
+                // payload is text or CSV rows (which psql reads from the
+                // terminal or a file as is) or binary (the Arrow IPC stream,
+                // exempt from any text handling).
                 let format_code: i8 = match ingest.format() {
-                    CopyFormat::Text(_) => 0,
+                    CopyFormat::Text(_) | CopyFormat::Csv(_) => 0,
                     CopyFormat::ArrowIpc => 1,
                 };
                 let columns = copy_session::begin_copy(client, *ingest, running_statement)

@@ -1,13 +1,13 @@
 ---
 title: "COPY"
-description: Stream rows from a client into a table, as PostgreSQL text or Arrow IPC.
+description: Stream rows from a client into a table, as PostgreSQL text, CSV, or Arrow IPC.
 sidebar:
   order: 3
 ---
 
 `COPY ... FROM STDIN` ingests rows sent over the PostgreSQL wire protocol's
-copy interface, in PostgreSQL's text format (the default, what `psql` sends)
-or as an Arrow IPC stream.
+copy interface, in PostgreSQL's text format (the default, what `psql` sends),
+in PostgreSQL's CSV format, or as an Arrow IPC stream.
 
 ## Example
 
@@ -16,6 +16,12 @@ existing `events` table with `id` and `region` columns:
 
 ```text
 \copy events (id, region) FROM 'events.tsv'
+```
+
+A CSV file with a header line loads the same way:
+
+```text
+\copy events (id, region) FROM 'events.csv' WITH (FORMAT csv, HEADER)
 ```
 
 Or type the rows in, ending them with a line holding only `\.`:
@@ -45,9 +51,12 @@ FROM STDIN [WITH (option [, ...])]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `FORMAT { text \| arrow }` | `text` | The data format. |
-| `DELIMITER 'c'` | tab | Text only: the single one-byte character between fields. It cannot be a backslash, a dot, a lowercase letter, or a digit. |
-| `NULL 'string'` | `\N` | Text only: the spelling of a NULL field. |
+| `FORMAT { text \| csv \| arrow }` | `text` | The data format. |
+| `DELIMITER 'c'` | tab in text, comma in CSV | Text and CSV: the single one-byte character between fields. In text it cannot be a backslash, a dot, a lowercase letter, or a digit; in CSV it must differ from the quote. |
+| `NULL 'string'` | `\N` in text, an empty string in CSV | Text and CSV: the spelling of a NULL field. |
+| `HEADER [boolean]` | `false` | CSV only: the first line is a header, skipped rather than loaded. |
+| `QUOTE 'c'` | `"` | CSV only: the single one-byte character that quotes a value. It cannot be a backslash or a dot. |
+| `ESCAPE 'c'` | the quote | CSV only: the single one-byte character that makes a following quote or escape character literal inside quotes. |
 
 The older `WITH DELIMITER 'c'` and `WITH NULL 'string'` spellings are
 accepted too.
@@ -72,7 +81,23 @@ Values are parsed as the target column's type, ignoring whitespace around
 any value that is not text: booleans (`t` or `f`), integers, floats, decimals,
 dates (`2024-02-29`), timestamps (`2024-02-29 13:45:00`, with an optional
 fraction and, for `TIMESTAMPTZ`, a zone offset), and JSON documents for `VARIANT` columns. A value
-that does not parse fails the whole copy.
+that does not parse fails the whole copy. CSV values are parsed the same way.
+
+## CSV format
+
+Each line is one row, with fields separated by the delimiter. Any part of a
+field may be quoted, and a quoted part keeps the delimiter, newlines, and
+carriage returns as data, so one row can span several lines. Inside quotes
+the escape character makes a following quote or escape character literal; by
+default the escape is the quote itself, so `""` stands for one `"`. An
+escape followed by anything else stands for itself.
+
+An unquoted field spelled exactly as the NULL string is NULL. A field with
+any quoted part never is, so with the default NULL string an empty field is
+NULL and `""` is an empty string. A blank line is a row of one empty field.
+Lines may end in `\n` or `\r\n`; a carriage return anywhere else outside
+quotes is an error. A line holding only `\.`, outside quotes, ends the data.
+This is the format PostgreSQL's `COPY ... TO ... WITH (FORMAT csv)` writes.
 
 ## Arrow format
 
@@ -92,13 +117,15 @@ In [`pivot open`](/docs/reference/cli/#loading-a-file), `\copy` runs the same
 
 ```text
 \copy events (id, region) FROM 'events.tsv'
+\copy events (id, region) FROM 'events.csv' WITH (FORMAT csv, HEADER)
 \copy events (id, region) FROM 'events.arrow' WITH (FORMAT arrow)
 ```
 
 ## Limitations
 
-CSV input and the `HEADER` option are not supported. This form receives data
-from a client; it does not read a named server-side file.
+The CSV options `FORCE_NOT_NULL`, `FORCE_NULL`, and `HEADER MATCH` are not
+supported. This form receives data from a client; it does not read a named
+server-side file.
 
 ## Related
 

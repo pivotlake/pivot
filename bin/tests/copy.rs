@@ -1,4 +1,4 @@
-//! Wire-level `COPY <table> FROM STDIN` tests, in the text and arrow
+//! Wire-level `COPY <table> FROM STDIN` tests, in the text, CSV and arrow
 //! formats: the copy-in sub-protocol, schema conformance, and rollback on
 //! failure.
 
@@ -284,6 +284,110 @@ async fn copy_text_bad_rows_report_and_roll_back(#[future] conn: Conn) {
         );
     }
     let rows = select_rows(&conn, "SELECT COUNT(*) FROM copy_text_bad").await;
+    assert_eq!(rows, vec![vec![Some("0".into())]], "nothing was committed");
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_csv_loads_quoted_fields_after_a_header(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE copy_csv (id BIGINT, name VARCHAR, note VARCHAR)")
+        .await
+        .unwrap();
+    // The header and a field both hold a quoted newline, and the stream is
+    // split inside a quoted field, so quoting must carry across frames.
+    let rows =
+        b"\"id\nnumber\",name,note\n1,\"alice, a.\",\n2,\"bob \"\"b\"\"\nsmith\",\"\"\n3,carol,x\n"
+            .to_vec();
+    let split = rows.len() / 2;
+    let frames = vec![rows[..split].to_vec(), rows[split..].to_vec()];
+
+    let (format_code, messages) = copy_in_frames(
+        "COPY copy_csv FROM STDIN WITH (FORMAT csv, HEADER true)",
+        frames,
+    )
+    .await;
+
+    assert_eq!(format_code, 0, "csv copies advertise a text payload");
+    assert_eq!(command_tag(&messages).as_deref(), Some("COPY 3"));
+    let rows = select_rows(&conn, "SELECT id, name, note FROM copy_csv ORDER BY id").await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".into()), Some("alice, a.".into()), None],
+            vec![
+                Some("2".into()),
+                Some("bob \"b\"\nsmith".into()),
+                Some("".into())
+            ],
+            vec![Some("3".into()), Some("carol".into()), Some("x".into())],
+        ]
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_csv_options_and_column_list_apply(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE copy_csv_options (id BIGINT, name VARCHAR, note VARCHAR)")
+        .await
+        .unwrap();
+    let rows = b"'al|ice'|1\nNA|2\n'NA'|3\n".to_vec();
+
+    let (_, messages) = copy_in_frames(
+        "COPY copy_csv_options (name, id) FROM STDIN \
+         WITH (FORMAT csv, DELIMITER '|', QUOTE '''', NULL 'NA')",
+        vec![rows],
+    )
+    .await;
+
+    assert_eq!(command_tag(&messages).as_deref(), Some("COPY 3"));
+    let rows = select_rows(
+        &conn,
+        "SELECT id, name, note FROM copy_csv_options ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".into()), Some("al|ice".into()), None],
+            vec![Some("2".into()), None, None],
+            vec![Some("3".into()), Some("NA".into()), None],
+        ]
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_csv_bad_rows_report_and_roll_back(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE copy_csv_bad (id BIGINT, name VARCHAR)")
+        .await
+        .unwrap();
+
+    for (rows, expected) in [
+        (b"1,alice\n\n".to_vec(), "missing data for column \"name\""),
+        (
+            b"1,alice,extra\n".to_vec(),
+            "extra data after last expected column",
+        ),
+        (b"1,\"alice\n".to_vec(), "unterminated CSV quoted field"),
+        (b"seven,alice\n".to_vec(), "column \"id\""),
+    ] {
+        let (_, messages) =
+            copy_in_frames("COPY copy_csv_bad FROM STDIN WITH (FORMAT csv)", vec![rows]).await;
+
+        let error = messages
+            .iter()
+            .find(|(kind, _)| *kind == b'E')
+            .expect("an ErrorResponse");
+        assert!(
+            String::from_utf8_lossy(&error.1).contains(expected),
+            "error should mention \"{expected}\": {:?}",
+            String::from_utf8_lossy(&error.1)
+        );
+    }
+    let rows = select_rows(&conn, "SELECT COUNT(*) FROM copy_csv_bad").await;
     assert_eq!(rows, vec![vec![Some("0".into())]], "nothing was committed");
 }
 
@@ -619,8 +723,16 @@ async fn copy_format_rejections_name_the_supported_format(#[future] conn: Conn) 
 
     for (sql, expected) in [
         (
-            "COPY copy_format_errors FROM STDIN (FORMAT csv)",
-            "use text or arrow",
+            "COPY copy_format_errors FROM STDIN (FORMAT xml)",
+            "use text, csv or arrow",
+        ),
+        (
+            "COPY copy_format_errors FROM STDIN (FORMAT text, QUOTE '\"')",
+            "not valid for FORMAT text",
+        ),
+        (
+            "COPY copy_format_errors FROM STDIN (FORMAT csv, HEADER match)",
+            "HEADER MATCH is not supported",
         ),
         (
             "COPY copy_format_errors FROM STDIN (FORMAT arrow, DELIMITER '|')",

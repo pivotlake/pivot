@@ -16,6 +16,7 @@
 mod aggregate;
 mod compact;
 mod copy_arrow;
+mod copy_csv;
 mod copy_from_stdin;
 mod copy_text;
 mod create_schema;
@@ -46,6 +47,7 @@ mod window;
 
 pub use aggregate::Aggregate;
 pub use compact::Compact;
+pub use copy_csv::CsvFormat;
 pub use copy_from_stdin::{CopyChunk, CopyFormat, CopyFromStdin, FrameDecoder};
 pub use copy_text::TextFormat;
 pub use create_schema::CreateSchema;

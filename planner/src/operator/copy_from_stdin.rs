@@ -4,6 +4,7 @@
 use crate::catalog::{BoundTable, Error as CatalogError};
 use crate::expression::json_to_canonical_variant;
 use crate::operator::copy_arrow::ArrowFrameDecoder;
+use crate::operator::copy_csv::{CsvFormat, CsvFrameDecoder};
 use crate::operator::copy_text::{TextFormat, TextFrameDecoder};
 use crate::types::{Type, physical_arrow_type, type_from_physical};
 use arrow_array::cast::AsArray;
@@ -19,7 +20,7 @@ use dispatch::{
 use std::fmt;
 use std::sync::Arc;
 
-/// `COPY <table> [(columns)] FROM STDIN [WITH (FORMAT text | arrow, ...)]`:
+/// `COPY <table> [(columns)] FROM STDIN [WITH (FORMAT text | csv | arrow, ...)]`:
 /// load rows arriving over the client protocol into a table.
 ///
 /// A statement, not a query: its rows arrive later over the connection's
@@ -42,12 +43,14 @@ pub struct CopyFromStdin {
 }
 
 /// The validated data format of a COPY FROM STDIN: PostgreSQL's text format
-/// (the protocol's default, what psql sends) or an Arrow IPC stream. Any
-/// other format is rejected at plan time.
+/// (the protocol's default, what psql sends), PostgreSQL's CSV format, or an
+/// Arrow IPC stream. Any other format is rejected at plan time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyFormat {
     /// Tab-separated text rows; see [`TextFormat`].
     Text(TextFormat),
+    /// Comma-separated rows with quoting; see [`CsvFormat`].
+    Csv(CsvFormat),
     /// An Arrow IPC stream; batches conform to the table schema by position.
     ArrowIpc,
 }
@@ -61,6 +64,7 @@ impl CopyFormat {
     ) -> Result<Self, String> {
         match format {
             None | Some("text") => Ok(Self::Text(TextFormat::from_options(options)?)),
+            Some("csv") => Ok(Self::Csv(CsvFormat::from_options(options)?)),
             Some("arrow") => {
                 if let Some((name, _)) = options.first() {
                     return Err(format!(
@@ -71,7 +75,7 @@ impl CopyFormat {
                 Ok(Self::ArrowIpc)
             }
             Some(other) => Err(format!(
-                "COPY FORMAT {other} is not supported; use text or arrow"
+                "COPY FORMAT {other} is not supported; use text, csv or arrow"
             )),
         }
     }
@@ -134,6 +138,7 @@ impl fmt::Display for CopyFromStdin {
         }
         match &self.format {
             CopyFormat::Text(_) => write!(f, " format: text")?,
+            CopyFormat::Csv(_) => write!(f, " format: csv")?,
             CopyFormat::ArrowIpc => write!(f, " format: arrow")?,
         }
         write!(f, ")")
@@ -161,8 +166,8 @@ impl ColumnLayout {
         self.source_positions.iter().flatten().count()
     }
 
-    /// The incoming columns as text, in the statement's order: what a
-    /// text-format row parses into before it conforms to the table.
+    /// The incoming columns as text, in the statement's order: what a text
+    /// or CSV row parses into before it conforms to the table.
     fn incoming_text_schema(&self) -> SchemaRef {
         let mut names = vec![None; self.incoming_columns()];
         for (field, source) in self.schema.fields().iter().zip(&self.source_positions) {
@@ -207,6 +212,10 @@ impl CopyFromStdin {
         })?);
         let decoder: Box<dyn FrameDecoder> = match &self.format {
             CopyFormat::Text(format) => Box::new(TextFrameDecoder::new(
+                format.clone(),
+                layout.incoming_text_schema(),
+            )),
+            CopyFormat::Csv(format) => Box::new(CsvFrameDecoder::new(
                 format.clone(),
                 layout.incoming_text_schema(),
             )),

@@ -22,8 +22,9 @@ Shell commands:
   \\timing            toggle statement timing
   \\timing on|off     set statement timing
   \\copy <table> [(columns)] FROM '<file>' [WITH (option, ...)]
-                     load a local text (psql COPY) or Arrow IPC file into a table
-                     options: FORMAT text|arrow, DELIMITER 'c', NULL 'string'
+                     load a local text (psql COPY), CSV or Arrow IPC file into a table
+                     options: FORMAT text|csv|arrow, DELIMITER 'c', NULL 'string',
+                     and for csv HEADER, QUOTE 'c', ESCAPE 'c'
   \\h, \\help         show this help
 
 Session settings:
