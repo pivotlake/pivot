@@ -58,11 +58,12 @@
 //! later scan uses it.
 //!
 //! No row group of the table passes through these operators: the fetcher
-//! sends each one straight to the operator that takes a scan's row groups.
-//! That operator takes these as a second input, which sends it nothing, so
-//! a worker looks for work in them before it asks its fetcher (see
-//! [`dispatch::ConvergingUnaryOperatorFactory`]): positions the fetcher
-//! handed on are gathered before the fetcher is asked for anything else.
+//! sends each one straight to the operator chained after the scan's
+//! fetchers. That operator takes these as a second input, which sends it
+//! nothing, so a worker looks for work in them before it asks its fetcher
+//! (see [`dispatch::ConvergingUnaryOperatorFactory`]): positions the
+//! fetcher handed on are gathered before the fetcher is asked for anything
+//! else.
 
 mod cache;
 mod collector;

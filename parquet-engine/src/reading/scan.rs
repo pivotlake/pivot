@@ -281,13 +281,15 @@ pub fn table_input_with_filter_and_eq_predicates(
                 add_row_group_metadata,
             })
             .collect();
-        return RecordBatchOperatorSpec::from_spec(take_row_groups(dispatcher, fetched, emitters));
+        return RecordBatchOperatorSpec::from_spec(chain_after_fetchers(
+            dispatcher, fetched, emitters,
+        ));
     }
     let (fetched, outstanding_row_groups) =
         fetch_row_groups(dispatcher, table, projection, filter, scan_order, &[]);
     let indexers = IndexerFactory::create_for_workers(dispatcher.worker_count());
     decode_pages(
-        take_row_groups(dispatcher, fetched, indexers),
+        chain_after_fetchers(dispatcher, fetched, indexers),
         stealable(dispatcher.topology()).into_iter().collect(),
         true, // populate_page_cache
         add_row_group_metadata,
@@ -296,8 +298,8 @@ pub fn table_input_with_filter_and_eq_predicates(
     )
 }
 
-/// What sends row groups to one worker's stage that takes a scan's (see
-/// [`take_row_groups`]).
+/// What sends row groups to one worker's stage chained after a scan's
+/// fetchers (see [`chain_after_fetchers`]).
 struct RowGroupInputs<Fetcher> {
     fetcher: Fetcher,
     /// The last of the worker's stages that gather deleted positions, in a
@@ -305,9 +307,9 @@ struct RowGroupInputs<Fetcher> {
     gatherer: Option<Box<dyn OperatorFactory<RowGroupBuffer>>>,
 }
 
-/// The stage that takes the row groups a scan's fetchers send on: one
-/// operator per worker, the `i`th reading from `inputs[i]` and transforming
-/// with `takers[i]`.
+/// The stage chained after a scan's fetchers, which takes the row groups
+/// they send on: one operator per worker, the `i`th reading from
+/// `inputs[i]` and transforming with `stages[i]`.
 ///
 /// A worker with its fetcher alone reads it as any stage reads the one
 /// before it. One that also has stages gathering deleted positions takes
@@ -315,10 +317,10 @@ struct RowGroupInputs<Fetcher> {
 /// them after the fetcher in the order the worker looks for work, the last
 /// input first, so a read of positions the fetcher handed on is decoded
 /// before the fetcher is asked for anything else.
-fn take_row_groups<O, UF, Fetcher>(
+fn chain_after_fetchers<O, UF, Fetcher>(
     dispatcher: &DataFlowDispatcher,
     inputs: Vec<RowGroupInputs<Fetcher>>,
-    takers: Vec<UF>,
+    stages: Vec<UF>,
 ) -> OperatorSpec<O, impl OperatorFactory<O> + 'static>
 where
     O: Send + 'static,
@@ -329,13 +331,13 @@ where
     let plan_node_id = dispatcher.plan_node_id();
     let factories = inputs
         .into_iter()
-        .zip(takers)
+        .zip(stages)
         .zip(stealable::<RowGroupBuffer>(dispatcher.topology()))
-        .map(|((inputs, taker), channel)| {
+        .map(|((inputs, stage), channel)| {
             ConvergingUnaryOperatorFactory::new(
                 inputs.fetcher,
                 inputs.gatherer.into_iter().collect(),
-                taker,
+                stage,
                 channel,
                 siblings.clone(),
                 plan_node_id,
