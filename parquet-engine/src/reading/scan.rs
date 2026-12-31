@@ -23,8 +23,7 @@ use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    QueryRowGroupMetadataBuilder, ScanDeleteQueuesFactory, ScanSource, create_scan_source,
-    has_data_files_awaiting_deletes,
+    ScanDeleteQueuesFactory, ScanSource, create_scan_source, has_data_files_awaiting_deletes,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -355,7 +354,6 @@ pub(super) fn fetch_row_groups(
         in_memory_injector,
         read_injector,
         delete_queues,
-        queues,
         outstanding_row_groups,
     } = create_scan_source(
         table,
@@ -395,8 +393,7 @@ pub(super) fn fetch_row_groups(
                 reads_ahead_of_cpu_work,
                 read_injector.clone(),
                 row_group_cache_misses,
-            )
-            .build_metadata_with(QueryRowGroupMetadataBuilder::WholeRowGroups(queues.clone()));
+            );
             if let Some(fetched_positions) = fetched_positions {
                 fetcher = fetcher
                     .enable_deleted_positions_reads(delete_queues.clone(), fetched_positions);

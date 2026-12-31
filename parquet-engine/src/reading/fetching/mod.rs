@@ -48,10 +48,6 @@ pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     /// moved to this queue.
     row_group_cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
     delete_reads: Option<DeleteReadStateFactory>,
-    /// Builds the metadata of a row group that arrives as an index into the
-    /// table. `None` where every row group arrives with its metadata already
-    /// built.
-    metadata_builder: Option<QueryRowGroupMetadataBuilder>,
 }
 
 impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
@@ -69,18 +65,7 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
             populate_cache: true,
             row_group_cache_misses: Some(row_group_cache_misses),
             delete_reads: None,
-            metadata_builder: None,
         }
-    }
-
-    /// Sets the builder the fetcher uses for a row group that arrives as an
-    /// index into the table. A table scan hands out its row groups that way.
-    pub(crate) fn build_metadata_with(
-        mut self,
-        metadata_builder: QueryRowGroupMetadataBuilder,
-    ) -> Self {
-        self.metadata_builder = Some(metadata_builder);
-        self
     }
 
     /// Have the fetcher read the deleted positions of a table scan's data
@@ -114,7 +99,6 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
             populate_cache: false,
             row_group_cache_misses: None,
             delete_reads: None,
-            metadata_builder: None,
         }
     }
 }
@@ -142,15 +126,12 @@ where
                 .map(dispatch::ChannelFactory::build),
             self.release_order,
             self.delete_reads.map(DeleteReadStateFactory::build),
-            self.metadata_builder,
             context.create_custom_stat_sender(),
         ))
     }
 }
 mod delete_reads;
 mod fetcher;
-mod metadata_builder;
-pub(crate) use metadata_builder::QueryRowGroupMetadataBuilder;
 mod release_order;
 pub(crate) use release_order::ReleaseOrder;
 

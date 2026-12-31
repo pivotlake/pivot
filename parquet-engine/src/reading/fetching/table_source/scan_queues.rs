@@ -675,7 +675,7 @@ impl ScanDeleteQueuesFactory {
 /// worker; until it is done the others see `filled` empty, find nothing to
 /// claim and the scan unfinished, and are woken when it is set. A `LazyLock`
 /// would block them instead.
-pub(crate) struct LazyScanQueues {
+pub(super) struct LazyScanQueues {
     /// Fills the queues; taken by the one worker that runs it.
     pub(super) fill: Mutex<Option<FillScanQueues>>,
     /// The queues, which each claim taken off them keeps a handle on.
@@ -708,18 +708,6 @@ impl LazyScanQueues {
     /// The queues, once they are filled.
     pub(super) fn get(&self) -> Option<&Arc<ScanQueues>> {
         self.filled.get()
-    }
-
-    /// Builds the metadata for reading the row group at `row_group_index` of
-    /// the table (see [`ScanQueues::build_claimed_row_group`]).
-    ///
-    /// A worker calls this for a row group it claimed off the queues, so the
-    /// queues are filled by then.
-    pub(crate) fn build_claimed_row_group(&self, row_group_index: usize) -> QueryRowGroupMetadata {
-        let queues = self.get();
-        queues
-            .expect("a row group is claimed off queues that are filled")
-            .build_claimed_row_group(row_group_index)
     }
 }
 

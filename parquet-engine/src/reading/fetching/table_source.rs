@@ -189,9 +189,6 @@ pub struct ScanSource {
     pub read_injector: ReadInjectorFactory,
     /// What reading deleted positions needs of the queues.
     pub delete_queues: ScanDeleteQueuesFactory,
-    /// The scan's queues. Each worker's fetcher builds the metadata of a
-    /// claimed row group from them.
-    pub(crate) queues: Arc<LazyScanQueues>,
     /// The row groups a Top-N scan has claimed and not yet cut into decode
     /// ranges, which its claims are throttled against (see
     /// [`SpeculationGate`]). `None` for any other scan.
@@ -283,10 +280,7 @@ pub fn create_scan_source(
         read_injector: ReadInjectorFactory {
             queues: queues.clone(),
         },
-        delete_queues: ScanDeleteQueuesFactory {
-            queues: queues.clone(),
-        },
-        queues,
+        delete_queues: ScanDeleteQueuesFactory { queues },
         outstanding_row_groups,
     }
 }
@@ -575,35 +569,22 @@ mod tests {
         };
         let expect_row_group = |next| match next {
             FetcherInput::RowGroup(row_group) => row_group,
-            FetcherInput::RowGroupIndex(_) => {
-                unreachable!("a claimed row group is taken with its metadata built")
-            }
             FetcherInput::DataFileAwaitingDeletes(_) => {
                 panic!("no file of the table awaits deletes")
             }
         };
-        let claimed_in_memory =
-            std::iter::from_fn(|| take_fetcher_input(&in_memory, &in_memory.queues));
-        let claimed_reads = std::iter::from_fn(|| take_fetcher_input(&reads, &reads.queues));
+        let claimed_in_memory = std::iter::from_fn(|| take_fetcher_input(&in_memory));
+        let claimed_reads = std::iter::from_fn(|| take_fetcher_input(&reads));
         [
             claimed_in_memory.map(expect_row_group).collect(),
             claimed_reads.map(expect_row_group).collect(),
         ]
     }
 
-    /// Takes the next claim off `source`, the way a fetcher with nothing else
-    /// to do would. A claimed row group is returned with its metadata built
-    /// from `queues`, the scan's queues, as the fetcher's builder does.
-    fn take_fetcher_input(
-        source: &impl Receiver<ScanClaim>,
-        queues: &LazyScanQueues,
-    ) -> Option<FetcherInput> {
-        source.steal().map(|claim| match FetcherInput::from(claim) {
-            FetcherInput::RowGroupIndex(index) => {
-                FetcherInput::RowGroup(queues.build_claimed_row_group(index))
-            }
-            taken => taken,
-        })
+    /// What a fetcher takes of the next claim on `source`, the way it
+    /// claims with nothing else to do: the claim with its metadata built.
+    fn take_fetcher_input(source: &impl Receiver<ScanClaim>) -> Option<FetcherInput> {
+        source.steal().map(FetcherInput::from)
     }
 
     #[test]
@@ -740,13 +721,10 @@ mod tests {
         in_memory: &InMemoryInjector,
         delete_queues: &ScanDeleteQueues,
     ) -> Vec<QueryRowGroupMetadata> {
-        let claimed = std::iter::from_fn(|| take_fetcher_input(in_memory, &in_memory.queues));
+        let claimed = std::iter::from_fn(|| take_fetcher_input(in_memory));
         claimed
             .filter_map(|next| match next {
                 FetcherInput::RowGroup(row_group) => Some(row_group),
-                FetcherInput::RowGroupIndex(_) => {
-                    unreachable!("a claimed row group is taken with its metadata built")
-                }
                 FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes) => {
                     match delete_queues.find_cached_deleted_rows(&data_file_awaiting_deletes) {
                         Some(deleted_rows) => delete_queues.queue_row_groups_with_pinned_deletes(
@@ -766,12 +744,9 @@ mod tests {
     /// What `reads` hands out until it has nothing left, each row group by
     /// its index and each file by the indices of its row groups.
     fn drain_reads(reads: &ReadInjector) -> Vec<Vec<usize>> {
-        std::iter::from_fn(|| take_fetcher_input(reads, &reads.queues))
+        std::iter::from_fn(|| take_fetcher_input(reads))
             .map(|next| match next {
                 FetcherInput::RowGroup(row_group) => vec![row_group.index()],
-                FetcherInput::RowGroupIndex(_) => {
-                    unreachable!("a claimed row group is taken with its metadata built")
-                }
                 FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes) => {
                     data_file_awaiting_deletes
                         .row_groups()
@@ -820,7 +795,7 @@ mod tests {
         };
         let (reads, delete_queues) = build_scan_source_with_fresh_caches(&table, None, Some(order));
         let Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) =
-            take_fetcher_input(&reads, &reads.queues)
+            take_fetcher_input(&reads)
         else {
             panic!("the file stands first in the key's order");
         };
@@ -852,7 +827,7 @@ mod tests {
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
         let Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) =
-            take_fetcher_input(&reads, &reads.queues)
+            take_fetcher_input(&reads)
         else {
             panic!("the file stands first among the reads");
         };
@@ -880,10 +855,7 @@ mod tests {
 
         let claim = reads.steal().unwrap();
         let holders_of_a_claim = Arc::strong_count(&table.row_groups[0]);
-        let FetcherInput::RowGroupIndex(row_group_index) = FetcherInput::from(claim) else {
-            panic!("the table has a row group and no file that awaits deletes");
-        };
-        let _built = reads.queues.build_claimed_row_group(row_group_index);
+        let _taken = FetcherInput::from(claim);
         let holders_once_taken = Arc::strong_count(&table.row_groups[0]);
 
         assert_eq!(holders_of_a_claim, holders_before_the_claim);
@@ -954,7 +926,7 @@ mod tests {
         let (reads, _delete_queues) =
             build_scan_source_with_fresh_caches(&table, Some(prune_the_second), None);
 
-        let claimed = take_fetcher_input(&reads, &reads.queues);
+        let claimed = take_fetcher_input(&reads);
 
         let Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) = claimed
         else {
@@ -1004,10 +976,7 @@ mod tests {
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
 
-        let claimed = [
-            take_fetcher_input(&reads, &reads.queues),
-            take_fetcher_input(&reads, &reads.queues),
-        ];
+        let claimed = [take_fetcher_input(&reads), take_fetcher_input(&reads)];
 
         let [
             Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)),
@@ -1121,7 +1090,7 @@ mod tests {
 
         let claimed_in_memory = drain_in_memory_row_groups(&in_memory, &delete_queues);
         let claimed_reads: Vec<FetcherInput> =
-            std::iter::from_fn(|| take_fetcher_input(&reads, &reads.queues)).collect();
+            std::iter::from_fn(|| take_fetcher_input(&reads)).collect();
 
         let list_row_group = |row_group: &QueryRowGroupMetadata| {
             (row_group.index(), row_group.awaits_deleted_rows())
@@ -1131,9 +1100,6 @@ mod tests {
             .iter()
             .map(|next| match next {
                 FetcherInput::RowGroup(row_group) => list_row_group(row_group),
-                FetcherInput::RowGroupIndex(_) => {
-                    unreachable!("a claimed row group is taken with its metadata built")
-                }
                 FetcherInput::DataFileAwaitingDeletes(_) => {
                     panic!("the file's deleted rows are kept")
                 }
@@ -1154,7 +1120,7 @@ mod tests {
         cache_deleted_rows(&deletes_before);
         let (_, reads, _delete_queues) = build_scan_source_with_current_caches(&table, None);
 
-        let claimed = take_fetcher_input(&reads, &reads.queues);
+        let claimed = take_fetcher_input(&reads);
 
         let Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) = claimed
         else {
@@ -1308,7 +1274,7 @@ mod tests {
         let (reads, delete_queues) = build_scan_source_with_fresh_caches(&table, None, Some(order));
 
         let mut claimed: Vec<FetcherInput> =
-            std::iter::from_fn(|| take_fetcher_input(&reads, &reads.queues)).collect();
+            std::iter::from_fn(|| take_fetcher_input(&reads)).collect();
         let Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) = claimed.pop()
         else {
             panic!("every file's deleted positions are still to be read");
@@ -1365,7 +1331,7 @@ mod tests {
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
         let Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) =
-            take_fetcher_input(&reads, &reads.queues)
+            take_fetcher_input(&reads)
         else {
             panic!("the file is the scan's one expected read");
         };
