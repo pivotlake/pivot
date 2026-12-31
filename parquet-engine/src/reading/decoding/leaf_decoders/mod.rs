@@ -224,10 +224,12 @@ pub trait DecodePlain {
     ///
     /// As provided, each stretch of consecutive rows is one skip and one
     /// read. A decoder that has to walk its values to skip them reads the
-    /// selected ones during that walk instead.
+    /// selected ones during that walk instead, and may copy them into
+    /// memory from `allocator`.
     fn read_selected(
         &mut self,
         builder: &mut Self::Builder,
+        _allocator: &mut SlabAllocator,
         mut selected_rows: &[u32],
         mut next_row: u32,
     ) {

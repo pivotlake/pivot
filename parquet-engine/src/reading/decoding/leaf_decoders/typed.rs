@@ -105,8 +105,16 @@ impl<L: LeafType> ReadPage<L> {
     /// When a [`RunningFilterMask`] is present, false runs are skipped and
     /// only true runs are decoded, so the actual number of values pushed may
     /// be less than `size`.
-    pub fn read_into<D>(&mut self, dict: Option<&D>, builder: &mut L::Builder, size: usize)
-    where
+    ///
+    /// `allocator` gives the memory for values that are copied out of the
+    /// page (see [`DecodePlain::read_selected`]).
+    pub fn read_into<D>(
+        &mut self,
+        dict: Option<&D>,
+        builder: &mut L::Builder,
+        allocator: &mut SlabAllocator,
+        size: usize,
+    ) where
         D: Dict<Builder = L::Builder, Item = <L::Builder as ArrayBuilder>::Element>,
     {
         let current_len = builder.len();
@@ -121,7 +129,9 @@ impl<L: LeafType> ReadPage<L> {
             && let Some((selected_rows, next_row)) = mask.take_selected_rows(read_left)
         {
             match &mut self.decoder {
-                ValueDecoder::Plain(plain) => plain.read_selected(builder, selected_rows, next_row),
+                ValueDecoder::Plain(plain) => {
+                    plain.read_selected(builder, allocator, selected_rows, next_row)
+                }
                 ValueDecoder::Dictionary(indices) => {
                     let dict = dict.expect("No dict available!");
                     indices.read_selected(builder, dict, selected_rows, next_row)
@@ -578,14 +588,17 @@ impl<L: LeafType> TypedLeafDecoder<L> {
                 let before = builder.len();
                 match self.dict.as_deref() {
                     Some(DictStorage::Contiguous(d)) => {
-                        read_page.read_into(Some(d), &mut builder, remaining)
+                        read_page.read_into(Some(d), &mut builder, allocator, remaining)
                     }
                     Some(DictStorage::Scattered(d)) => {
-                        read_page.read_into(Some(d), &mut builder, remaining)
+                        read_page.read_into(Some(d), &mut builder, allocator, remaining)
                     }
-                    None => {
-                        read_page.read_into(None::<&L::ContiguousDict>, &mut builder, remaining)
-                    }
+                    None => read_page.read_into(
+                        None::<&L::ContiguousDict>,
+                        &mut builder,
+                        allocator,
+                        remaining,
+                    ),
                 }
                 if let Some(bits) = &mut parent_validity {
                     bits.append_n(builder.len() - before, true);

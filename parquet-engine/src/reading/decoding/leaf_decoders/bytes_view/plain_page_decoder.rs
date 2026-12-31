@@ -14,7 +14,7 @@ use arrow_buffer::Buffer;
 use bytes::Bytes;
 use dispatch::arrays::ViewBuilder;
 use dispatch::env::MAX_INLINE_STRING_VIEW;
-use dispatch::memory::{MultiBufferReader, ReaderPosition};
+use dispatch::memory::{MultiBufferReader, ReaderPosition, SlabAllocator};
 use std::marker::PhantomData;
 use thiserror::Error;
 
@@ -223,29 +223,34 @@ impl<V: ByteViewType> PlainPageDecoder<V> {
         Ok(())
     }
 
-    /// Skip values within the current buffer. Returns the number of values
-    /// fully skipped and an optional error if a value straddled the boundary.
     /// Walks the values of the current buffer from row `next_row` on, and
     /// appends the view of each one that is in `selected_rows`, until the
     /// last of those or the buffer's end. `selected_rows` and `next_row` are
     /// left at what remains. An error is the value at `next_row`, which
     /// continues in the next buffer (see
     /// [`read_from_current_buffer`](Self::read_from_current_buffer)).
+    ///
+    /// The selected strings too long for a view to hold are copied, one
+    /// after the other, into memory from `allocator`, and their views point
+    /// there. Selected rows are few and far apart in the page. Whoever
+    /// reads the strings next then reads them from one dense run of bytes,
+    /// and the array does not keep the whole page alive for a few rows.
     fn read_selected_from_current_buffer(
         &mut self,
         output: &mut ViewBuilder<V>,
+        allocator: &mut SlabAllocator,
         selected_rows: &mut &[u32],
         next_row: &mut u32,
     ) -> Result<(), Error> {
         let bytes = &self.data[self.position.buffer_index];
-        let mut block_id: Option<u32> = None;
-
         let buf: &[u8] = bytes.as_ref();
         let end = buf.len();
         let mut offset = self.position.offset;
         let mut unread_rows: &[u32] = selected_rows;
         let mut row = *next_row;
         let mut walked = Ok(());
+        let first_view = output.len();
+        let mut long_string_bytes = 0;
 
         while offset < end
             && let Some(&selected_row) = unread_rows.first()
@@ -266,15 +271,12 @@ impl<V: ByteViewType> PlainPageDecoder<V> {
                 break;
             }
             if row == selected_row {
-                let view = if len as usize > MAX_INLINE_STRING_VIEW {
-                    let block = *block_id.get_or_insert_with(|| {
-                        output.append_block(self.buffers[self.position.buffer_index].clone())
-                    });
-                    unsafe { long_view_at(buf, start, len, block) }
-                } else {
-                    unsafe { inline_view_at(buf, start, len) }
-                };
+                // A long string's view points into the page for now.
+                let view = unsafe { view_at(buf, start, len, 0) };
                 unsafe { output.append_raw_view_unchecked(&view) };
+                if len as usize > MAX_INLINE_STRING_VIEW {
+                    long_string_bytes += len as usize;
+                }
                 unread_rows = &unread_rows[1..];
             }
             offset = stop;
@@ -283,6 +285,33 @@ impl<V: ByteViewType> PlainPageDecoder<V> {
         self.position.offset = offset;
         *selected_rows = unread_rows;
         *next_row = row;
+
+        if long_string_bytes > 0 {
+            // A buffer of a page is at most one block of memory, so its
+            // selected strings fit one slab.
+            let mut copied_strings = allocator.get_slab_of_size(long_string_bytes, false);
+            let copied_bytes = copied_strings.as_mut_slice();
+            let mut copied_end = 0;
+            let block = output.buffers.len() as u128;
+            for view_index in first_view..output.len() {
+                let view = output.views[view_index];
+                let len = view as u32 as usize;
+                if len <= MAX_INLINE_STRING_VIEW {
+                    continue;
+                }
+                let start = (view >> 96) as usize;
+                copied_bytes[copied_end..copied_end + len]
+                    .copy_from_slice(&buf[start..start + len]);
+                // Keep the length and the first bytes, and point the view
+                // at the copy.
+                let length_and_prefix = view & u128::from(u64::MAX);
+                output.views[view_index] =
+                    length_and_prefix | (block << 64) | ((copied_end as u128) << 96);
+                copied_end += len;
+            }
+            let copied_strings = Bytes::from_owner(copied_strings.freeze());
+            output.append_block(Buffer::from(copied_strings));
+        }
 
         walked
     }
@@ -359,6 +388,7 @@ impl<V: ByteViewType> DecodePlain for PlainPageDecoder<V> {
     fn read_selected(
         &mut self,
         builder: &mut Self::Builder,
+        allocator: &mut SlabAllocator,
         mut selected_rows: &[u32],
         mut next_row: u32,
     ) {
@@ -368,8 +398,12 @@ impl<V: ByteViewType> DecodePlain for PlainPageDecoder<V> {
                 self.position.offset = 0;
             }
 
-            let walked =
-                self.read_selected_from_current_buffer(builder, &mut selected_rows, &mut next_row);
+            let walked = self.read_selected_from_current_buffer(
+                builder,
+                allocator,
+                &mut selected_rows,
+                &mut next_row,
+            );
             // The value at `next_row` continues in the next buffer.
             let len = match walked {
                 Ok(()) => continue,
@@ -641,7 +675,7 @@ mod tests {
         let mut dec = PlainPageDecoder::new(data, ReaderPosition::default());
         let mut out = ViewBuilder::with_capacity(&mut allocator, 4);
 
-        dec.read_selected(&mut out, &[101, 102, 104], 100);
+        dec.read_selected(&mut out, &mut allocator, &[101, 102, 104], 100);
         dec.read(&mut out, 1);
 
         assert_eq!(extract(out), vec![long, "s2", "s4", "s5"]);
@@ -663,7 +697,7 @@ mod tests {
         let mut dec = PlainPageDecoder::new(data, ReaderPosition::default());
         let mut out = ViewBuilder::with_capacity(&mut allocator, 3);
 
-        dec.read_selected(&mut out, &[0, 3, 4], 0);
+        dec.read_selected(&mut out, &mut allocator, &[0, 3, 4], 0);
 
         assert_eq!(extract(out), vec!["ab", "v2", "v3"]);
     }
