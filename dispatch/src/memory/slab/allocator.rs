@@ -4,6 +4,12 @@ use crate::memory::{BUFFER_SIZE, WriteBuffer, memory_ctx};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+/// How many bytes of its query's scratch block one allocator may take. An
+/// allocator that needs more moves to buffers of its own, where it can reuse
+/// the bytes of slabs that are gone, so one that keeps allocating (a hash
+/// table that grows) does not use up the block for the query's others.
+const SCRATCH_BLOCK_BYTES_PER_ALLOCATOR: usize = 512 * 1024;
+
 /// One ring buffer that the allocators of one query share on one worker,
 /// for data that is usually far smaller than a buffer: the hash table of a
 /// group-by with a few groups, the rows of a small join build side.
@@ -11,7 +17,9 @@ use std::sync::{Arc, OnceLock};
 /// An allocator created with [`SlabAllocator::new_in_scratch_block`] carves
 /// its slabs from this buffer for as long as they fit, each one after the
 /// last slab any of the query's allocators carved. The first allocation that
-/// does not fit moves that allocator to buffers of its own for good.
+/// does not fit, or that takes the allocator past
+/// [`SCRATCH_BLOCK_BYTES_PER_ALLOCATOR`], moves that allocator to buffers of
+/// its own for good.
 ///
 /// The buffer is taken from the pool when the first allocator is created,
 /// and its bytes are handed out once only: several allocators hold it, so
@@ -83,6 +91,8 @@ pub struct SlabAllocator {
     /// block first, since the query's other allocators carve from the same
     /// buffer, and `offset` is where the reserved bytes start.
     scratch_block: Option<Arc<QueryScratchBlock>>,
+    /// Bytes this allocator has reserved in the scratch block so far.
+    scratch_block_bytes_taken: usize,
 }
 
 impl SlabAllocator {
@@ -97,6 +107,7 @@ impl SlabAllocator {
             buffers_taken: 1,
             other_node: None,
             scratch_block: None,
+            scratch_block_bytes_taken: 0,
         }
     }
 
@@ -112,6 +123,7 @@ impl SlabAllocator {
             buffers_taken: 0,
             other_node: None,
             scratch_block: Some(scratch_block),
+            scratch_block_bytes_taken: 0,
         }
     }
 
@@ -136,6 +148,7 @@ impl SlabAllocator {
             buffers_taken: 1,
             other_node: Some(node),
             scratch_block: None,
+            scratch_block_bytes_taken: 0,
         }
     }
 
@@ -239,8 +252,16 @@ impl SlabAllocator {
             "alignment {align} is not a power of two"
         );
         if let Some(scratch_block) = &self.scratch_block {
-            match scratch_block.reserve(bytes, align) {
-                Some(reserved_at) => self.offset = reserved_at,
+            let is_within_own_share =
+                self.scratch_block_bytes_taken + bytes <= SCRATCH_BLOCK_BYTES_PER_ALLOCATOR;
+            match is_within_own_share
+                .then(|| scratch_block.reserve(bytes, align))
+                .flatten()
+            {
+                Some(reserved_at) => {
+                    self.offset = reserved_at;
+                    self.scratch_block_bytes_taken += bytes;
+                }
                 None => self.advance_to_new_buffer(zeroed),
             }
             return;
