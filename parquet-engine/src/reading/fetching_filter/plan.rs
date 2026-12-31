@@ -18,8 +18,10 @@ pub(super) struct ConditionGroup {
     pub(super) conditions: Vec<ExprFn>,
     /// The columns a read has to bring to check this group after the
     /// groups before it. They are the columns these conditions read that
-    /// no earlier group reads. A range of the plan's read order, never
-    /// empty.
+    /// no earlier group reads. The last group also has the integer, date
+    /// and time columns that no condition reads (see
+    /// [`FetchingFilterPlan::try_new`]). A range of the plan's read order,
+    /// never empty.
     pub(super) columns: Range<usize>,
 }
 
@@ -29,8 +31,8 @@ pub struct FetchingFilterPlan {
     pub(super) table: Arc<ParquetTable>,
     /// The columns the scan emits, in the order its reads bring them. This
     /// is the plan's "read order": the columns of the first condition
-    /// group, then those of the second, and so on, and last the columns no
-    /// condition reads.
+    /// group, then those of the second, and so on, and last the other
+    /// columns no condition reads.
     ///
     /// A read always brings the next few columns in this order. So the
     /// rows kept between reads always hold the first few, with no column
@@ -57,10 +59,17 @@ impl FetchingFilterPlan {
     /// - There is no condition, or the table has no row group.
     /// - A condition reads no column.
     /// - A condition cannot be compiled. The filter above reports why.
-    /// - The conditions form a single group that reads every column the
-    ///   scan emits. Every row group would then be read in one read
+    /// - A single read would check every condition and bring every column
+    ///   the scan emits. Every row group would then be read in one read
     ///   anyway.
     /// - The table has deleted positions still to be read.
+    ///
+    /// An integer, date or time column that no condition reads comes with
+    /// the columns of the last condition group, and not in a read after
+    /// it. Such a column costs less to decode whole than to pick out of
+    /// its pages row by row, so a read of its own would save nothing. Only
+    /// the other columns, such as strings, wait for the rows that pass
+    /// every condition.
     pub fn try_new(
         table: &Arc<ParquetTable>,
         projection: &Projection,
@@ -81,16 +90,22 @@ impl FetchingFilterPlan {
             }
             columns_of_conditions.push(columns);
         }
-        let column_groups = Self::group_columns_by_read(table, projection, columns_of_conditions);
-
-        // The read order: the columns of each group, then the columns no
-        // condition reads.
+        let mut column_groups =
+            Self::group_columns_by_read(table, projection, columns_of_conditions);
         let output_column_count = projection.column_indices.len();
+        let columns_of_groups = column_groups.concat();
+        let (integer_or_time_columns, other_columns): (Vec<usize>, Vec<usize>) = (0
+            ..output_column_count)
+            .filter(|column| !columns_of_groups.contains(column))
+            .partition(|&column| Self::are_integer_or_time_columns(table, projection, &[column]));
+        let last_group = column_groups.last_mut();
+        let last_group = last_group.expect("a condition reads a column, so there is a group");
+        last_group.extend(integer_or_time_columns);
+
+        // The read order: the columns of each group, then the other
+        // columns no condition reads.
         let mut read_order = column_groups.concat();
-        let columns_without_conditions: Vec<usize> = (0..output_column_count)
-            .filter(|column| !read_order.contains(column))
-            .collect();
-        read_order.extend(columns_without_conditions);
+        read_order.extend(other_columns);
         let mut read_order_of_output_columns = vec![0; output_column_count];
         for (read_order_index, &output_column) in read_order.iter().enumerate() {
             read_order_of_output_columns[output_column] = read_order_index;
@@ -114,7 +129,7 @@ impl FetchingFilterPlan {
             plan.add_condition(condition.clone()).ok()?;
         }
         let reads_everything_at_once =
-            plan.condition_groups.len() == 1 && column_groups[0].len() == output_column_count;
+            column_groups.len() == 1 && column_groups[0].len() == output_column_count;
         (!reads_everything_at_once).then_some(plan)
     }
 
@@ -146,7 +161,7 @@ impl FetchingFilterPlan {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         let mut cheap_columns = Vec::new();
         for columns in columns_of_conditions {
-            if Self::are_cheap_to_compare(table, projection, &columns) {
+            if Self::are_integer_or_time_columns(table, projection, &columns) {
                 cheap_columns.extend(columns);
             } else {
                 groups.push(columns);
@@ -183,7 +198,7 @@ impl FetchingFilterPlan {
     /// Returns whether every column in `columns` is a whole integer, date
     /// or time column. A value extracted from a variant column does not
     /// count. `columns` are indices in `projection`.
-    fn are_cheap_to_compare(
+    fn are_integer_or_time_columns(
         table: &ParquetTable,
         projection: &Projection,
         columns: &[usize],
