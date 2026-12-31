@@ -342,6 +342,232 @@ fn a_scan_distinguishes_empty_and_missing_shredded_objects() {
     assert_eq!(actual, expected);
 }
 
+/// Writes `documents` into one file of `rows_per_group`-row groups and scans
+/// the bare `user` extract, returning each row as JSON (`None` for SQL NULL),
+/// sorted so the result does not depend on the order row groups arrive in.
+fn scan_user_extract(documents: &[&str], rows_per_group: usize) -> Vec<Option<String>> {
+    let files = write(vec![JsonItem(rows(documents))], rows_per_group);
+    scan_user_extract_from_file(&files[0])
+}
+
+/// Scans the bare `user` extract of the Parquet `file`, returning each row as
+/// JSON (`None` for SQL NULL), sorted.
+fn scan_user_extract_from_file(file: &[u8]) -> Vec<Option<String>> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("objects.parquet");
+    std::fs::write(&path, file).unwrap();
+    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
+    let table = crate::ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
+    let projection = dispatch::Projection::columns_with_extracts(
+        vec![0],
+        vec![Some(dispatch::VariantExtract {
+            path: vec!["user".to_string()],
+            as_type: None,
+        })],
+    );
+    let batches = crate::table_input(dispatch.dispatcher(), &Arc::new(table), projection, false)
+        .collect()
+        .unwrap();
+    dispatch.exit();
+
+    let mut users = Vec::new();
+    for batch in &batches {
+        let extracted = VariantArray::try_new(batch.column(0).as_ref()).unwrap();
+        let extracted = unshred_variant(&extracted).unwrap();
+        users.extend((0..extracted.len()).map(|row| {
+            extracted
+                .is_valid(row)
+                .then(|| extracted.value(row).to_json_string().unwrap())
+        }));
+    }
+    users.sort();
+    users
+}
+
+#[test]
+fn an_extract_distinguishes_empty_and_missing_shredded_objects() {
+    let documents = [r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"];
+
+    let users = scan_user_extract(&documents, documents.len());
+
+    let expected = [None, Some(r#"{"id":1}"#), Some("{}")].map(|user| user.map(str::to_string));
+    assert_eq!(users, expected);
+}
+
+/// A row group holding only empty objects has nothing but nulls in every leaf
+/// under the path, and the objects are still there.
+#[test]
+fn an_extract_reads_empty_shredded_objects_from_a_row_group_of_their_own() {
+    let documents = [r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"];
+
+    let users = scan_user_extract(&documents, 1);
+
+    let expected = [None, Some(r#"{"id":1}"#), Some("{}")].map(|user| user.map(str::to_string));
+    assert_eq!(users, expected);
+}
+
+#[test]
+fn an_extract_keeps_empty_objects_nested_in_a_shredded_object() {
+    let documents = [
+        r#"{"user":{"address":{"city":"Oslo"}}}"#,
+        r#"{"user":{"address":{}}}"#,
+        r#"{"user":{}}"#,
+    ];
+
+    let users = scan_user_extract(&documents, documents.len());
+
+    let expected = [r#"{"address":{"city":"Oslo"}}"#, r#"{"address":{}}"#, "{}"]
+        .map(|user| Some(user.to_string()));
+    assert_eq!(users, expected);
+}
+
+/// A nested object's leaves sit one level too deep to say whether the object
+/// around them exists.
+#[test]
+fn an_extract_keeps_an_empty_object_whose_first_field_is_an_object() {
+    let documents = [
+        r#"{"user":{"address":{"city":"Oslo"},"id":1}}"#,
+        r#"{"user":{}}"#,
+        "{}",
+    ];
+
+    let users = scan_user_extract(&documents, documents.len());
+
+    let expected = [
+        None,
+        Some(r#"{"address":{"city":"Oslo"},"id":1}"#),
+        Some("{}"),
+    ]
+    .map(|user| user.map(str::to_string));
+    assert_eq!(users, expected);
+}
+
+/// Writes `variants` into a file whose only typed leaf is `leaf_type` at
+/// `path`, a layout this crate's own writer does not produce for that type.
+fn write_file_shredding_path(variants: &VariantArray, path: &str, leaf_type: &DataType) -> Vec<u8> {
+    let shredding = ShreddedSchemaBuilder::new()
+        .with_path(path, leaf_type)
+        .unwrap()
+        .build();
+    let variants = shred_variant(variants, &shredding).unwrap();
+    let schema = Arc::new(Schema::new(vec![variants.field(COLUMN)]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(variants.into_inner())]);
+    let mut writer = parquet::arrow::ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+    writer.write(&batch.unwrap()).unwrap();
+    writer.into_inner().unwrap()
+}
+
+/// A file can type a field as a decimal, and that leaf then says which rows
+/// hold the object around it.
+#[test]
+fn an_extract_keeps_an_empty_object_beside_a_decimal_leaf() {
+    let documents = [r#"{"user":{"price":3}}"#, r#"{"user":{}}"#, "{}"];
+    let json: ArrayRef = Arc::new(StringArray::from(documents.to_vec()));
+    let variants = json_to_variant(&json).unwrap();
+    let file = write_file_shredding_path(&variants, "user.price", &DataType::Decimal128(10, 2));
+
+    let users = scan_user_extract_from_file(&file);
+
+    let expected = [None, Some(r#"{"price":3}"#), Some("{}")].map(|user| user.map(str::to_string));
+    assert_eq!(users, expected);
+}
+
+#[test]
+fn an_extract_keeps_an_empty_object_beside_a_timestamp_leaf() {
+    use arrow_array::{StructArray, TimestampMicrosecondArray};
+    let seen = TimestampMicrosecondArray::from(vec![Some(1_700_000_000_000_000), None, None])
+        .with_timezone("UTC");
+    let seen_type = seen.data_type().clone();
+    let user = StructArray::new(
+        vec![Field::new("seen", seen_type.clone(), true)].into(),
+        vec![Arc::new(seen)],
+        Some(arrow_buffer::NullBuffer::from(vec![true, true, false])),
+    );
+    let user_field = Field::new("user", user.data_type().clone(), true);
+    let documents = StructArray::new(vec![user_field].into(), vec![Arc::new(user)], None);
+    let variants = parquet_variant_compute::cast_to_variant(&documents).unwrap();
+    let file = write_file_shredding_path(&variants, "user.seen", &seen_type);
+
+    let users = scan_user_extract_from_file(&file);
+
+    let expected = [
+        None,
+        Some(r#"{"seen":"2023-11-14T22:13:20+00:00"}"#),
+        Some("{}"),
+    ]
+    .map(|user| user.map(str::to_string));
+    assert_eq!(users, expected);
+}
+
+/// Writes `documents` into one file of `rows_per_group`-row groups and names
+/// the file leaves a scan fetches from `row_group` to extract `user`.
+fn list_leaves_fetched_for_user_extract(
+    documents: &[&str],
+    rows_per_group: usize,
+    row_group: usize,
+) -> Vec<String> {
+    let files = write(vec![JsonItem(rows(documents))], rows_per_group);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("objects.parquet");
+    std::fs::write(&path, &files[0]).unwrap();
+    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
+    let table = crate::ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
+    dispatch.exit();
+    let projection = dispatch::Projection::columns_with_extracts(
+        vec![0],
+        vec![Some(dispatch::VariantExtract {
+            path: vec!["user".to_string()],
+            as_type: None,
+        })],
+    );
+    let metadata = crate::QueryRowGroupMetadata::new(
+        &table,
+        row_group,
+        crate::RowSelection::All,
+        Arc::new(projection),
+    );
+    let names = leaf_paths(&files[0]);
+    metadata
+        .projected_leaves()
+        .into_iter()
+        .map(|leaf| names[leaf].clone())
+        .collect()
+}
+
+/// A typed leaf fetched for its values already says which rows hold the
+/// object, so no all-null leaf is fetched beside it.
+#[test]
+fn an_object_extract_fetches_no_all_null_leaf_beside_a_typed_leaf_with_values() {
+    let documents = [r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"];
+
+    let leaves = list_leaves_fetched_for_user_extract(&documents, documents.len(), 0);
+
+    assert_eq!(
+        leaves,
+        [
+            "attrs.metadata",
+            "attrs.typed_value.user.typed_value.id.typed_value",
+        ]
+    );
+}
+
+/// In a row group where no field of the object has a value, one all-null leaf
+/// is all that says which rows hold the object.
+#[test]
+fn an_object_extract_fetches_one_all_null_leaf_when_no_field_has_a_value() {
+    let documents = [r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"];
+
+    let leaves = list_leaves_fetched_for_user_extract(&documents, 1, 1);
+
+    assert_eq!(
+        leaves,
+        [
+            "attrs.metadata",
+            "attrs.typed_value.user.typed_value.id.value",
+        ]
+    );
+}
+
 /// Shredding never loses a document: the rows read back are the rows written,
 /// both the shredded fields and the ones left in the binary fallback.
 #[test]

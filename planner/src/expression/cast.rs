@@ -16,8 +16,11 @@ use crate::types::{Type, UTC_TIMEZONE, physical_arrow_type};
 use arrow_array::builder::StringViewBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::TimestampMicrosecondType;
-use arrow_array::{Array, ArrayRef, RecordBatch, Scalar, StringViewArray, StructArray};
-use arrow_schema::{ArrowError, DataType, TimeUnit};
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, Scalar, StringViewArray, StructArray, new_null_array,
+};
+use arrow_buffer::NullBuffer;
+use arrow_schema::{ArrowError, DataType, Field, Fields, TimeUnit};
 use parquet_variant::{Variant, VariantPath};
 use parquet_variant_compute::{
     GetOptions, VariantArray, json_to_variant, unshred_variant, variant_get,
@@ -194,18 +197,38 @@ pub fn cast_variant_array(input: &ArrayRef, target: &DataType) -> Result<ArrayRe
 /// renders JSON null as the string `null` and keeps only an absent value as
 /// SQL NULL, so it cannot use that read, which maps both to SQL NULL; it
 /// extracts the path first and renders the result.
+///
+/// A sub-variant is always returned as a variant column. When the input shreds
+/// every field it holds and `path` names another one, `variant_get` proves the
+/// path absent from the layout alone and answers with an untyped null array,
+/// which becomes an all-NULL variant over the input's metadata.
 pub fn extract_variant_path(
     input: &ArrayRef,
     path: VariantPath<'_>,
     target: Option<&DataType>,
 ) -> Result<ArrayRef, ArrowError> {
-    let Some(target) = target else {
-        return variant_get(input, GetOptions::new_with_path(path));
-    };
-    if target.is_string() {
-        let extracted = variant_get(input, GetOptions::new_with_path(path))?;
-        return variant_to_text_array(&extracted, target);
+    if target.is_none_or(DataType::is_string) {
+        let mut extracted = variant_get(input, GetOptions::new_with_path(path))?;
+        if extracted.data_type() == &DataType::Null {
+            let metadata = VariantArray::try_new(input)?.metadata_field().clone();
+            extracted = Arc::new(StructArray::new(
+                Fields::from(vec![
+                    Field::new("metadata", DataType::BinaryView, false),
+                    Field::new("value", DataType::BinaryView, true),
+                ]),
+                vec![
+                    Arc::new(metadata),
+                    new_null_array(&DataType::BinaryView, input.len()),
+                ],
+                Some(NullBuffer::new_null(input.len())),
+            ));
+        }
+        return match target {
+            Some(target) => variant_to_text_array(&extracted, target),
+            None => Ok(extracted),
+        };
     }
+    let target = target.expect("a bare extraction returned above");
 
     let target_field = Arc::new(arrow_schema::Field::new("item", target.clone(), true));
     variant_get(
