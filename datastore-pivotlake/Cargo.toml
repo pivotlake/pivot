@@ -81,7 +81,7 @@ core_affinity = { workspace = true }
 tracing-subscriber = { workspace = true }
 criterion = { workspace = true }
 # What the process's allocator counts as allocated, which the compaction
-# rounds bench reads: the allocator counts nothing unless `stats` is on.
+# benches read: the allocator counts nothing unless `stats` is on.
 tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }
 
 # The write pipeline end to end (rows in, files out), driven from our own `main`
@@ -95,4 +95,10 @@ harness = false
 # (`benches/compaction_rounds.rs`), over a table it builds itself.
 [[bench]]
 name = "compaction_rounds"
+harness = false
+
+# What one compaction of many overlapping files costs in time and peak memory
+# (`benches/merge_files.rs`), over files it writes itself.
+[[bench]]
+name = "merge_files"
 harness = false
