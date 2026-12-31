@@ -167,6 +167,29 @@ fn a_row_must_pass_the_conditions_of_every_read() {
 }
 
 #[test]
+fn a_row_must_pass_every_condition_on_the_same_column() {
+    let dispatch = dispatch(4);
+    let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
+    let name_5: ArrayRef = Arc::new(StringViewArray::from(vec!["name-5"]));
+    let name_7: ArrayRef = Arc::new(StringViewArray::from(vec!["name-7"]));
+
+    let rows = scan_ids_and_names(
+        &dispatch,
+        &table,
+        &[
+            compare_column(1, Type::Utf8, CompareType::Greater, name_5),
+            compare_column(1, Type::Utf8, CompareType::Less, name_7),
+        ],
+    );
+
+    let names = (0..ROWS).map(|id| (id, format!("name-{id}")));
+    let expected: Vec<(i64, String)> = names
+        .filter(|(_, name)| name.as_str() > "name-5" && name.as_str() < "name-7")
+        .collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
 fn a_scan_of_pages_an_earlier_scan_left_in_memory_emits_the_same_rows() {
     let dispatch = dispatch(4);
     let (_dir, table) = table_of_ids_names_and_buckets(&dispatch, ROWS, ROWS_PER_ROW_GROUP);
