@@ -238,7 +238,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::reading::range_cutter::RangeCutter;
     use crate::reading::record_batch_metadata::row_index;
-    use crate::test_utils::hold_deleted_rows;
+    use crate::test_utils::read_all_but_deleted;
     use crate::thrift::general::Encoding;
     use crate::thrift::headers::PageHeader;
     use crate::types::filter_mask::FilterMask;
@@ -747,13 +747,6 @@ pub(crate) mod tests {
 
         let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
         assert_eq!(rows, vec![10, 20, 30, 40, 50]);
-    }
-
-    /// The metadata for reading every column and row of the one row group
-    /// of `table`, holding its `deleted` rows as those deleted from its file.
-    fn read_all_but_deleted(table: &ParquetTable, deleted: &[u32]) -> QueryRowGroupMetadata {
-        let row_group = crate::test_utils::first_row_group_metadata(table, RowSelection::All);
-        hold_deleted_rows(row_group, deleted)
     }
 
     #[test]

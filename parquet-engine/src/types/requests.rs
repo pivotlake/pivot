@@ -66,10 +66,6 @@ pub enum CachedColumnChunk {
 impl RowGroupRequest {
     /// Reuse resident decompressed pages and ask dispatch for the remaining bytes.
     pub fn from(metadata_handle: QueryRowGroupMetadata) -> Self {
-        assert!(
-            !metadata_handle.awaits_deleted_rows(),
-            "a row group is read once the positions deleted from its file are"
-        );
         let open_file = metadata_handle.get_metadata().open_file.clone();
         let columns = metadata_handle.columns();
         // The projection names top-level columns; fetch each one's run of leaf

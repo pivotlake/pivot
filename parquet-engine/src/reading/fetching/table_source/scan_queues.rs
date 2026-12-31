@@ -132,23 +132,48 @@ pub(super) struct ScanQueues {
 }
 
 impl ScanQueues {
-    /// The metadata the row group at `row_group_index` of the table is read
-    /// through. A row group whose live rows are counted emits that many with
-    /// none of its file's deleted positions read.
+    /// The metadata the row group at `row_group_index` of the table, which
+    /// waits for no deleted position, is read through. A row group of a
+    /// file with deletes is one whose live rows are counted: it emits that
+    /// many with none of its file's deleted positions read.
     fn build_claimed_row_group(&self, row_group_index: usize) -> QueryRowGroupMetadata {
-        let row_group = QueryRowGroupMetadata::new(
-            &self.table,
-            row_group_index,
-            RowSelection::All,
-            self.projection.clone(),
-        );
+        let projection = self.projection.clone();
         let counted_live_rows = self.counted_live_rows.get(row_group_index);
         match counted_live_rows.copied().flatten() {
-            Some(live_rows) if row_group.awaits_deleted_rows() => {
-                row_group.with_counted_live_rows(live_rows as u64)
+            Some(live_rows) if self.table.row_groups[row_group_index].deletes.is_some() => {
+                QueryRowGroupMetadata::with_counted_live_rows(
+                    &self.table,
+                    row_group_index,
+                    projection,
+                    live_rows as u64,
+                )
             }
-            _ => row_group,
+            _ => QueryRowGroupMetadata::new(
+                &self.table,
+                row_group_index,
+                RowSelection::All,
+                projection,
+            ),
         }
+    }
+
+    /// The bytes a read fetches of the row groups of
+    /// `data_file_awaiting_deletes` the decompressed cache holds no page
+    /// of: those are asked for as soon as the data file's deleted positions
+    /// are at hand.
+    fn compute_uncached_row_group_bytes(
+        &self,
+        data_file_awaiting_deletes: &DataFileAwaitingDeletes,
+    ) -> usize {
+        data_file_awaiting_deletes
+            .row_group_indices
+            .iter()
+            .map(|&row_group_index| &self.table.row_groups[row_group_index])
+            .filter(|row_group| row_group.live_decompressed_pages.load(Ordering::Relaxed) == 0)
+            .map(|row_group| {
+                row_group.compute_projected_bytes(&self.projection, &RowSelection::All)
+            })
+            .sum()
     }
 
     /// The deleted rows of `data_file_awaiting_deletes`, claimed from what is
@@ -184,8 +209,9 @@ impl ScanQueues {
     }
 
     /// Queue the row groups of `data_file_awaiting_deletes` now that
-    /// `deleted_rows`, every position deleted from it, is at hand: each
-    /// holds the positions from here on when one falls in it, and goes to
+    /// `deleted_rows`, every position deleted from it, is at hand: the
+    /// metadata each is read through is built with them, so it holds the
+    /// positions from here on when one falls in it, and goes to
     /// its node's `row_groups_with_pinned_deletes` of what is expected to be
     /// in memory when the decompressed cache holds pages of it, of the
     /// expected reads otherwise. One worker is woken near each node that is
@@ -200,12 +226,18 @@ impl ScanQueues {
         deleted_rows: &Arc<DeletionBitmap>,
     ) {
         // The row groups leave the data file, so its drop counts none.
-        let row_groups = std::mem::take(&mut data_file_awaiting_deletes.row_groups);
-        let row_group_count = row_groups.len();
+        let row_group_indices = std::mem::take(&mut data_file_awaiting_deletes.row_group_indices);
+        let row_group_count = row_group_indices.len();
         let node_count = self.expected_reads.count_nodes();
         let mut nodes_to_notify = vec![false; node_count];
-        for mut row_group in row_groups {
-            row_group.set_deleted_rows(deleted_rows);
+        for row_group_index in row_group_indices {
+            let row_group = QueryRowGroupMetadata::with_deleted_rows(
+                &self.table,
+                row_group_index,
+                RowSelection::All,
+                self.projection.clone(),
+                deleted_rows,
+            );
             let metadata = row_group.get_metadata();
             let node = affinity_node(metadata, node_count);
             let source = if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {
@@ -351,12 +383,12 @@ impl ScanQueues {
         None
     }
 
-    /// Claim `next`, taken off a planned queue, for a worker of `node`, with
-    /// the metadata its row groups are read through built: `None` (and the
-    /// ticket released) when the row-group filter [prunes](Self::prune) the
-    /// row group, or every row group of the data file. A row group is
-    /// [admitted](Self::admit_claim); a data file keeps the ticket's slot of
-    /// the allowance until its row groups are queued.
+    /// Claim `next`, taken off a planned queue, for a worker of `node`:
+    /// `None` (and the ticket released) when the row-group filter
+    /// [prunes](Self::prune) the row group, or every row group of the data
+    /// file. A row group is [admitted](Self::admit_claim) with the metadata
+    /// it is read through built; a data file keeps the ticket's slot of the
+    /// allowance until its row groups are queued.
     fn admit_planned_unless_pruned(
         &self,
         next: PlannedItem,
@@ -375,13 +407,12 @@ impl ScanQueues {
             }
             PlannedItem::DataFileAwaitingDeletes(file_index) => {
                 let row_group_indices = self.prune_claimed_file(file_index, custom_stat_sender)?;
-                let row_groups = row_group_indices
-                    .into_iter()
-                    .map(|row_group_index| self.build_claimed_row_group(row_group_index))
-                    .collect();
+                let first_row_group = &self.table.row_groups[row_group_indices[0]];
                 let data_file_awaiting_deletes = DataFileAwaitingDeletes {
                     deletes: self.planned_data_files[file_index].deletes.clone(),
-                    row_groups,
+                    open_file: first_row_group.open_file.clone(),
+                    file_row_count: first_row_group.file_row_count,
+                    row_group_indices,
                     reservation: ticket.hold_for_file(),
                     read_ahead_charge: None,
                     file_index,
@@ -606,6 +637,18 @@ impl ScanDeleteQueues {
         let queues = self.queues.get();
         let queues = queues.expect("a file is claimed from the queues once they are filled");
         queues.find_cached_deleted_rows(data_file_awaiting_deletes)
+    }
+
+    /// The bytes a read fetches of the row groups of
+    /// `data_file_awaiting_deletes` the decompressed cache holds no page of
+    /// (see [`ScanQueues::compute_uncached_row_group_bytes`]).
+    pub(crate) fn compute_uncached_row_group_bytes(
+        &self,
+        data_file_awaiting_deletes: &DataFileAwaitingDeletes,
+    ) -> usize {
+        let queues = self.queues.get();
+        let queues = queues.expect("a file is claimed from the queues once they are filled");
+        queues.compute_uncached_row_group_bytes(data_file_awaiting_deletes)
     }
 
     /// Queue `data_file_awaiting_deletes`, claimed from what is expected to

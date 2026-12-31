@@ -171,17 +171,20 @@ pub(crate) mod test_utils {
         read_bitmap_bytes(bytes)
     }
 
-    /// `row_group` holding `deleted`, rows by their position in it, as the
-    /// rows deleted from its file: a row group as a scan hands it on once
-    /// it has the file's deleted rows.
-    pub fn hold_deleted_rows(
-        mut row_group: QueryRowGroupMetadata,
-        deleted: &[u32],
-    ) -> QueryRowGroupMetadata {
-        let file_row_offset = row_group.get_metadata().file_row_offset;
+    /// The metadata for reading every column and row of the first row group
+    /// of `table` with `deleted`, rows by their position in it, as the rows
+    /// deleted from its file: a row group as a scan hands it on once it has
+    /// the file's deleted rows.
+    pub fn read_all_but_deleted(table: &ParquetTable, deleted: &[u32]) -> QueryRowGroupMetadata {
+        let file_row_offset = table.row_groups[0].file_row_offset;
         let positions = deleted.iter().map(|row| file_row_offset + *row as u64);
-        row_group.set_deleted_rows(&Arc::new(read_bitmap_of(&positions.collect())));
-        row_group
+        QueryRowGroupMetadata::with_deleted_rows(
+            table,
+            0,
+            RowSelection::All,
+            Arc::new(dispatch::Projection::all_from_schema(table.schema())),
+            &Arc::new(read_bitmap_of(&positions.collect())),
+        )
     }
 
     /// The deletes of a file whose deleted positions are stored in a blob

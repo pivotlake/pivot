@@ -28,7 +28,8 @@ pub(super) struct PlannedDataFile {
 /// A data file whose deleted positions are still to be read, with
 /// the row groups of it the scan's filter did not prune, which wait for a
 /// read of them. Whoever takes it off a queue reads the positions for those
-/// row groups.
+/// row groups, and the metadata each is read through is built once the
+/// positions are read.
 ///
 /// One dropped with its row groups, as an operator that gave up its work
 /// drops what it claims, counts them off the scan's: nothing reads their
@@ -36,9 +37,14 @@ pub(super) struct PlannedDataFile {
 /// a Top-N scan's allowance goes back with it.
 pub struct DataFileAwaitingDeletes {
     pub(super) deletes: Arc<DataFileDeletes>,
-    /// The row groups, in the order the scan claims them, until they are
-    /// queued with the data file's deleted rows.
-    pub(super) row_groups: Vec<QueryRowGroupMetadata>,
+    /// The data file, as the caches identify it.
+    pub(super) open_file: OpenFile,
+    /// How many rows the data file stores, deleted ones included.
+    pub(super) file_row_count: u64,
+    /// The indices in the table of the row groups, in the order the scan
+    /// claims them, until they are queued with the data file's deleted
+    /// rows: the metadata each is read through is built with those.
+    pub(super) row_group_indices: Vec<usize>,
     /// The data file's place in a Top-N scan's allowance of outstanding
     /// claims, held until its row groups are queued with its deleted rows.
     pub(super) reservation: Option<SpeculationReservation>,
@@ -59,22 +65,14 @@ impl DataFileAwaitingDeletes {
         &self.deletes
     }
 
-    pub fn row_groups(&self) -> &[QueryRowGroupMetadata] {
-        &self.row_groups
-    }
-
     /// The data file, as the caches identify it.
     pub fn open_file(&self) -> &OpenFile {
-        let row_group = self.row_groups.first();
-        let row_group = row_group.expect("a file is claimed with a row group left to read");
-        &row_group.get_metadata().open_file
+        &self.open_file
     }
 
     /// How many rows the data file stores, deleted ones included.
     pub fn get_file_row_count(&self) -> u64 {
-        let row_group = self.row_groups.first();
-        let row_group = row_group.expect("a file is claimed with a row group left to read");
-        row_group.get_metadata().file_row_count
+        self.file_row_count
     }
 
     /// Hold `read_ahead_charge`, what the data file counts against the
@@ -91,18 +89,20 @@ impl DataFileAwaitingDeletes {
 
 impl Drop for DataFileAwaitingDeletes {
     fn drop(&mut self) {
-        let row_group_count = self.row_groups.len();
+        let row_group_count = self.row_group_indices.len();
         self.row_groups_left.note_claimed(row_group_count);
         self.row_groups_left.note_deletes_settled(row_group_count);
     }
 }
 
 /// What a fetcher takes, off its input channel or off what is expected to
-/// need a read, with the metadata its row groups are read through.
+/// need a read.
 pub enum FetcherInput {
-    /// A row group whose projected column chunks are fetched.
+    /// A row group whose projected column chunks are fetched, as the
+    /// metadata it is read through.
     RowGroup(QueryRowGroupMetadata),
-    /// A data file whose deleted positions its row groups wait for.
+    /// A data file whose deleted positions its row groups wait for: the
+    /// metadata they are read through is built once the positions are read.
     DataFileAwaitingDeletes(DataFileAwaitingDeletes),
 }
 

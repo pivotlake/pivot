@@ -13,7 +13,6 @@ use crate::reading::fetching::table_source::scan_queues::{
     ScanDeleteQueues, ScanDeleteQueuesFactory,
 };
 use crate::types::deletes::{DataFileDeletes, DeleteFile, DeletedPositionsBlob};
-use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::Sender;
 use dispatch::SharedWorkQueueSender;
 use dispatch::WorkStatus;
@@ -21,7 +20,6 @@ use dispatch::io::{OpenFile, OperatorIO, ReadMedium, ReadRequestId, ReadResponse
 use dispatch::memory::memory_ctx;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 /// A read of deleted positions on its way.
 enum InFlightPositionsRead {
@@ -129,17 +127,9 @@ impl DeleteReadState {
         // The row groups the decompressed cache holds no page of are asked
         // for as soon as the positions are at hand, so their bytes count
         // from here.
-        let row_groups_to_read =
-            data_file_awaiting_deletes
-                .row_groups()
-                .iter()
-                .filter(|row_group| {
-                    let cached_pages = &row_group.get_metadata().live_decompressed_pages;
-                    cached_pages.load(Ordering::Relaxed) == 0
-                });
-        let row_group_bytes: usize = row_groups_to_read
-            .map(QueryRowGroupMetadata::compute_projected_bytes)
-            .sum();
+        let row_group_bytes = self
+            .delete_queues
+            .compute_uncached_row_group_bytes(&data_file_awaiting_deletes);
         let data_file_deletes = data_file_awaiting_deletes.deletes().clone();
         match data_file_deletes.as_ref() {
             // A blob is its data file's one object, so the cache of deleted

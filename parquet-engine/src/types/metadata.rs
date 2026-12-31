@@ -288,6 +288,40 @@ impl RowGroupMetadata {
         self.file_row_offset..self.file_row_offset + self.num_rows as u64
     }
 
+    /// Distinct file leaf indices in the order a read of `projection`
+    /// fetches them.
+    pub fn list_projected_leaves(&self, projection: &Projection) -> Vec<usize> {
+        let reads = resolve_output_reads(self.schema.fields(), self, projection);
+        plan_leaves(&reads).file_leaves
+    }
+
+    /// With an offset index a contiguous `selection` only needs the pages
+    /// of `leaf` it overlaps. Otherwise read the full chunk and filter in
+    /// the indexer.
+    pub fn select_pages(&self, leaf: usize, selection: &RowSelection) -> Option<LeafPages> {
+        match selection {
+            RowSelection::Range(rows) => LeafPages::for_rows(self, leaf, rows),
+            _ => None,
+        }
+    }
+
+    /// The compressed bytes of the chunks a read of `selection` of
+    /// `projection` fetches. A nested column counts every leaf chunk under
+    /// it, and a pushed extract counts the leaves it reads.
+    pub fn compute_projected_bytes(
+        &self,
+        projection: &Projection,
+        selection: &RowSelection,
+    ) -> usize {
+        self.list_projected_leaves(projection)
+            .iter()
+            .map(|&leaf| match self.select_pages(leaf, selection) {
+                Some(pages) => pages.file_ranges().map(|range| range.len).sum(),
+                None => self.columns[leaf].total_compressed_size as usize,
+            })
+            .sum()
+    }
+
     /// This row group's statistics for the top-level column `column`, if the
     /// file recorded any for it. Chunks are per leaf, so the column is resolved
     /// to its first leaf. Callers that need a nested field's statistics resolve
@@ -369,13 +403,10 @@ struct ReadRequest {
 enum DeletedRowsState {
     /// None of the rows read is deleted.
     NoneDeleted,
-    /// The file's deleted positions are still to be read.
-    Unread,
     /// The file's deleted positions, all read.
     Read(Arc<DeletionBitmap>),
-    /// The file's deleted positions are still to be read and stay so: how
-    /// many of the row group's rows count as live is known, and which rows
-    /// they are is not.
+    /// The file's deleted positions are not read: how many of the row
+    /// group's rows count as live is known, and which rows they are is not.
     Counted { live_rows: u64 },
 }
 
@@ -406,24 +437,88 @@ pub struct QueryRowGroupMetadata {
 }
 
 impl QueryRowGroupMetadata {
-    /// Read the projected columns and selected rows of row group `index`.
-    /// A read of every row or of a range of rows of a file with deletes
-    /// [awaits its deleted positions](Self::awaits_deleted_rows). A
-    /// selection of row indices is of rows that already passed a read of
-    /// every row, so none of them is deleted.
+    /// Read the projected columns and selected rows of row group `index`,
+    /// none of which is deleted: a row group of a file with no deletes, or
+    /// a selection of row indices, which is of rows that already passed a
+    /// read of every row. A read of every row or of a range of rows of a
+    /// file with deletes is built
+    /// [with the file's deleted rows](Self::with_deleted_rows) or
+    /// [with a count of its live rows](Self::with_counted_live_rows).
     pub fn new(
         table: &ParquetTable,
         index: usize,
         selection: RowSelection,
         projection: Arc<Projection>,
     ) -> Self {
-        let row_group_metadata = table.row_groups[index].clone();
-        let deleted_rows = match (&row_group_metadata.deletes, &selection) {
-            (None, _) | (_, RowSelection::Indices(_)) => DeletedRowsState::NoneDeleted,
-            (Some(_), RowSelection::All | RowSelection::Range(_)) => DeletedRowsState::Unread,
+        assert!(
+            table.row_groups[index].deletes.is_none()
+                || matches!(selection, RowSelection::Indices(_)),
+            "a read of every row or of a range of rows of a file with deletes is built with \
+             the file's deleted rows or a count of its live rows"
+        );
+        Self::build(
+            table,
+            index,
+            selection,
+            projection,
+            DeletedRowsState::NoneDeleted,
+        )
+    }
+
+    /// Read the projected columns and selected rows of row group `index`
+    /// with `file_deleted_rows`, every position deleted from its file, kept
+    /// for as long as the row group is read. A row group none of them falls
+    /// in keeps nothing.
+    pub fn with_deleted_rows(
+        table: &ParquetTable,
+        index: usize,
+        selection: RowSelection,
+        projection: Arc<Projection>,
+        file_deleted_rows: &Arc<DeletionBitmap>,
+    ) -> Self {
+        let positions = table.row_groups[index].file_positions();
+        let deleted_rows = if file_deleted_rows.any_deleted_in(positions) {
+            DeletedRowsState::Read(file_deleted_rows.clone())
+        } else {
+            DeletedRowsState::NoneDeleted
         };
+        Self::build(table, index, selection, projection, deleted_rows)
+    }
+
+    /// Read every row of row group `index`, of a file with deletes, as one
+    /// that emits `live_rows` rows with none of the file's deleted positions
+    /// read: for a scan that emits no column and is not asked which rows it
+    /// emits.
+    pub fn with_counted_live_rows(
+        table: &ParquetTable,
+        index: usize,
+        projection: Arc<Projection>,
+        live_rows: u64,
+    ) -> Self {
+        assert!(
+            table.row_groups[index].deletes.is_some(),
+            "a row group's live rows are counted in place of reading its file's deleted positions"
+        );
+        Self::build(
+            table,
+            index,
+            RowSelection::All,
+            projection,
+            DeletedRowsState::Counted { live_rows },
+        )
+    }
+
+    /// The read of the projected columns and selected rows of row group
+    /// `index` that knows `deleted_rows` of the rows deleted from its file.
+    fn build(
+        table: &ParquetTable,
+        index: usize,
+        selection: RowSelection,
+        projection: Arc<Projection>,
+        deleted_rows: DeletedRowsState,
+    ) -> Self {
         Self {
-            row_group_metadata,
+            row_group_metadata: table.row_groups[index].clone(),
             selection,
             projection,
             deleted_rows,
@@ -448,44 +543,11 @@ impl QueryRowGroupMetadata {
         self.request.closed.store(true, Ordering::Relaxed);
     }
 
-    /// Whether the positions deleted from this row group's file are still to
-    /// be read before its rows are.
-    pub fn awaits_deleted_rows(&self) -> bool {
-        matches!(self.deleted_rows, DeletedRowsState::Unread)
-    }
-
-    /// This row group, which awaits its file's deleted positions, as one
-    /// that emits `live_rows` rows with none of those positions read: for a
-    /// scan that emits no column and is not asked which rows it emits.
-    pub fn with_counted_live_rows(mut self, live_rows: u64) -> Self {
-        assert!(
-            self.awaits_deleted_rows(),
-            "a row group's live rows are counted in place of reading its file's deleted positions"
-        );
-        self.deleted_rows = DeletedRowsState::Counted { live_rows };
-        self
-    }
-
-    /// Set `file_deleted_rows`, every position deleted from this row group's
-    /// file, as what the row group is read with, kept for as long as it is
-    /// read. A row group none of them falls in keeps nothing.
-    pub fn set_deleted_rows(&mut self, file_deleted_rows: &Arc<DeletionBitmap>) {
-        let positions = self.row_group_metadata.file_positions();
-        self.deleted_rows = if file_deleted_rows.any_deleted_in(positions) {
-            DeletedRowsState::Read(file_deleted_rows.clone())
-        } else {
-            DeletedRowsState::NoneDeleted
-        };
-    }
-
     /// The rows deleted from the file, when any may fall in this row group.
     fn get_file_deleted_rows(&self) -> Option<&DeletionBitmap> {
         match &self.deleted_rows {
             DeletedRowsState::NoneDeleted => None,
             DeletedRowsState::Read(deleted) => Some(deleted),
-            DeletedRowsState::Unread => {
-                panic!("a row group's rows are read once its file's deleted positions are")
-            }
             DeletedRowsState::Counted { .. } => {
                 panic!("which rows of a row group are deleted is not known where they are counted")
             }
@@ -579,31 +641,21 @@ impl QueryRowGroupMetadata {
 
     /// Distinct file leaf indices in the order the reader fetches them.
     pub fn projected_leaves(&self) -> Vec<usize> {
-        let fields = self.get_metadata().schema.fields();
-        let reads = resolve_output_reads(fields, self, self.projection());
-        plan_leaves(&reads).file_leaves
+        self.row_group_metadata
+            .list_projected_leaves(&self.projection)
     }
 
     /// With an offset index a contiguous selection only needs the pages
     /// it overlaps. Otherwise read the full chunk and filter in the indexer.
     pub fn selected_pages(&self, leaf: usize) -> Option<LeafPages> {
-        match self.selection() {
-            RowSelection::Range(rows) => LeafPages::for_rows(self.get_metadata(), leaf, rows),
-            _ => None,
-        }
+        self.row_group_metadata.select_pages(leaf, &self.selection)
     }
 
-    /// The compressed bytes of the chunks a read of the projection fetches.
-    /// A nested column counts every leaf chunk under it, and a pushed
-    /// extract counts the leaves it reads.
+    /// The compressed bytes of the chunks a read of the projection fetches
+    /// (see [`RowGroupMetadata::compute_projected_bytes`]).
     pub fn compute_projected_bytes(&self) -> usize {
-        self.projected_leaves()
-            .iter()
-            .map(|&leaf| match self.selected_pages(leaf) {
-                Some(pages) => pages.file_ranges().map(|range| range.len).sum(),
-                None => self.columns()[leaf].total_compressed_size as usize,
-            })
-            .sum()
+        self.row_group_metadata
+            .compute_projected_bytes(&self.projection, &self.selection)
     }
 }
 
@@ -656,6 +708,17 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "the file's deleted rows or a count of its live rows")]
+    fn a_read_of_every_row_of_a_file_with_deletes_is_not_built_without_its_deleted_rows() {
+        let table = ParquetTable::new(vec![Arc::new(RowGroupMetadata {
+            deletes: Some(crate::test_utils::build_unread_deletes()),
+            ..(*crate::test_utils::dummy_row_group()).clone()
+        })]);
+
+        crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+    }
+
+    #[test]
     fn a_row_group_starting_inside_a_word_sees_only_its_own_deleted_rows() {
         let table = ParquetTable::new(vec![Arc::new(RowGroupMetadata {
             num_rows: 6,
@@ -663,9 +726,14 @@ mod tests {
             file_row_count: 68,
             ..(*crate::test_utils::dummy_row_group()).clone()
         })]);
-        let mut row_group = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let deleted_from_file = read_bitmap_of(&[61, 63, 65, 68].into_iter().collect());
-        row_group.set_deleted_rows(&Arc::new(deleted_from_file));
+        let row_group = QueryRowGroupMetadata::with_deleted_rows(
+            &table,
+            0,
+            RowSelection::All,
+            Arc::new(Projection::all_from_schema(table.schema())),
+            &Arc::new(deleted_from_file),
+        );
 
         let deleted: Vec<u32> = row_group.deleted_rows_in(0..6).collect();
         let live = row_group.live_rows_in(0..6).unwrap();

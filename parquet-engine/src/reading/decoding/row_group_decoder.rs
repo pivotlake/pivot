@@ -68,7 +68,7 @@ impl DecodePlan {
         // and the fetcher resolved them the same way.
         let fields = row_group_metadata.get_metadata().schema.fields();
         let leaves = leaf_fields(fields);
-        let reads = resolve_output_reads(fields, row_group_metadata, projection);
+        let reads = resolve_output_reads(fields, row_group_metadata.get_metadata(), projection);
         let plan = plan_leaves(&reads);
 
         let mut column_decoders = Vec::with_capacity(projection.column_indices.len());

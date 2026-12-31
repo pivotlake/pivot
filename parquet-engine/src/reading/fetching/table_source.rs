@@ -12,8 +12,9 @@
 //!   deleted rows whole.
 //! - [`ReadInjector`] supplies the rest of the plan as expected reads.
 //!
-//! Both hand out a row group, or a data file with its row groups, with the
-//! metadata it is read through built (see [`FetcherInput`]).
+//! Both hand out a row group with the metadata it is read through, or a
+//! data file with the row groups that wait for its deleted positions (see
+//! [`FetcherInput`]).
 //!
 //! Dispatch calls `try_recv` on the in-memory injector during CPU work
 //! and `steal` when idle. The [fetcher](super::fetcher) checks the caches.
@@ -36,11 +37,11 @@
 //! delete files whose rows the cache does not keep, and hands the bytes on
 //! to [`crate::reading::deleted_positions`].
 //!
-//! Once the data file's deleted rows are at hand, the scan queues each
-//! surviving row group on its own node. It checks for cached pages again
-//! to choose the source. Both injectors prefer these row groups to planned
-//! items. A row group pins the data file's bitmap only if it contains
-//! deleted rows.
+//! Once the data file's deleted rows are at hand, the scan builds the
+//! metadata each surviving row group is read through, with them, and
+//! queues it on its own node. It checks for cached pages again to choose
+//! the source. Both injectors prefer these row groups to planned items. A
+//! row group pins the data file's bitmap only if it contains deleted rows.
 //!
 //! Row groups are assigned to nodes by a stable hash of their identity (file +
 //! index within the file), so the *same* row group lands on the *same* node
@@ -745,11 +746,7 @@ mod tests {
             .map(|next| match next {
                 FetcherInput::RowGroup(row_group) => vec![row_group.index()],
                 FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes) => {
-                    data_file_awaiting_deletes
-                        .row_groups()
-                        .iter()
-                        .map(QueryRowGroupMetadata::index)
-                        .collect()
+                    data_file_awaiting_deletes.row_group_indices.clone()
                 }
             })
             .collect()
@@ -912,24 +909,7 @@ mod tests {
         else {
             panic!("the file is all the scan has to claim");
         };
-        let row_groups: Vec<usize> = data_file_awaiting_deletes
-            .row_groups()
-            .iter()
-            .map(QueryRowGroupMetadata::index)
-            .collect();
-        assert_eq!(row_groups, vec![0, 2]);
-        assert!(
-            data_file_awaiting_deletes
-                .row_groups()
-                .iter()
-                .all(|row_group| {
-                    row_group.awaits_deleted_rows()
-                        && Arc::ptr_eq(
-                            &row_group.row_group_metadata,
-                            &table.row_groups[row_group.index()],
-                        )
-                })
-        );
+        assert_eq!(data_file_awaiting_deletes.row_group_indices, vec![0, 2]);
     }
 
     #[test]
@@ -966,9 +946,7 @@ mod tests {
             panic!("the file that awaits deletes and the counted row group are claimed apart");
         };
         assert_eq!((counted.index(), counted.live_rows()), (1, 3));
-        assert!(!counted.awaits_deleted_rows());
-        assert_eq!(data_file_awaiting_deletes.row_groups().len(), 1);
-        assert_eq!(data_file_awaiting_deletes.row_groups()[0].index(), 0);
+        assert_eq!(data_file_awaiting_deletes.row_group_indices, vec![0]);
     }
 
     /// A four-worker pool, for the scans whose workers build their handles
@@ -1071,21 +1049,21 @@ mod tests {
         let claimed_in_memory = drain_in_memory_row_groups(&in_memory, &delete_queues);
         let claimed_reads: Vec<FetcherInput> = std::iter::from_fn(|| reads.steal()).collect();
 
-        let list_row_group = |row_group: &QueryRowGroupMetadata| {
-            (row_group.index(), row_group.awaits_deleted_rows())
-        };
-        let in_memory: Vec<(usize, bool)> = claimed_in_memory.iter().map(list_row_group).collect();
-        let reads: Vec<(usize, bool)> = claimed_reads
+        let in_memory: Vec<usize> = claimed_in_memory
+            .iter()
+            .map(QueryRowGroupMetadata::index)
+            .collect();
+        let reads: Vec<usize> = claimed_reads
             .iter()
             .map(|next| match next {
-                FetcherInput::RowGroup(row_group) => list_row_group(row_group),
+                FetcherInput::RowGroup(row_group) => row_group.index(),
                 FetcherInput::DataFileAwaitingDeletes(_) => {
                     panic!("the file's deleted rows are kept")
                 }
             })
             .collect();
-        assert_eq!(in_memory, vec![(0, false), (3, false)]);
-        assert_eq!(reads, vec![(2, false), (1, false)]);
+        assert_eq!(in_memory, vec![0, 3]);
+        assert_eq!(reads, vec![2, 1]);
         assert!(!delete_queues.has_row_groups_awaiting_deletes());
     }
 
@@ -1105,7 +1083,7 @@ mod tests {
         else {
             panic!("the file's second object is still to be read");
         };
-        assert_eq!(data_file_awaiting_deletes.row_groups().len(), 2);
+        assert_eq!(data_file_awaiting_deletes.row_group_indices.len(), 2);
     }
 
     #[test]
@@ -1121,7 +1099,7 @@ mod tests {
         let claimed_before_the_read = drain_in_memory_row_groups(&in_memory, &delete_queues);
         let is_scan_drained = !delete_queues.has_row_groups_awaiting_deletes();
         let data_file_awaiting_deletes = delete_queues.take_deleted_rows_cache_miss().unwrap();
-        let row_groups_left_to_the_fetcher = data_file_awaiting_deletes.row_groups().len();
+        let row_groups_left_to_the_fetcher = data_file_awaiting_deletes.row_group_indices.len();
         delete_queues.queue_row_groups_with_pinned_deletes(
             data_file_awaiting_deletes,
             &Arc::new(build_empty_bitmap()),

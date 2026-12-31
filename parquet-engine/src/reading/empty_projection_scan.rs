@@ -211,13 +211,20 @@ pub(crate) fn empty_projection_scan(
     let row_groups = Arc::new(Injector::new());
     let no_columns = Arc::new(Projection::columns([]));
     for idx in plain_scan_order(table, &no_columns) {
-        row_groups.push(CountedRowGroup {
-            row_group: QueryRowGroupMetadata::new(
+        // A row group of a file with deletes is here with its live rows
+        // counted: none of the file's deleted positions is read.
+        let row_group = if table.row_groups[idx].deletes.is_some() {
+            QueryRowGroupMetadata::with_counted_live_rows(
                 table,
                 idx,
-                RowSelection::All,
                 no_columns.clone(),
-            ),
+                live_rows[idx] as u64,
+            )
+        } else {
+            QueryRowGroupMetadata::new(table, idx, RowSelection::All, no_columns.clone())
+        };
+        row_groups.push(CountedRowGroup {
+            row_group,
             live_rows: live_rows[idx],
         });
     }
@@ -388,7 +395,7 @@ impl Unary<RowGroupBuffer, RecordBatch> for LiveRowEmitter {
 mod tests {
     use super::*;
     use crate::reading::record_batch_metadata::{global_row_group, row_index};
-    use crate::test_utils::{dummy_row_group, first_row_group_metadata, hold_deleted_rows};
+    use crate::test_utils::{dummy_row_group, read_all_but_deleted};
     use crate::types::requests::RowGroupRequest;
     use dispatch::Dispatch;
     use dispatch::test_utils::run_unary_to_completion;
@@ -436,8 +443,7 @@ mod tests {
         add_row_group_metadata: bool,
     ) -> Vec<RecordBatch> {
         let table = table_of_row_groups(&[rows]);
-        let row_group = first_row_group_metadata(&table, RowSelection::All);
-        let row_group = hold_deleted_rows(row_group, deleted);
+        let row_group = read_all_but_deleted(&table, deleted);
         let fetched = RowGroupRequest::from(row_group).into_row_group_buffer(None, None);
         let emitter = LiveRowEmitter {
             add_row_group_metadata,
