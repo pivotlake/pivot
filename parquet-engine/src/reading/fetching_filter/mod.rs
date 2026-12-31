@@ -8,10 +8,8 @@
 //!
 //! 1. The first read decodes the columns of the cheapest conditions, for
 //!    every row.
-//! 2. A [`ConditionFilter`](condition_filter::ConditionFilter) checks
-//!    those conditions on each decoded batch, and the
-//!    [`FetchingFilter`](operator::FetchingFilter) keeps the rows that
-//!    pass.
+//! 2. The [`FetchingFilter`](operator::FetchingFilter) checks those
+//!    conditions on each decoded batch. The rows that pass are kept.
 //! 3. The next read decodes more columns, for the kept rows only. It
 //!    takes them from the row group as it was fetched, so it does not
 //!    wait for storage. If it checks further conditions, steps 2 and 3
@@ -66,67 +64,50 @@
 //! # Adapting to the data
 //!
 //! How much a read brings adapts to what the worker has seen so far (see
-//! `FetchingFilterState::plan_read`). Where most rows pass, the first read
+//! `FetchedRowGroupGate::plan_read`). Where most rows pass, the first read
 //! of a row group is also its last: it brings every column, as an ordinary
 //! scan does.
 //!
-//! # The stages of one worker
-//!
-//! The dashed box is the state the gate and the `FetchingFilter` share.
-//! Any worker may run the stages between the two for a row group, so the
-//! conditions are checked on as many workers as there are batches to
-//! check:
+//! # The stages
 //!
 //! ```text
 //!  RowGroupFetcher: fetches a row group, with every column
 //!        │
 //!        ▼
-//!  ┌─────────────────────┐
-//!  │ FetchedRowGroupGate │ keeps the fetched row group,
-//!  └─────────────────────┘ sends on the columns of its first read
-//!        │         ┆
-//!        │   ┌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┐
-//!        │   ╎ FetchingFilterState ╎ the fetched row groups, the rows
-//!        │   └╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┘ kept, how many rows passed
-//!        ▼         ┆
-//!  index, decompress, cut, decode ◀────────────────────────────┐
-//!        │         ┆                                           │
-//!        ▼         ┆                                           │
-//!  ┌─────────────────────┐ checks the conditions of the        │
-//!  │ ConditionFilter     │ batch's read, on the worker         │
-//!  └─────────────────────┘ that decoded the batch              │
-//!        │         ┆                                           │
-//!        ▼         ┆                                           │
-//!  ┌─────────────────────┐   the next read of a row group:     │
-//!  │ FetchingFilter      │   more columns, for the kept rows   │
-//!  └─────────────────────┘─────────────────────────────────────┘
-//!        │
+//!  ┌─────────────────────┐  keeps the fetched row group, plans its
+//!  │ FetchedRowGroupGate │  reads, and sends on one read at a time
+//!  └─────────────────────┘◀╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┐
+//!        │  a read: some columns, for some rows                    ┆
+//!        ▼                                                         ┆
+//!  index, decompress, cut, decode                                  ┆
+//!        │  decoded batches                                        ┆
+//!        ▼                                                         ┆
+//!  ┌─────────────────────┐  how each batch went: how many rows     ┆
+//!  │ FetchingFilter      │  it had, and the rows that passed, to   ┆
+//!  └─────────────────────┘  keep for the row group's next read     ┆
+//!        │                ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┘
 //!        ▼
 //!  the rows that pass every condition, with every column
 //! ```
 //!
-//! Three things differ from an ordinary scan:
+//! Two operators are added to an ordinary scan's stages:
 //!
-//! - **A gate stands after the fetchers.** The fetchers are an ordinary
-//!   scan's. The [`FetchedRowGroupGate`] keeps each fetched row group in
-//!   the worker's state and lets only its first read through.
-//! - **A row group stays with the worker whose gate took it.** Each
-//!   worker has its own [`FetchingFilterState`]. Any worker may decode a
-//!   batch and check its conditions, but the rows that pass return to
-//!   the `FetchingFilter` of that worker, which holds the row group's
-//!   kept rows and starts its later reads.
-//! - **The indexers wait for reads that may still come.** An indexer
-//!   must not finish while a row group may still get another read, so
-//!   the scan counts its unfinished row groups. The state counts a row
-//!   group from its first read until its last read ends, and the
-//!   indexers' receiver is not empty while the count is above 0 (see
-//!   [`reads_to_index`]).
+//! - **The [`FetchedRowGroupGate`], after the fetchers.** The fetchers
+//!   are an ordinary scan's. The gate of the worker that takes a fetched
+//!   row group keeps it, and plans every read of it. It sends on the next
+//!   read once it has heard about every batch of the read before.
+//! - **The `FetchingFilter`, after the decoders.** It runs on whichever
+//!   worker decoded a batch, as the filter above an ordinary scan does,
+//!   and it wraps that filter operator. It emits the rows that passed a
+//!   row group's last read. It sends the rows that passed an earlier read
+//!   to the gate that took the row group.
+//!
+//! The stages after the gate wait for it: a gate is not done while one of
+//! its row groups has a read under way.
 //!
 //! The modules: [`plan`] orders the columns and the conditions before the
-//! scan runs, [`gate`] is the `FetchedRowGroupGate`, [`state`] plans each
-//! read, [`condition_filter`] is the `ConditionFilter`, [`operator`] is
-//! the `FetchingFilter`, and [`reads_to_index`] is what the indexers take
-//! reads from.
+//! scan runs, [`gate`] is the `FetchedRowGroupGate`, and [`operator`] is
+//! the `FetchingFilter`.
 
 mod gate;
 mod operator;

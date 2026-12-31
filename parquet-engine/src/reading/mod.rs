@@ -11,8 +11,8 @@
 //!   into decode ranges.
 //! - [`decoding`] — decodes ranges into Arrow arrays.
 //! - [`fetching_filter`] — a scan that applies a filter's conditions itself.
-//!   Its `FetchingFilter` runs after the decoders. It checks the conditions,
-//!   then has the remaining columns decoded only for the rows that pass.
+//!   Its `FetchingFilter` runs after the decoders and checks the conditions.
+//!   The remaining columns are then decoded only for the rows that pass.
 //! - [`materializer`] — late materialization: re-reads surviving rows by row id.
 //! - [`scan`] — the builders that chain the stages into one spec.
 //! - [`scan_live_stats`] — what the scan reports to a query's live stats.

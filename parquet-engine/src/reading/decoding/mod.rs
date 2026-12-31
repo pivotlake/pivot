@@ -16,7 +16,7 @@ use dispatch::Sender;
 use dispatch::WorkStatus;
 use dispatch::memory::SlabAllocator;
 use dispatch::{Built, BuiltUnary};
-use dispatch::{Unary, UnaryFactory, WorkerIdOutput};
+use dispatch::{Unary, UnaryFactory};
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod leaf_decoders;
@@ -77,9 +77,8 @@ impl Default for WorkerAllocator {
 /// A decoder sends its batches as the type the next stage takes. An ordinary
 /// scan takes the plain [`RecordBatch`], on whichever worker decoded it. A scan
 /// with a [`FetchingFilter`](crate::reading::fetching_filter) takes a
-/// `DecodedBatch`. Its channel reads `claiming_worker` to return the batch to
-/// the worker that claimed the row group (see
-/// [`dispatch::return_to_worker_mpsc`]).
+/// `DecodedBatch`: its `FetchingFilter` tells the worker that claimed the
+/// row group how the batch went.
 pub struct DecodedBatch {
     pub batch: RecordBatch,
     pub claiming_worker: usize,
@@ -88,12 +87,6 @@ pub struct DecodedBatch {
 impl From<DecodedBatch> for RecordBatch {
     fn from(decoded: DecodedBatch) -> Self {
         decoded.batch
-    }
-}
-
-impl WorkerIdOutput for DecodedBatch {
-    fn worker_id(&self) -> usize {
-        self.claiming_worker
     }
 }
 
