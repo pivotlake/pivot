@@ -1,4 +1,4 @@
-//! [`InMemoryInjectorWithNextReads`]: the receiver a fetcher takes row groups
+//! [`InMemoryInjectorWithUnfinishedRowGroups`]: the receiver a fetcher takes row groups
 //! from, in a scan with a `FetchingFilter`.
 
 use super::state::FetchingFilterState;
@@ -46,11 +46,11 @@ const MAX_UNFINISHED_ROW_GROUPS_OF_A_WORKER: usize = 8;
 ///
 /// `Injector` is the in-memory injector's factory at first. Once the
 /// worker builds its operators, it is the in-memory injector itself.
-pub(super) struct InMemoryInjectorWithNextReads<Injector> {
+pub(super) struct InMemoryInjectorWithUnfinishedRowGroups<Injector> {
     pub(super) in_memory_injector: Injector,
     /// Receives the row groups sent back for their next read. Each value
     /// is a row group's index in the table.
-    pub(super) row_groups_due_next_read: MpscReceiver<usize>,
+    pub(super) row_groups_needing_more_columns: MpscReceiver<usize>,
     /// How many row groups of the scan are unfinished, over all workers
     /// (see `FetchingFilterState::unfinished_row_groups`).
     pub(super) unfinished_row_groups: Arc<AtomicUsize>,
@@ -61,14 +61,14 @@ pub(super) struct InMemoryInjectorWithNextReads<Injector> {
 }
 
 impl<Factory: RootChannelFactory<ScanClaim>> RootChannelFactory<ScanClaim>
-    for InMemoryInjectorWithNextReads<Factory>
+    for InMemoryInjectorWithUnfinishedRowGroups<Factory>
 {
-    type Receiver = InMemoryInjectorWithNextReads<Factory::Receiver>;
+    type Receiver = InMemoryInjectorWithUnfinishedRowGroups<Factory::Receiver>;
 
     fn build(self, context: &OperatorBuildContext) -> Self::Receiver {
-        InMemoryInjectorWithNextReads {
+        InMemoryInjectorWithUnfinishedRowGroups {
             in_memory_injector: self.in_memory_injector.build(context),
-            row_groups_due_next_read: self.row_groups_due_next_read,
+            row_groups_needing_more_columns: self.row_groups_needing_more_columns,
             unfinished_row_groups: self.unfinished_row_groups,
             state: self.state,
         }
@@ -76,7 +76,7 @@ impl<Factory: RootChannelFactory<ScanClaim>> RootChannelFactory<ScanClaim>
 }
 
 impl<Injector: Receiver<ScanClaim>> Receiver<ScanClaim>
-    for InMemoryInjectorWithNextReads<Injector>
+    for InMemoryInjectorWithUnfinishedRowGroups<Injector>
 {
     /// Returns false while any row group of the scan is unfinished, on
     /// any worker.
@@ -89,14 +89,14 @@ impl<Injector: Receiver<ScanClaim>> Receiver<ScanClaim>
             && self.unfinished_row_groups.load(Ordering::Acquire) == 0
     }
 
-    /// Hands out a row group due its next read before one nobody has
+    /// Hands out a row group that needs more columns before one nobody has
     /// read. The rows kept from its earlier reads hold memory until the
     /// row group is finished.
     ///
     /// Hands out a row group nobody has read only while this worker has
     /// fewer than [`MAX_UNFINISHED_ROW_GROUPS_OF_A_WORKER`] unfinished.
     fn try_recv(&self) -> Option<ScanClaim> {
-        if let Some(row_group_index) = self.row_groups_due_next_read.try_recv() {
+        if let Some(row_group_index) = self.row_groups_needing_more_columns.try_recv() {
             return Some(ScanClaim::of_row_group(row_group_index));
         }
         if self.has_most_unfinished_row_groups_allowed() {
@@ -106,7 +106,7 @@ impl<Injector: Receiver<ScanClaim>> Receiver<ScanClaim>
     }
 
     /// Only a row group nobody has read can be stolen, under the same
-    /// limit as in `try_recv`. A row group due its next read stays with
+    /// limit as in `try_recv`. A row group that needs more columns stays with
     /// the worker whose state holds its rows.
     fn steal(&self) -> Option<ScanClaim> {
         if self.has_most_unfinished_row_groups_allowed() {
@@ -116,7 +116,7 @@ impl<Injector: Receiver<ScanClaim>> Receiver<ScanClaim>
     }
 }
 
-impl<Injector> InMemoryInjectorWithNextReads<Injector> {
+impl<Injector> InMemoryInjectorWithUnfinishedRowGroups<Injector> {
     /// Returns whether this worker has as many unfinished row groups as a
     /// worker may have (see [`MAX_UNFINISHED_ROW_GROUPS_OF_A_WORKER`]).
     fn has_most_unfinished_row_groups_allowed(&self) -> bool {
