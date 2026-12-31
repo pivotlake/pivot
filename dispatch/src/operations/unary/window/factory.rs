@@ -73,13 +73,14 @@ impl WindowFactory {
 impl UnaryFactory<RecordBatch, RecordBatch> for WindowFactory {
     type Unary = PipelineBreaker<RecordBatch, RecordBatch, WindowConsumer>;
 
-    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(WindowConsumer::new(
             self.layout,
             self.shared,
             self.worker_id,
             self.topology.node_of_worker(self.worker_id),
             self.topology.node_count,
+            context.scratch_block.clone(),
         )))
     }
 }

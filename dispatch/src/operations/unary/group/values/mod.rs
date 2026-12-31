@@ -12,7 +12,7 @@
 //! input row -> seed or update table entry -> merge partial entries -> output
 //! ```
 
-use crate::memory::SlabAllocator;
+use crate::memory::{QueryScratchBlock, SlabAllocator};
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
 use crate::operations::unary::group::output::topk_pruning::TopKWeight;
 use arrow_array::cast::AsArray;
@@ -209,7 +209,11 @@ pub trait SharedContext: Clone + Send + Sync + 'static {
     /// Per-worker state created from this context.
     type Worker: WorkerContext;
     /// Builds shared state for the aggregation slots.
-    fn build(slots: &[AggregationSlot], arena: &Arc<SharedArena>) -> Self;
+    fn build(
+        slots: &[AggregationSlot],
+        arena: &Arc<SharedArena>,
+        scratch_block: &Arc<QueryScratchBlock>,
+    ) -> Self;
     /// Creates state for one worker.
     fn worker(&self) -> Self::Worker;
 }
@@ -222,20 +226,35 @@ pub trait WorkerContext {
 
 impl SharedContext for () {
     type Worker = ();
-    fn build(_slots: &[AggregationSlot], _arena: &Arc<SharedArena>) {}
+    fn build(
+        _slots: &[AggregationSlot],
+        _arena: &Arc<SharedArena>,
+        _scratch_block: &Arc<QueryScratchBlock>,
+    ) {
+    }
     fn worker(&self) {}
 }
 impl WorkerContext for () {
     fn flush(self) {}
 }
 
-impl SharedContext for (Arc<[AggregationSlot]>, Arc<SharedArena>) {
+impl SharedContext
+    for (
+        Arc<[AggregationSlot]>,
+        Arc<SharedArena>,
+        Arc<QueryScratchBlock>,
+    )
+{
     type Worker = WorkerArena;
-    fn build(slots: &[AggregationSlot], arena: &Arc<SharedArena>) -> Self {
-        (Arc::from(slots), arena.clone())
+    fn build(
+        slots: &[AggregationSlot],
+        arena: &Arc<SharedArena>,
+        scratch_block: &Arc<QueryScratchBlock>,
+    ) -> Self {
+        (Arc::from(slots), arena.clone(), scratch_block.clone())
     }
     fn worker(&self) -> WorkerArena {
-        WorkerArena::new(self.1.clone())
+        WorkerArena::new(self.1.clone(), self.2.clone())
     }
 }
 impl WorkerContext for WorkerArena {

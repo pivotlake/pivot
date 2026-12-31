@@ -31,7 +31,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Schema};
 
 use crate::arrays::take_chunked;
-use crate::memory::SlabAllocator;
+use crate::memory::{QueryScratchBlock, SlabAllocator};
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
 use crate::operations::unary::group::{
     ArenaKey, DEFAULT_CAPACITY, HashTable, KeyExtractor, RowKeyExtractor, RowKeySchema, RowScratch,
@@ -98,7 +98,11 @@ impl PartitionCutoffs {
     /// Creates empty cutoffs for rows of `schema`. `None` when a partition
     /// key is of a type GROUP BY's row key encoding does not cover (a float
     /// or a boolean, say). The window then runs without cutoffs.
-    pub fn try_new(layout: &WindowLayout, schema: &Arc<Schema>) -> Option<Self> {
+    pub fn try_new(
+        layout: &WindowLayout,
+        schema: &Arc<Schema>,
+        scratch_block: Arc<QueryScratchBlock>,
+    ) -> Option<Self> {
         let partition_by = layout.spec.partition_by.clone();
         let key_types = partition_by
             .iter()
@@ -130,7 +134,7 @@ impl PartitionCutoffs {
             key_hash: RandomState::new(),
             table,
             table_capacity: DEFAULT_CAPACITY,
-            key_arena: WorkerArena::new(SharedArena::new(layout.arena_buffers)),
+            key_arena: WorkerArena::new(SharedArena::new(layout.arena_buffers), scratch_block),
             allocator,
             cutoff_rows_by_bucket: vec![
                 RecordBatch::new_empty(schema.clone());
@@ -289,7 +293,12 @@ mod tests {
         init_test_free_pool(16);
         let layout = lowest_two_scores_per_team();
         let kept_run = team_score_batch(&[(Some(1), 10), (Some(1), 20), (None, 7), (None, 8)]);
-        let mut cutoffs = PartitionCutoffs::try_new(&layout, &kept_run.schema()).unwrap();
+        let mut cutoffs = PartitionCutoffs::try_new(
+            &layout,
+            &kept_run.schema(),
+            Arc::new(QueryScratchBlock::new()),
+        )
+        .unwrap();
         cutoffs
             .replace_bucket_cutoffs(0, &[kept_run], &[(0, 1), (0, 3)])
             .unwrap();
@@ -327,7 +336,8 @@ mod tests {
         )
         .unwrap();
 
-        let cutoffs = PartitionCutoffs::try_new(&layout, &batch.schema());
+        let cutoffs =
+            PartitionCutoffs::try_new(&layout, &batch.schema(), Arc::new(QueryScratchBlock::new()));
 
         assert!(cutoffs.is_none());
     }

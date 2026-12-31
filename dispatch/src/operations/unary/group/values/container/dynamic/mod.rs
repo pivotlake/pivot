@@ -35,7 +35,7 @@ mod readers;
 use super::super::AggregationKind;
 use super::super::fold::{Count, F64Max, F64Min, F64Sum, Fold, Max, Min, StrMax, StrMin, Sum};
 use crate::arrays::SlabColumn;
-use crate::memory::SlabAllocator;
+use crate::memory::{QueryScratchBlock, SlabAllocator};
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::DataType;
@@ -147,7 +147,11 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
     type Owned = OwnedDynamic<A, ONLY_ADDITIVE>;
     type Reader<'b> = DynReader<'b>;
     /// Slot descriptors and the arena used by strings and owned top-k copies.
-    type SharedContext = (Arc<[AggregationSlot]>, Arc<SharedArena>);
+    type SharedContext = (
+        Arc<[AggregationSlot]>,
+        Arc<SharedArena>,
+        Arc<QueryScratchBlock>,
+    );
     type ColumnBuilder = DynamicColumnBuilder<A, ONLY_ADDITIVE, S>;
     type SortKey = i128;
     /// Per-worker arena handle for winning strings and owned copies.
@@ -212,7 +216,7 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
         if S::TRACKING {
             return self.update_tracked(reader, idx, worker_context, context);
         }
-        let (_, shared) = context;
+        let (_, shared, _) = context;
         let operations = reader.operations.as_slice();
         // Match `seed` so repeated-key updates also unroll.
         match self.1.len() {
@@ -241,7 +245,7 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
             3 => self.merge_fixed::<3>(source, context),
             4 => self.merge_fixed::<4>(source, context),
             _ => {
-                let (slots, shared) = context;
+                let (slots, shared, _) = context;
                 // Indexing keeps this loop free of function calls. An
                 // iterator adapter that the compiler does not inline is a
                 // call, and a call here makes every caller's row loop keep
@@ -375,9 +379,13 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
         reader: &DynReader<'_>,
         idx: usize,
         worker_context: &mut WorkerArena,
-        context: &(Arc<[AggregationSlot]>, Arc<SharedArena>),
+        context: &(
+            Arc<[AggregationSlot]>,
+            Arc<SharedArena>,
+            Arc<QueryScratchBlock>,
+        ),
     ) {
-        let (_, shared) = context;
+        let (_, shared, _) = context;
         let operations = reader.operations.as_slice();
         debug_assert_eq!(self.1.len(), operations.len() + 1);
         let mut bits = self.seen_bits();
@@ -411,9 +419,13 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
     fn merge_tracked(
         &mut self,
         source: &Self,
-        context: &(Arc<[AggregationSlot]>, Arc<SharedArena>),
+        context: &(
+            Arc<[AggregationSlot]>,
+            Arc<SharedArena>,
+            Arc<QueryScratchBlock>,
+        ),
     ) {
-        let (slots, shared) = context;
+        let (slots, shared, _) = context;
         let source_bits = source.seen_bits();
         let bits = self.seen_bits();
         debug_assert_eq!(self.1.len(), slots.len() + 1);
@@ -494,9 +506,13 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
     fn merge_fixed<const N: usize>(
         &mut self,
         source: &Self,
-        context: &(Arc<[AggregationSlot]>, Arc<SharedArena>),
+        context: &(
+            Arc<[AggregationSlot]>,
+            Arc<SharedArena>,
+            Arc<QueryScratchBlock>,
+        ),
     ) {
-        let (slots, shared) = context;
+        let (slots, shared, _) = context;
         // SAFETY: all three cell runs come from the same `N`-slot signature.
         debug_assert!(self.1.len() == N && source.1.len() == N && slots.len() == N);
         let destination = unsafe { &mut *(self.1.as_mut_ptr() as *mut [A; N]) };
@@ -540,10 +556,14 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
     ValueColumnBuilder for DynamicColumnBuilder<A, ONLY_ADDITIVE, S>
 {
     type Value = Dynamic<A, ONLY_ADDITIVE, S>;
-    type Context = (Arc<[AggregationSlot]>, Arc<SharedArena>);
+    type Context = (
+        Arc<[AggregationSlot]>,
+        Arc<SharedArena>,
+        Arc<QueryScratchBlock>,
+    );
 
     fn with_capacity(allocator: &mut SlabAllocator, rows: usize, context: &Self::Context) -> Self {
-        let (slots, _) = context;
+        let (slots, _, _) = context;
         Self {
             builders: slots
                 .iter()
@@ -583,7 +603,7 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
     }
 
     fn finish(self, context: &Self::Context) -> (Vec<Field>, Vec<ArrayRef>) {
-        let (slots, arena) = context;
+        let (slots, arena, _) = context;
         let Self {
             builders,
             masks,

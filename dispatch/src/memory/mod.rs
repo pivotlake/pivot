@@ -56,6 +56,7 @@ mod read_buffer;
 pub use read_buffer::ReadBuffer;
 
 mod slab;
+pub(crate) use slab::SCRATCH_BLOCK_BYTES_PER_ALLOCATOR;
 pub use slab::{
     FrozenSlab, MultiSlabBuffer, QueryScratchBlock, Slab, SlabAllocator, SlabBuffer, SlabVec,
     WeakSlab,
@@ -83,3 +84,5 @@ pub use spill::{
 
 #[cfg(any(test, feature = "test-util"))]
 pub use context::init_test_free_pool;
+#[cfg(test)]
+pub(crate) use context::init_two_worker_test_free_pool;

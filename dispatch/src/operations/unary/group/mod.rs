@@ -269,7 +269,8 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Group<K, V> {
         evictor: SharedPartitionEvictor,
         scratch_block: Arc<QueryScratchBlock>,
     ) -> Self {
-        let shared_context = <V::SharedContext as SharedContext>::build(&value_slots, &value_arena);
+        let shared_context =
+            <V::SharedContext as SharedContext>::build(&value_slots, &value_arena, &scratch_block);
         let value_output_types: Arc<[DataType]> =
             value_slots.iter().map(|s| s.output_type.clone()).collect();
         // A string extreme persists its winner lazily during the in-place fold,
@@ -358,7 +359,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Consumer<RecordBatch, Record
 mod tests {
     use super::*;
     use crate::RECORD_BATCH_SIZE;
-    use crate::memory::init_test_free_pool;
+    use crate::memory::{init_test_free_pool, init_two_worker_test_free_pool};
     use crate::operations::unary::group::keys::{
         IntKeyExtractor, IntStrKeyExtractor, StringKeyExtractor,
     };
@@ -526,7 +527,7 @@ mod tests {
     ) -> (CollectSender, usize) {
         // A worker that spills keeps buffers for compressed rows besides the
         // ones its rows are in, so a spilling run gets the whole test ring.
-        init_test_free_pool(if spill_everything_before_output {
+        init_two_worker_test_free_pool(if spill_everything_before_output {
             128
         } else {
             64

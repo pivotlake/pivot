@@ -309,6 +309,7 @@ pub struct AggregatedTable<K: KeyExtractor, V: AggregationValue + ?Sized> {
 }
 
 impl<K: KeyExtractor, V: AggregationValue + ?Sized> AggregatedTable<K, V> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hash_state: RandomState,
         key_arena: Arc<SharedArena>,
@@ -319,12 +320,12 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> AggregatedTable<K, V> {
         evictor: SharedPartitionEvictor,
         scratch_block: Arc<QueryScratchBlock>,
     ) -> Self {
-        let mut allocator = SlabAllocator::new_in_scratch_block(scratch_block);
+        let mut allocator = SlabAllocator::new_in_scratch_block(scratch_block.clone());
         let table = HashTable::new(&mut allocator, DEFAULT_CAPACITY, 0, &shared_context);
         Self {
             hash_state,
             shared_context,
-            key_arena: WorkerArena::new(key_arena),
+            key_arena: WorkerArena::new(key_arena, scratch_block),
             worker_context,
             allocator,
             tables: vec![table],
@@ -1222,6 +1223,7 @@ mod tests {
             SMALL_RADIX,
             None,
             evictor.clone(),
+            Arc::new(QueryScratchBlock::new()),
         );
         // Unique keys scatter raw, filling buffers until the earliest ones are
         // sealed: every partition has moved past them.

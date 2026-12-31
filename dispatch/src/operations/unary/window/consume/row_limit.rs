@@ -64,7 +64,7 @@ use super::bucket_runs::BucketRuns;
 use super::partition_cutoffs::PartitionCutoffs;
 use crate::RECORD_BATCH_SIZE;
 use crate::arrays::{take, take_chunked};
-use crate::memory::SlabAllocator;
+use crate::memory::{QueryScratchBlock, SlabAllocator};
 use crate::operations::unary::order_by::{KWayMergePlan, MergeRun};
 use crate::operations::unary::window::evaluate::WindowEvaluator;
 use crate::operations::unary::window::{WindowFunction, WindowLayout};
@@ -96,6 +96,8 @@ const MAX_CUTOFF_PARTITIONS: usize = 16_384;
 /// Applies the window's row limit to one worker's runs (see the module docs).
 pub struct RunLimiter {
     layout: Arc<WindowLayout>,
+    /// Where the cutoffs' key arena starts (see [`QueryScratchBlock`]).
+    scratch_block: Arc<QueryScratchBlock>,
     node_id: usize,
     node_count: usize,
     /// Ring memory that holds only rows that survived a cut. Taken on first
@@ -122,10 +124,16 @@ pub struct RunLimiter {
 
 impl RunLimiter {
     /// `None` when the window has no row limit.
-    pub fn try_new(layout: &Arc<WindowLayout>, node_id: usize, node_count: usize) -> Option<Self> {
+    pub fn try_new(
+        layout: &Arc<WindowLayout>,
+        node_id: usize,
+        node_count: usize,
+        scratch_block: Arc<QueryScratchBlock>,
+    ) -> Option<Self> {
         layout.spec.row_limit?;
         Some(Self {
             layout: layout.clone(),
+            scratch_block,
             node_id,
             node_count,
             survivor_allocator: None,
@@ -231,7 +239,11 @@ impl RunLimiter {
 
         if let (Some(bucket), Some(first_batch)) = (cutoff_bucket, run.first()) {
             if !self.cutoffs_decided {
-                self.cutoffs = PartitionCutoffs::try_new(&self.layout, &first_batch.schema());
+                self.cutoffs = PartitionCutoffs::try_new(
+                    &self.layout,
+                    &first_batch.schema(),
+                    self.scratch_block.clone(),
+                );
                 self.cutoffs_decided = true;
             }
             if let Some(cutoffs) = &mut self.cutoffs {

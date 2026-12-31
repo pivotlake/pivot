@@ -1,5 +1,7 @@
 use crate::env::MAX_INLINE_STRING_VIEW;
-use crate::memory::{BUFFER_SIZE, WriteBuffer, memory_ctx};
+use crate::memory::{
+    BUFFER_SIZE, QueryScratchBlock, SCRATCH_BLOCK_BYTES_PER_ALLOCATOR, WriteBuffer, memory_ctx,
+};
 use crate::operations::unary::group::ArenaKey;
 use arrow_buffer::Buffer;
 use std::cell::UnsafeCell;
@@ -24,6 +26,9 @@ pub struct SharedArena {
     next_idx: AtomicU32,
     /// Owns WriteBuffers so ring memory stays alive until the arena is dropped.
     buffers: Mutex<Vec<WriteBuffer>>,
+    /// The scratch blocks of the queries' workers that wrote into them through
+    /// this arena, kept for as long as the arena is.
+    scratch_block_buffers: Mutex<Vec<Arc<WriteBuffer>>>,
 }
 
 unsafe impl Send for SharedArena {}
@@ -59,6 +64,7 @@ impl SharedArena {
             ptrs,
             next_idx: AtomicU32::new(0),
             buffers: Mutex::new(Vec::new()),
+            scratch_block_buffers: Mutex::new(Vec::new()),
         })
     }
 
@@ -70,6 +76,16 @@ impl SharedArena {
         // Safety: fetch_add guarantees unique idx per caller; no two threads write the same slot.
         unsafe { *self.ptrs[idx as usize].get() = wb.ptr };
         (wb, idx)
+    }
+
+    /// Register a query's scratch block as one of this arena's buffers and
+    /// return its index. The arena keeps the block for as long as it lives.
+    pub fn register_scratch_block_buffer(&self, buffer: Arc<WriteBuffer>) -> u32 {
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+        // Safety: fetch_add guarantees unique idx per caller; no two threads write the same slot.
+        unsafe { *self.ptrs[idx as usize].get() = buffer.ptr };
+        self.scratch_block_buffers.lock().unwrap().push(buffer);
+        idx
     }
 
     /// Transfer ownership of a completed buffer back to the arena.
@@ -133,31 +149,58 @@ impl SharedArena {
     }
 }
 
+/// How much of the query's scratch block a worker arena reserves at a time.
+/// Reserving costs an atomic update, so a string is not reserved for alone.
+const SCRATCH_BLOCK_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Alignment of every region a worker arena reserves in the scratch block,
+/// so cells of any type can start at the region's first byte.
+const SCRATCH_BLOCK_CHUNK_ALIGN: usize = 64;
+
 /// Per-worker write handle into the [`SharedArena`].
 ///
-/// Each worker writes to its own active buffer without locking. When the buffer
-/// fills, it is returned to the shared arena and a new one is taken.
+/// A worker writes without locking. It starts in its query's scratch block,
+/// reserving a region there at a time, and takes nothing until something is
+/// written. Once it has had its share of the scratch block, or the block is
+/// full, it writes into buffers of its own: when one fills, it is returned to
+/// the shared arena and a new one is taken.
 pub struct WorkerArena {
     shared: Arc<SharedArena>,
-    /// `None` until the first bytes that do not fit inline are pushed, so a
-    /// worker whose keys and values are all inline takes no buffer.
-    active_buffer: Option<WriteBuffer>,
+    /// The query's scratch block, until this arena moves to its own buffers.
+    scratch_block: Option<Arc<QueryScratchBlock>>,
+    scratch_block_bytes_taken: usize,
+    /// The buffer of this arena's own that it is writing into, once it has
+    /// left the scratch block.
+    own_buffer: Option<WriteBuffer>,
+    /// Start of the buffer being written into: the scratch block's or
+    /// `own_buffer`'s. Null until the first write.
+    write_buffer_start: *mut u8,
     buffer_index: u32,
-    /// Where the next bytes go in `active_buffer`. Past the buffer's end
-    /// while there is no buffer, so the first push takes one the same way a
-    /// push into a full buffer does.
+    /// Offset in the buffer where the next bytes go.
     cursor: usize,
+    /// Offset in the buffer where the bytes this arena may write end. Zero,
+    /// below any cursor, until the first write, so that write makes room the
+    /// same way a write past a full region does.
+    writable_end: usize,
 }
 
+// Safety: `write_buffer_start` points into a ring buffer that the shared
+// arena or `own_buffer` keeps alive, and only this arena writes through it.
+unsafe impl Send for WorkerArena {}
+
 impl WorkerArena {
-    /// Create a new worker arena. It takes its first buffer from the shared
-    /// arena when something is first written to it.
-    pub fn new(shared: Arc<SharedArena>) -> Self {
+    /// Create a new worker arena that starts in `scratch_block`. It takes
+    /// memory when something is first written to it.
+    pub fn new(shared: Arc<SharedArena>, scratch_block: Arc<QueryScratchBlock>) -> Self {
         Self {
             shared,
-            active_buffer: None,
+            scratch_block: Some(scratch_block),
+            scratch_block_bytes_taken: 0,
+            own_buffer: None,
+            write_buffer_start: ptr::null_mut(),
             buffer_index: 0,
-            cursor: BUFFER_SIZE + 1,
+            cursor: 1,
+            writable_end: 0,
         }
     }
 
@@ -166,15 +209,39 @@ impl WorkerArena {
         &self.shared
     }
 
-    /// Take a fresh buffer from the shared arena when the current one is full.
+    /// Point the cursor at `bytes` writable bytes: the next region of the
+    /// scratch block while this arena may still take from it, a fresh buffer
+    /// of its own otherwise. The cursor is then aligned for any cell type.
     #[cold]
-    fn add_buffer(&mut self) {
-        let (new_wb, idx) = self.shared.take_buffer();
-        if let Some(old) = self.active_buffer.replace(new_wb) {
-            self.shared.return_buffer(old);
+    fn make_room(&mut self, bytes: usize) {
+        if let Some(scratch_block) = &self.scratch_block {
+            let region_bytes = bytes.max(SCRATCH_BLOCK_CHUNK_BYTES);
+            let is_within_own_share =
+                self.scratch_block_bytes_taken + region_bytes <= SCRATCH_BLOCK_BYTES_PER_ALLOCATOR;
+            let reserved_at = is_within_own_share
+                .then(|| scratch_block.reserve(region_bytes, SCRATCH_BLOCK_CHUNK_ALIGN))
+                .flatten();
+            if let Some(reserved_at) = reserved_at {
+                if self.write_buffer_start.is_null() {
+                    let buffer = scratch_block.share_buffer();
+                    self.write_buffer_start = buffer.ptr;
+                    self.buffer_index = self.shared.register_scratch_block_buffer(buffer);
+                }
+                self.scratch_block_bytes_taken += region_bytes;
+                self.cursor = reserved_at;
+                self.writable_end = reserved_at + region_bytes;
+                return;
+            }
+            self.scratch_block = None;
+        }
+        let (new_buffer, idx) = self.shared.take_buffer();
+        self.write_buffer_start = new_buffer.ptr;
+        if let Some(full_buffer) = self.own_buffer.replace(new_buffer) {
+            self.shared.return_buffer(full_buffer);
         }
         self.buffer_index = idx;
         self.cursor = 0;
+        self.writable_end = BUFFER_SIZE;
     }
 
     /// Push a string into the arena and return its ArenaKey (inline or view).
@@ -193,15 +260,15 @@ impl WorkerArena {
             return ArenaKey::inline(data);
         }
 
-        if self.cursor + data.len() > BUFFER_SIZE {
-            self.add_buffer();
+        if self.cursor + data.len() > self.writable_end {
+            self.make_room(data.len());
         }
 
         let offset = self.cursor;
         unsafe {
             ptr::copy_nonoverlapping(
                 data.as_ptr(),
-                self.get_active_buffer_ptr().add(offset),
+                self.write_buffer_start.add(offset),
                 data.len(),
             );
         }
@@ -217,31 +284,23 @@ impl WorkerArena {
     pub fn alloc_cells<T>(&mut self, count: usize) -> *mut T {
         let size = count * size_of::<T>();
         debug_assert!(size <= BUFFER_SIZE, "cell block exceeds one arena buffer");
+        debug_assert!(align_of::<T>() <= SCRATCH_BLOCK_CHUNK_ALIGN);
         let mut offset = self.cursor.next_multiple_of(align_of::<T>());
-        if offset + size > BUFFER_SIZE {
-            self.add_buffer();
-            // A fresh buffer starts at its 2MB-aligned base, so offset 0 is
-            // aligned for any cell type.
-            offset = 0;
+        if offset + size > self.writable_end {
+            self.make_room(size);
+            // Room starts at a multiple of the chunk alignment from the
+            // buffer's 2MB-aligned base, which is aligned for any cell type.
+            offset = self.cursor;
         }
         self.cursor = offset + size;
-        unsafe { self.get_active_buffer_ptr().add(offset) as *mut T }
+        unsafe { self.write_buffer_start.add(offset) as *mut T }
     }
 
-    /// Return the active buffer to the shared arena. Must be called before dropping.
+    /// Return the buffer of its own this arena is writing into to the shared
+    /// arena. Must be called before dropping.
     pub fn flush(self) {
-        if let Some(active_buffer) = self.active_buffer {
-            self.shared.return_buffer(active_buffer);
+        if let Some(own_buffer) = self.own_buffer {
+            self.shared.return_buffer(own_buffer);
         }
-    }
-
-    /// The start of the active buffer. Only called after the cursor check
-    /// has taken a buffer, which it does on the first write.
-    #[inline(always)]
-    fn get_active_buffer_ptr(&mut self) -> *mut u8 {
-        self.active_buffer
-            .as_mut()
-            .expect("a write that fits has a buffer to go into")
-            .as_mut_ptr()
     }
 }

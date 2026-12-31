@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 /// allocator that needs more moves to buffers of its own, where it can reuse
 /// the bytes of slabs that are gone, so one that keeps allocating (a hash
 /// table that grows) does not use up the block for the query's others.
-const SCRATCH_BLOCK_BYTES_PER_ALLOCATOR: usize = 512 * 1024;
+pub(crate) const SCRATCH_BLOCK_BYTES_PER_ALLOCATOR: usize = 512 * 1024;
 
 /// One ring buffer that the allocators of one query share on one worker,
 /// for data that is usually far smaller than a buffer: the hash table of a
@@ -39,7 +39,7 @@ impl QueryScratchBlock {
         }
     }
 
-    fn share_buffer(&self) -> Arc<WriteBuffer> {
+    pub(crate) fn share_buffer(&self) -> Arc<WriteBuffer> {
         self.buffer
             .get_or_init(|| Arc::new(memory_ctx().get_write_buffer(true)))
             .clone()
@@ -47,7 +47,7 @@ impl QueryScratchBlock {
 
     /// Set aside the next `bytes` bytes at an offset aligned to `align`, and
     /// return that offset, or `None` when the buffer has no such room left.
-    fn reserve(&self, bytes: usize, align: usize) -> Option<usize> {
+    pub(crate) fn reserve(&self, bytes: usize, align: usize) -> Option<usize> {
         let mut reserved_at = 0;
         self.offset
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |offset| {

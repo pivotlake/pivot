@@ -38,7 +38,7 @@ fn merge_partition(
     table
 }
 use crate::RECORD_BATCH_SIZE;
-use crate::memory::{SharedPartitionEvictor, init_test_free_pool};
+use crate::memory::{QueryScratchBlock, SharedPartitionEvictor, init_test_free_pool};
 use crate::operations::unary::group::arena::SharedArena;
 use crate::operations::unary::group::hashtables::{
     AggregatedTable, AggregatedTableOutput, RadixConfig,
@@ -79,6 +79,7 @@ fn make_worker_tables(
         RadixConfig::DEFAULT,
         None,
         SharedPartitionEvictor::create_without_siblings(),
+        Arc::new(QueryScratchBlock::new()),
     );
     let array: ArrayRef = Arc::new(Int32Array::from(values.to_vec()));
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
@@ -296,6 +297,7 @@ fn make_worker_output(
         RadixConfig::DEFAULT,
         None,
         SharedPartitionEvictor::create_without_siblings(),
+        Arc::new(QueryScratchBlock::new()),
     );
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
     // Consume one batch at a time because hash scratch has a fixed size.

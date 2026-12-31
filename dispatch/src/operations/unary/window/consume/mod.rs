@@ -14,7 +14,7 @@ use arrow_schema::ArrowError;
 use super::WindowLayout;
 use super::output::{SharedBuckets, WindowOutputter};
 use crate::arrays::TakerBatches;
-use crate::memory::SlabAllocator;
+use crate::memory::{QueryScratchBlock, SlabAllocator};
 use crate::operations::channels::Sender;
 use crate::operations::unary;
 use crate::operations::unary::order_by::{RunSorter, SortScratch};
@@ -83,13 +83,14 @@ impl WindowConsumer {
         worker_id: usize,
         node_id: usize,
         node_count: usize,
+        scratch_block: Arc<QueryScratchBlock>,
     ) -> Self {
         Self {
             pending: BucketedRows::new(layout.spec.partition_by.clone(), layout.bucket_count),
             runs_by_bucket: (0..layout.bucket_count)
                 .map(|_| BucketRuns::default())
                 .collect(),
-            run_limiter: RunLimiter::try_new(&layout, node_id, node_count),
+            run_limiter: RunLimiter::try_new(&layout, node_id, node_count, scratch_block),
             allocator: None,
             allocators_of_other_nodes: (0..node_count).map(|_| None).collect(),
             sort_scratch: SortScratch::default(),

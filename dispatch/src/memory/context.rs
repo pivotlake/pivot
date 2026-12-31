@@ -1094,6 +1094,28 @@ pub fn init_test_free_pool(dirty_count: usize) {
     }
 }
 
+/// [`init_test_free_pool`] for a test that drives two workers' operators on
+/// the calling thread: the pool is laid out for two workers, so the thread
+/// can take a buffer while `WORKER_IDX` is set to the second one.
+#[cfg(test)]
+pub(crate) fn init_two_worker_test_free_pool(dirty_count: usize) {
+    WORKER_IDX.set(0);
+    crate::worker::NUM_WORKERS.set(1);
+    crate::waker::install_test_worker_waker();
+    let mut factories = MemoryContextFactory::create_many(2, 128);
+    // Building a context waits until every worker has built one.
+    let second_workers_factory = factories.pop().unwrap();
+    let second_worker = std::thread::spawn(move || {
+        WORKER_IDX.set(1);
+        drop(second_workers_factory.create_memory_ctx());
+    });
+    init_memory_context(factories.pop().unwrap().create_memory_ctx());
+    second_worker.join().unwrap();
+    for i in 0..dirty_count {
+        memory_ctx().push_free_idx(i, false);
+    }
+}
+
 /// Install a fresh [`MemoryContext`] on the calling test thread for worker 0
 /// of a machine with two NUMA nodes, one worker and `slots_per_node` ring
 /// slots on each, with every pool empty. Node 0 holds the slots below
