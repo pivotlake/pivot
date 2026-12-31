@@ -1,8 +1,8 @@
 //! The [`RowGroupFetcher`]: drives the column-chunk IO for in-flight row groups.
 //!
 //! It accepts claimed row groups, as their metadata
-//! ([`QueryRowGroupMetadata`]) or as the claims of a table scan, which it
-//! builds the metadata for (see [`FetcherInput`]), takes the pages
+//! ([`QueryRowGroupMetadata`]) or as what a table scan hands out (see
+//! [`FetcherInput`]), takes the pages
 //! the decompressed cache already holds for each one, and reads the rest of
 //! its projected column chunks — local files via io_uring disk reads, remote
 //! objects via HTTP range reads on the same ring. Non-key compaction reads keep
@@ -159,9 +159,9 @@ type CacheMissQueue = (
 /// `ReadsReceiver` is where the fetcher takes what it is to read: a table
 /// scan's read injector, or the queue a late materialization or a
 /// compaction sends row groups to as the dataflow runs. It hands out what
-/// the fetcher's input channel does: a table scan's claims, which the
-/// fetcher builds the metadata of as it takes them, or the metadata whoever
-/// sent a row group built (see [`FetcherInput`]).
+/// the fetcher's input channel does: what a table scan's workers claim, or
+/// the row groups a late materialization or a compaction sends (see
+/// [`FetcherInput`]).
 pub struct RowGroupFetcher<ReadsReceiver> {
     /// The medium the table is read from, whose read-ahead budget the
     /// fetcher's reads count against.
@@ -281,8 +281,7 @@ impl<R> RowGroupFetcher<R> {
     ///   were expected in the cache of deleted rows and were not all there;
     /// - 3, the expected reads: what the receiver's `try_recv` hands out,
     ///   then what its `steal` does. For a table scan that is this worker's
-    ///   node's queues, then every node's. What the receiver hands out has
-    ///   its metadata built here.
+    ///   node's queues, then every node's.
     fn take_next_to_read<I>(&self) -> Option<FetcherInput>
     where
         I: Into<FetcherInput>,
@@ -366,11 +365,10 @@ where
     I: Into<FetcherInput>,
     R: Receiver<I>,
 {
-    /// Take a row group expected to be in memory, whose metadata is built
-    /// here when `claimed` comes without. One that is in memory builds its
-    /// buffer straight away and counts against no budget. One that needs a
-    /// read is pushed to the row-group cache misses, to be asked for once
-    /// no in-memory row group is left.
+    /// Take a row group expected to be in memory. One that is in memory
+    /// builds its buffer straight away and counts against no budget. One
+    /// that needs a read is pushed to the row-group cache misses, to be
+    /// asked for once no in-memory row group is left.
     ///
     /// A data file awaiting deletes arrives in place of a row group when the
     /// cache of deleted rows seemed to keep its deleted rows. Nothing is

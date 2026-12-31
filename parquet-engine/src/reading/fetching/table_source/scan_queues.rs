@@ -3,7 +3,7 @@
 //! them for reading deleted positions.
 
 use super::claim_queues::{ClaimQueue, PrefilledQueue, SourceQueues};
-use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem, ScanClaim};
+use super::claims::{DataFileAwaitingDeletes, FetcherInput, PlannedDataFile, PlannedItem};
 use super::speculation::{SPECULATION_ALLOWANCE_FLOOR, SpeculationGate, SpeculationTicket};
 use super::{affinity_node, plain_scan_order, steal_order};
 use crate::reading::deleted_positions::{DeletedRowsKey, FetchedPositions};
@@ -20,6 +20,56 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+
+/// How many of a scan's row groups are left: still to be claimed, and still
+/// waiting for their file's deleted rows. The scan's queues share the counts
+/// with each [`DataFileAwaitingDeletes`], which counts its row groups off
+/// when it is dropped with them.
+pub(super) struct RowGroupsLeft {
+    /// The row groups neither claimed nor pruned yet: those in a queue and
+    /// those waiting for their file's deleted positions (see
+    /// [`Self::note_claimed`]).
+    unclaimed: AtomicUsize,
+    /// The row groups that still wait for their file's deleted rows: the
+    /// count when the queues were filled, less each one that has taken them
+    /// since or was pruned (see [`Self::note_deletes_settled`]).
+    awaiting_deletes: AtomicUsize,
+}
+
+impl RowGroupsLeft {
+    /// Count `row_groups` row groups as claimed or pruned, and wake the pool
+    /// when the last one goes. A worker can park without having finished its
+    /// pipeline while a row group is left: it found the queues not empty and
+    /// then nothing to claim, because another worker took the row group in
+    /// between or a Top-N scan's throttle turned it away. Neither the drain
+    /// nor the finish cascade wakes such a worker on its own: a claim sends
+    /// it nothing, and the finish protocol needs *every* worker to run its
+    /// own finalization. Without this wake the query hangs with the pool
+    /// parked one step short of done.
+    pub(super) fn note_claimed(&self, row_groups: usize) {
+        let unclaimed = &self.unclaimed;
+        if row_groups > 0 && unclaimed.fetch_sub(row_groups, Ordering::Relaxed) == row_groups {
+            dispatch::waker::waker_set().notify_all();
+        }
+    }
+
+    /// Count `row_groups` fewer row groups as waiting for their file's
+    /// deleted rows: each has them at hand from here on, or was pruned. No row
+    /// group starts to wait once the queues are filled, so the count only
+    /// falls. The pool is woken when it runs out, for the workers that found
+    /// nothing to claim while it had not: every worker then owes its finish.
+    pub(super) fn note_deletes_settled(&self, row_groups: usize) {
+        let awaited = &self.awaiting_deletes;
+        if row_groups > 0 && awaited.fetch_sub(row_groups, Ordering::AcqRel) == row_groups {
+            dispatch::waker::waker_set().notify_all();
+        }
+    }
+
+    /// Whether a row group still waits for its file's deleted rows.
+    fn has_row_groups_awaiting_deletes(&self) -> bool {
+        self.awaiting_deletes.load(Ordering::Acquire) > 0
+    }
+}
 
 /// Everything a scan of one table still has to claim, shared by its workers.
 /// A row group is queued as its index in the table, on its own or with the
@@ -73,39 +123,19 @@ pub(super) struct ScanQueues {
     ///
     /// [`InMemoryInjector::steal`]: super::InMemoryInjector#method.steal
     fetched_positions_by_node: Vec<Injector<FetchedPositions>>,
-    /// The row groups that still wait for their file's deleted rows: the
-    /// count when the queues were filled, less each one that has taken them
-    /// since or was pruned (see [`ScanQueues::note_deletes_settled`]).
-    row_groups_awaiting_deletes: AtomicUsize,
-    /// The row groups neither claimed nor pruned yet: those in a queue and
-    /// those waiting for their file's deleted positions (see
-    /// [`ScanQueues::note_claimed`]).
-    unclaimed_row_groups: AtomicUsize,
+    /// How many of the scan's row groups are left to claim and how many
+    /// still wait for their file's deleted rows, shared with each data file
+    /// a worker has claimed.
+    row_groups_left: Arc<RowGroupsLeft>,
     filter: Option<RowGroupFilter>,
     speculation: Option<Arc<SpeculationGate>>,
 }
 
 impl ScanQueues {
-    /// Count `row_groups` row groups as claimed or pruned, and wake the pool
-    /// when the last one goes. A worker can park without having finished its
-    /// pipeline while a row group is left: it found the queues not empty and
-    /// then nothing to claim, because another worker took the row group in
-    /// between or a Top-N scan's throttle turned it away. Neither the drain
-    /// nor the finish cascade wakes such a worker on its own: a claim sends
-    /// it nothing, and the finish protocol needs *every* worker to run its
-    /// own finalization. Without this wake the query hangs with the pool
-    /// parked one step short of done.
-    pub(super) fn note_claimed(&self, row_groups: usize) {
-        let unclaimed = &self.unclaimed_row_groups;
-        if row_groups > 0 && unclaimed.fetch_sub(row_groups, Ordering::Relaxed) == row_groups {
-            dispatch::waker::waker_set().notify_all();
-        }
-    }
-
     /// The metadata the row group at `row_group_index` of the table is read
     /// through. A row group whose live rows are counted emits that many with
     /// none of its file's deleted positions read.
-    pub(super) fn build_claimed_row_group(&self, row_group_index: usize) -> QueryRowGroupMetadata {
+    fn build_claimed_row_group(&self, row_group_index: usize) -> QueryRowGroupMetadata {
         let row_group = QueryRowGroupMetadata::new(
             &self.table,
             row_group_index,
@@ -166,15 +196,11 @@ impl ScanQueues {
     /// against a worker's read-ahead budget, go back once they are queued.
     fn queue_row_groups_with_pinned_deletes(
         &self,
-        data_file_awaiting_deletes: DataFileAwaitingDeletes,
+        mut data_file_awaiting_deletes: DataFileAwaitingDeletes,
         deleted_rows: &Arc<DeletionBitmap>,
     ) {
-        let DataFileAwaitingDeletes {
-            row_groups,
-            reservation,
-            read_ahead_charge,
-            ..
-        } = data_file_awaiting_deletes;
+        // The row groups leave the data file, so its drop counts none.
+        let row_groups = std::mem::take(&mut data_file_awaiting_deletes.row_groups);
         let row_group_count = row_groups.len();
         let node_count = self.expected_reads.count_nodes();
         let mut nodes_to_notify = vec![false; node_count];
@@ -192,11 +218,11 @@ impl ScanQueues {
         }
         // The row groups are queued before they stop counting as waiting,
         // so the scan never looks drained in between.
-        self.note_deletes_settled(row_group_count);
-        drop(reservation);
+        self.row_groups_left.note_deletes_settled(row_group_count);
+        drop(data_file_awaiting_deletes.reservation.take());
         // The data file counts against the budget until its row groups are
         // queued.
-        drop(read_ahead_charge);
+        drop(data_file_awaiting_deletes.read_ahead_charge.take());
         // A push into a queue, unlike a channel send, wakes nobody.
         for (node, should_notify) in nodes_to_notify.into_iter().enumerate() {
             if should_notify {
@@ -212,17 +238,16 @@ impl ScanQueues {
     /// pinned deletes that is not empty is the only one tried, whatever
     /// comes of it.
     pub(super) fn claim_from_own_node(
-        self: &Arc<Self>,
+        &self,
         source: &SourceQueues,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<ScanClaim> {
+    ) -> Option<FetcherInput> {
         if let Some(pinned_deletes_queue) = source.find_pinned_deletes_queue(node)
             && !pinned_deletes_queue.is_empty()
         {
             return self.claim_one(pinned_deletes_queue, |row_group, ticket| {
-                ScanClaim::admit_row_group_with_pinned_deletes(
-                    self,
+                self.admit_row_group_with_pinned_deletes_unless_pruned(
                     row_group,
                     ticket,
                     node,
@@ -231,7 +256,7 @@ impl ScanQueues {
             });
         }
         self.claim_one(&source.planned[node], |next, ticket| {
-            ScanClaim::admit_planned(self, next, ticket, node, custom_stat_sender)
+            self.admit_planned_unless_pruned(next, ticket, node, custom_stat_sender)
         })
     }
 
@@ -240,17 +265,16 @@ impl ScanQueues {
     /// deletes of any node before a planned item of any, and within each
     /// the queue of `node` first (see [`Self::claim_from_any_node`]).
     pub(super) fn claim_from_every_node(
-        self: &Arc<Self>,
+        &self,
         source: &SourceQueues,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<ScanClaim> {
+    ) -> Option<FetcherInput> {
         self.claim_from_any_node(
             &source.row_groups_with_pinned_deletes,
             node,
             |row_group, ticket| {
-                ScanClaim::admit_row_group_with_pinned_deletes(
-                    self,
+                self.admit_row_group_with_pinned_deletes_unless_pruned(
                     row_group,
                     ticket,
                     node,
@@ -260,7 +284,7 @@ impl ScanQueues {
         )
         .or_else(|| {
             self.claim_from_any_node(&source.planned, node, |next, ticket| {
-                ScanClaim::admit_planned(self, next, ticket, node, custom_stat_sender)
+                self.admit_planned_unless_pruned(next, ticket, node, custom_stat_sender)
             })
         })
     }
@@ -273,8 +297,8 @@ impl ScanQueues {
     fn claim_one<T>(
         &self,
         queue: &impl ClaimQueue<T>,
-        admit: impl FnOnce(T, SpeculationTicket<'_>) -> Option<ScanClaim>,
-    ) -> Option<ScanClaim> {
+        admit: impl FnOnce(T, SpeculationTicket<'_>) -> Option<FetcherInput>,
+    ) -> Option<FetcherInput> {
         // This pre-check is a plain load; once the queue drains (every pass
         // for the rest of the query) it avoids a write to what the queue's
         // workers share per call.
@@ -295,8 +319,8 @@ impl ScanQueues {
         &self,
         node_queues: &[impl ClaimQueue<T>],
         node: usize,
-        mut admit: impl FnMut(T, SpeculationTicket<'_>) -> Option<ScanClaim>,
-    ) -> Option<ScanClaim> {
+        mut admit: impl FnMut(T, SpeculationTicket<'_>) -> Option<FetcherInput>,
+    ) -> Option<FetcherInput> {
         let queue_count = node_queues.len();
         // A ticket is acquired only once a non-empty queue is found; an attempt
         // another worker defeated, or a queue drained under us, carries it to
@@ -327,20 +351,63 @@ impl ScanQueues {
         None
     }
 
+    /// Claim `next`, taken off a planned queue, for a worker of `node`, with
+    /// the metadata its row groups are read through built: `None` (and the
+    /// ticket released) when the row-group filter [prunes](Self::prune) the
+    /// row group, or every row group of the data file. A row group is
+    /// [admitted](Self::admit_claim); a data file keeps the ticket's slot of
+    /// the allowance until its row groups are queued.
+    fn admit_planned_unless_pruned(
+        &self,
+        next: PlannedItem,
+        ticket: SpeculationTicket<'_>,
+        node: usize,
+        custom_stat_sender: &dispatch::CustomStatSender,
+    ) -> Option<FetcherInput> {
+        match next {
+            PlannedItem::RowGroup(index) => {
+                self.row_groups_left.note_claimed(1);
+                if self.prune(&self.table.row_groups[index], custom_stat_sender) {
+                    return None;
+                }
+                self.admit_claim(ticket, node);
+                Some(FetcherInput::RowGroup(self.build_claimed_row_group(index)))
+            }
+            PlannedItem::DataFileAwaitingDeletes(file_index) => {
+                let row_group_indices = self.prune_claimed_file(file_index, custom_stat_sender)?;
+                let row_groups = row_group_indices
+                    .into_iter()
+                    .map(|row_group_index| self.build_claimed_row_group(row_group_index))
+                    .collect();
+                let data_file_awaiting_deletes = DataFileAwaitingDeletes {
+                    deletes: self.planned_data_files[file_index].deletes.clone(),
+                    row_groups,
+                    reservation: ticket.hold_for_file(),
+                    read_ahead_charge: None,
+                    file_index,
+                    row_groups_left: self.row_groups_left.clone(),
+                };
+                Some(FetcherInput::DataFileAwaitingDeletes(
+                    data_file_awaiting_deletes,
+                ))
+            }
+        }
+    }
+
     /// Claim a row group with pinned deletes, one of a data file whose
     /// deleted rows are at hand: `None` (and the ticket released) when the
     /// row-group filter [prunes](Self::prune) it. While more of them wait at
     /// `node`, the claiming worker's, one more worker is woken for them:
     /// queuing a data file's row groups wakes one worker near a node however
     /// many of them the node is handed.
-    pub(super) fn admit_row_group_with_pinned_deletes_unless_pruned(
+    fn admit_row_group_with_pinned_deletes_unless_pruned(
         &self,
         row_group: QueryRowGroupMetadata,
         ticket: SpeculationTicket<'_>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<QueryRowGroupMetadata> {
-        self.note_claimed(1);
+    ) -> Option<FetcherInput> {
+        self.row_groups_left.note_claimed(1);
         if self.prune(row_group.get_metadata(), custom_stat_sender) {
             return None;
         }
@@ -351,12 +418,12 @@ impl ScanQueues {
         {
             dispatch::waker::waker_set().notify_one_near(node);
         }
-        Some(row_group)
+        Some(FetcherInput::RowGroup(row_group))
     }
 
     /// Whether the row-group filter proves `row_group` holds no matching
     /// row, which is reported through `custom_stat_sender`.
-    pub(super) fn prune(
+    fn prune(
         &self,
         row_group: &RowGroupMetadata,
         custom_stat_sender: &dispatch::CustomStatSender,
@@ -375,7 +442,7 @@ impl ScanQueues {
 
     /// Admit a claimed row group: its ticket becomes the claim's outstanding
     /// count. `node` is the claiming worker's.
-    pub(super) fn admit_claim(&self, ticket: SpeculationTicket<'_>, node: usize) {
+    fn admit_claim(&self, ticket: SpeculationTicket<'_>, node: usize) {
         if let SpeculationTicket::Reserved(gate) = &ticket {
             // The ticket becomes the claim's outstanding count (released when
             // the row group is decoded). While throttled the
@@ -413,7 +480,7 @@ impl ScanQueues {
     /// claims release their ticket without raising the allowance, so a
     /// well-converged boundary keeps the scan at the small cap while the
     /// remaining queue drains as cheap stats checks.
-    pub(super) fn acquire_speculation_ticket(&self) -> Option<SpeculationTicket<'_>> {
+    fn acquire_speculation_ticket(&self) -> Option<SpeculationTicket<'_>> {
         let Some(speculation) = &self.speculation else {
             return Some(SpeculationTicket::Unthrottled);
         };
@@ -434,7 +501,7 @@ impl ScanQueues {
     /// scan's planned data files, as the data file is claimed. `None` when
     /// it prunes them all: the data file's deleted positions are then never
     /// read.
-    pub(super) fn prune_claimed_file(
+    fn prune_claimed_file(
         &self,
         file_index: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
@@ -447,21 +514,9 @@ impl ScanQueues {
             })
             .collect();
         let pruned_row_groups = file.row_group_indices.len() - kept_row_groups.len();
-        self.note_claimed(pruned_row_groups);
-        self.note_deletes_settled(pruned_row_groups);
+        self.row_groups_left.note_claimed(pruned_row_groups);
+        self.row_groups_left.note_deletes_settled(pruned_row_groups);
         (!kept_row_groups.is_empty()).then_some(kept_row_groups)
-    }
-
-    /// Count `row_groups` fewer row groups as waiting for their file's
-    /// deleted rows: each has them at hand from here on, or was pruned. No row
-    /// group starts to wait once the queues are filled, so the count only
-    /// falls. The pool is woken when it runs out, for the workers that found
-    /// nothing to claim while it had not: every worker then owes its finish.
-    pub(super) fn note_deletes_settled(&self, row_groups: usize) {
-        let awaited = &self.row_groups_awaiting_deletes;
-        if row_groups > 0 && awaited.fetch_sub(row_groups, Ordering::AcqRel) == row_groups {
-            dispatch::waker::waker_set().notify_all();
-        }
     }
 }
 
@@ -639,9 +694,8 @@ impl ScanDeleteQueues {
     /// the positions it turns out to need. Queues still to be filled may
     /// hold such a row group.
     pub fn has_row_groups_awaiting_deletes(&self) -> bool {
-        self.queues
-            .get()
-            .is_none_or(|queues| queues.row_groups_awaiting_deletes.load(Ordering::Acquire) > 0)
+        let queues = self.queues.get();
+        queues.is_none_or(|queues| queues.row_groups_left.has_row_groups_awaiting_deletes())
     }
 }
 
@@ -678,8 +732,8 @@ impl ScanDeleteQueuesFactory {
 pub(super) struct LazyScanQueues {
     /// Fills the queues; taken by the one worker that runs it.
     pub(super) fill: Mutex<Option<FillScanQueues>>,
-    /// The queues, which each claim taken off them keeps a handle on.
-    pub(super) filled: OnceLock<Arc<ScanQueues>>,
+    /// The queues, once a worker has filled them.
+    pub(super) filled: OnceLock<ScanQueues>,
 }
 
 pub(super) type FillScanQueues = Box<dyn FnOnce() -> ScanQueues + Send>;
@@ -698,7 +752,7 @@ impl LazyScanQueues {
         let Some(fill) = fill else {
             return;
         };
-        let is_first_fill = self.filled.set(Arc::new(fill())).is_ok();
+        let is_first_fill = self.filled.set(fill()).is_ok();
         assert!(is_first_fill, "a scan's queues are filled once");
         // A worker that found the queues still to be filled may have parked,
         // and a push into a queue, unlike a channel send, wakes nobody.
@@ -706,7 +760,7 @@ impl LazyScanQueues {
     }
 
     /// The queues, once they are filled.
-    pub(super) fn get(&self) -> Option<&Arc<ScanQueues>> {
+    pub(super) fn get(&self) -> Option<&ScanQueues> {
         self.filled.get()
     }
 }
@@ -862,8 +916,10 @@ pub(super) fn fill_scan_queues(
         planned_data_files,
         deleted_rows_cache_misses: Injector::new(),
         fetched_positions_by_node: (0..delete_queue_count).map(|_| Injector::new()).collect(),
-        row_groups_awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
-        unclaimed_row_groups: AtomicUsize::new(order.len()),
+        row_groups_left: Arc::new(RowGroupsLeft {
+            unclaimed: AtomicUsize::new(order.len()),
+            awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
+        }),
         filter,
         speculation: outstanding_row_groups.map(|outstanding| {
             Arc::new(SpeculationGate {

@@ -18,8 +18,7 @@
 //!   rows by the fetcher of the worker that claims the data file, or read by
 //!   a fetcher and all gathered (see [`crate::reading::deleted_positions`]).
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
-//!   operator that receives a claimed row group, builds its metadata where
-//!   the claim comes without (a table scan's), plans its read against the
+//!   operator that receives a claimed row group, plans its read against the
 //!   decompressed cache, submits IO requests for what is missing (disk or
 //!   HTTP), collects completions, and emits the finished `RowGroupBuffer`
 //!   downstream. It takes the row groups expected to be in memory when its
