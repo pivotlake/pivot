@@ -3,7 +3,7 @@ use crate::thrift::headers::PageHeader;
 use crate::thrift::parquet_thrift::ThriftReadInputProtocol;
 use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata};
 use bytes::Bytes;
-use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadResponse};
+use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadData, ReadResponse};
 use dispatch::memory::{MultiBufferReader, ReaderPosition, Segment, memory_ctx};
 
 /// A row group's read as the fetcher issues it: for each projected leaf, the
@@ -183,10 +183,21 @@ impl RowGroupRequest {
         response: Option<ReadResponse>,
         read_ahead_charge: Option<ReadAheadCharge>,
     ) -> RowGroupBuffer {
-        let mut resolved = response
+        let resolved = response
             .map(|response| response.into_locations())
-            .unwrap_or_default()
-            .into_iter();
+            .unwrap_or_default();
+        self.into_row_group_buffer_of(resolved, read_ahead_charge)
+    }
+
+    /// [`into_row_group_buffer`](Self::into_row_group_buffer) with the
+    /// requested ranges as `resolved` holds them: one entry per
+    /// [range left to read](Self::file_ranges), in the same order.
+    pub(crate) fn into_row_group_buffer_of(
+        self,
+        resolved: Vec<ReadData>,
+        read_ahead_charge: Option<ReadAheadCharge>,
+    ) -> RowGroupBuffer {
+        let mut resolved = resolved.into_iter();
         let columns = self
             .columns
             .into_iter()
