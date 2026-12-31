@@ -50,6 +50,7 @@ enum ColumnChunkReference {
 ///   `span`), its header, and its decompressed bytes, pinned. The indexer
 ///   builds a `CompressedPage` from it directly, no parsing or decompression
 ///   needed.
+#[derive(Clone)]
 pub enum CachedColumnChunk {
     Compressed {
         offset: usize,
@@ -61,6 +62,51 @@ pub enum CachedColumnChunk {
         header: Box<PageHeader>,
         data: Vec<Bytes>,
     },
+}
+
+impl CachedColumnChunk {
+    /// Returns where this piece's bytes are in the file.
+    fn get_file_range(&self) -> FileRange {
+        match self {
+            Self::Compressed { offset, bytes } => {
+                FileRange::new(*offset, bytes.iter().map(Bytes::len).sum())
+            }
+            Self::Decompressed { offset, span, .. } => FileRange::new(*offset, *span),
+        }
+    }
+
+    /// Returns the part of this piece that lies in the file from `start`
+    /// to `end`, which overlap it. The bytes are shared, not copied.
+    ///
+    /// A decompressed page is returned whole: the ranges this is called
+    /// with are made of whole pages.
+    fn slice_file_range(&self, start: usize, end: usize) -> Self {
+        match self {
+            Self::Decompressed { .. } => self.clone(),
+            Self::Compressed { offset, bytes } => {
+                let mut bytes_to_skip = start - offset;
+                let mut bytes_left = end - start;
+                let mut sliced = Vec::new();
+                for buffer in bytes {
+                    if bytes_left == 0 {
+                        break;
+                    }
+                    if bytes_to_skip >= buffer.len() {
+                        bytes_to_skip -= buffer.len();
+                        continue;
+                    }
+                    let taken = bytes_left.min(buffer.len() - bytes_to_skip);
+                    sliced.push(buffer.slice(bytes_to_skip..bytes_to_skip + taken));
+                    bytes_to_skip = 0;
+                    bytes_left -= taken;
+                }
+                Self::Compressed {
+                    offset: start,
+                    bytes: sliced,
+                }
+            }
+        }
+    }
 }
 
 impl RowGroupRequest {
@@ -257,7 +303,40 @@ pub struct RowGroupBuffer {
     pub read_ahead_charge: Option<ReadAheadCharge>,
 }
 
+impl RowGroupBuffer {
+    /// Returns what a read of `read` would have fetched, taken from this
+    /// fetched row group instead of from storage. The bytes are shared, not
+    /// copied.
+    ///
+    /// `read` is of the same row group, and of columns this row group was
+    /// fetched with. It may select rows: a column whose pages the file
+    /// lists then gets only the pages that hold a selected row, as a fetch
+    /// of `read` would have.
+    ///
+    /// The result returns to the same worker for decode as this row group,
+    /// and counts nothing against a read-ahead budget.
+    pub(crate) fn select_read(&self, read: QueryRowGroupMetadata) -> RowGroupBuffer {
+        let fetched_leaves = self.metadata.projected_leaves();
+        let leaves = read.projected_leaves();
+        let columns = leaves.iter().map(|leaf| {
+            let position = fetched_leaves.iter().position(|fetched| fetched == leaf);
+            let column = &self.columns[position.expect("the read's columns were fetched")];
+            match read.selected_pages(*leaf) {
+                Some(pages) => column.select_file_ranges(pages.file_ranges()),
+                None => column.clone(),
+            }
+        });
+        RowGroupBuffer {
+            columns: columns.collect(),
+            metadata: read,
+            worker_id: self.worker_id,
+            read_ahead_charge: None,
+        }
+    }
+}
+
 /// One projected column of a row group as the ring resolved it.
+#[derive(Clone)]
 pub enum ColumnBuffer {
     /// The column's parts, in file order, tagged with the codec its compressed
     /// pages were written with (from the column chunk's footer metadata).
@@ -269,4 +348,43 @@ pub enum ColumnBuffer {
     /// nothing was read, and the indexer stands in one page spanning every row
     /// so the column decodes as NULL.
     Absent,
+}
+
+impl ColumnBuffer {
+    /// Returns the parts of this column that lie in `file_ranges`, in file
+    /// order. The bytes are shared, not copied.
+    ///
+    /// `file_ranges` are in file order and do not overlap. Each is made of
+    /// whole pages that this column holds.
+    fn select_file_ranges(&self, file_ranges: impl Iterator<Item = FileRange>) -> ColumnBuffer {
+        let ColumnBuffer::Resolved { codec, parts } = self else {
+            return ColumnBuffer::Absent;
+        };
+        let mut selected_parts = Vec::new();
+        let mut next_part = 0;
+        for range in file_ranges {
+            let range_end = range.offset + range.len;
+            while let Some(part) = parts.get(next_part) {
+                let part_range = part.get_file_range();
+                let part_end = part_range.offset + part_range.len;
+                if part_range.offset >= range_end {
+                    break;
+                }
+                if part_end > range.offset {
+                    let start = part_range.offset.max(range.offset);
+                    selected_parts.push(part.slice_file_range(start, part_end.min(range_end)));
+                }
+                // A part that goes on past this range may hold pages of
+                // the next range too.
+                if part_end > range_end {
+                    break;
+                }
+                next_part += 1;
+            }
+        }
+        ColumnBuffer::Resolved {
+            codec: *codec,
+            parts: selected_parts,
+        }
+    }
 }

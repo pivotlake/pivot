@@ -148,13 +148,6 @@ enum ClaimKind {
 }
 
 impl ScanClaim {
-    /// Creates a claim of the row group at `index` of the table. It is for a
-    /// row group that does not come off the scan's queues, such as one a
-    /// `FetchingFilter` sends back for another read.
-    pub(crate) fn of_row_group(index: usize) -> Self {
-        Self(ClaimKind::RowGroup(index))
-    }
-
     /// Claim `next`, taken off a planned queue of `queues`, for a worker of
     /// `node`: `None` (and the ticket released) when the row-group filter
     /// [prunes](ScanQueues::prune) the row group, or every row group of the

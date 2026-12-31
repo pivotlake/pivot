@@ -161,7 +161,6 @@ use crate::reading::fetching::fetcher::RowGroupFetcher;
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
-pub(crate) use table_source::claims::ScanClaim;
 pub use table_source::claims::{DataFileAwaitingDeletes, FetcherInput};
 pub(crate) use table_source::plain_scan_order;
 pub(crate) use table_source::scan_queues::has_data_files_awaiting_deletes;

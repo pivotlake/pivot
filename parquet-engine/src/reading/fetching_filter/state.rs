@@ -1,7 +1,8 @@
-//! [`FetchingFilterState`]: what one worker's fetcher and `FetchingFilter`
-//! share.
+//! [`FetchingFilterState`]: what one worker's `FetchedRowGroupGate` and
+//! `FetchingFilter` share.
 
 use super::plan::FetchingFilterPlan;
+use crate::RowGroupBuffer;
 use crate::reading::record_batch_metadata::{
     global_row_group_column, row_index, row_position_column,
 };
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 ///
 /// Below this fraction, a second read that brings the other columns for
 /// the passing rows only is cheaper than reading every column at once.
-/// Above it, the second read would fetch nearly as much as the first one
+/// Above it, the second read would decode nearly as much as the first one
 /// could have, so the first read brings everything.
 const MAX_PASS_FRACTION_FOR_A_LATER_READ: f64 = 0.25;
 
@@ -34,14 +35,11 @@ const ROWS_COUNTED_BEFORE_HALVING: u64 = 1 << 22;
 /// row groups the worker has started and not finished. Two operators of
 /// the worker use it:
 ///
-/// - The fetcher asks it what to read next for a row group, through its
-///   [`QueryRowGroupMetadataBuilder`].
-/// - The `FetchingFilter` records which rows of each read passed, and
-///   ends each read.
-///
-/// [`QueryRowGroupMetadataBuilder`]:
-///     crate::reading::fetching::QueryRowGroupMetadataBuilder
-pub(crate) struct FetchingFilterState {
+/// - The `FetchedRowGroupGate` leaves each row group the worker takes
+///   here, and gets its first read.
+/// - The `FetchingFilter` records which rows of each read passed, ends
+///   each read, and gets the row group's next read.
+pub(super) struct FetchingFilterState {
     plan: Arc<FetchingFilterPlan>,
     /// One counter for each condition group: how many of the rows this
     /// worker checked against the group passed it.
@@ -52,9 +50,17 @@ pub(crate) struct FetchingFilterState {
     /// The read under way for each row group this worker has started and
     /// not finished. The key is the row group's index in the table.
     ///
-    /// An entry is created when the fetcher takes the row group, and
-    /// replaced when a read ends and the row group needs another.
+    /// An entry is created when the worker takes the fetched row group,
+    /// and replaced when a read ends and the row group needs another.
     pub(super) reads: HashMap<usize, ReadInProgress>,
+    /// The row groups as they were fetched: the bytes of every column, for
+    /// every row. The key is the row group's index in the table.
+    ///
+    /// Each read of a row group takes its columns and pages from here, so
+    /// only the first read waits for storage. An entry is held from the
+    /// row group's first read until its last read starts. A row group
+    /// whose first read is its last has none.
+    fetched_row_groups: HashMap<usize, RowGroupBuffer>,
     /// The filter columns read so far, for the rows that passed every read
     /// that has ended. The key is the row group's index in the table.
     ///
@@ -75,10 +81,10 @@ pub(crate) struct FetchingFilterState {
     /// are emitted.
     filter_columns_of_passing_rows: HashMap<usize, Vec<RecordBatch>>,
     /// How many row groups of the scan are unfinished, over all workers.
-    /// The scan's fetchers do not finish while it is above 0, because an
-    /// unfinished row group may come back to a fetcher for another read.
+    /// The scan's indexers do not finish while it is above 0, because an
+    /// unfinished row group may send them another read.
     ///
-    /// `start_read` adds 1 when a row group gets its first read.
+    /// `start_first_read` adds 1 when a worker takes a row group.
     /// `end_read` subtracts 1 when the row group is finished.
     unfinished_row_groups: Arc<AtomicUsize>,
 }
@@ -96,26 +102,29 @@ impl FetchingFilterState {
                 .collect(),
             plan,
             reads: HashMap::new(),
+            fetched_row_groups: HashMap::new(),
             filter_columns_of_passing_rows: HashMap::new(),
             unfinished_row_groups,
         }
     }
 
-    /// Returns the metadata for the next read of the row group at
-    /// `row_group_index`. The fetcher calls this when it takes the row
-    /// group.
+    /// Takes a row group this worker's `FetchedRowGroupGate` received,
+    /// and returns its first read: the columns the first condition groups
+    /// need, for every row.
     ///
-    /// For a row group this worker has not read yet, this plans the first
-    /// read and counts the row group as unfinished. A later read is
-    /// already planned by then: `end_read` plans it when the previous read
-    /// ends.
-    pub(crate) fn start_read(&mut self, row_group_index: usize) -> QueryRowGroupMetadata {
-        if !self.reads.contains_key(&row_group_index) {
-            let first_read = self.plan_read(row_group_index, 0);
-            self.reads.insert(row_group_index, first_read);
-            self.unfinished_row_groups.fetch_add(1, Ordering::AcqRel);
+    /// This plans the first read and counts the row group as unfinished.
+    /// The row group is kept for its later reads, unless the first read is
+    /// also the last.
+    pub(super) fn start_first_read(&mut self, fetched: RowGroupBuffer) -> RowGroupBuffer {
+        let row_group_index = fetched.metadata.index();
+        let planned = self.plan_read(row_group_index, 0);
+        let first_read = fetched.select_read(planned.metadata.clone());
+        if !planned.is_last {
+            self.fetched_row_groups.insert(row_group_index, fetched);
         }
-        self.reads[&row_group_index].metadata.clone()
+        self.reads.insert(row_group_index, planned);
+        self.unfinished_row_groups.fetch_add(1, Ordering::AcqRel);
+        first_read
     }
 
     /// Plans one read of the row group at `row_group_index`: which columns
@@ -242,24 +251,26 @@ impl FetchingFilterState {
     /// The `FetchingFilter` calls this once every batch of the read has
     /// been checked.
     ///
-    /// Returns whether the row group needs another read. It does when the
-    /// read was not its last and some row passed. This then keeps the
-    /// filter columns of the rows that passed and plans the next read.
-    /// The caller sends the row group back to the fetcher.
+    /// Returns the row group's next read, if it needs one. It does when
+    /// the read was not its last and some row passed. This then keeps the
+    /// filter columns of the rows that passed and plans the next read:
+    /// more columns, for those rows only, taken from the row group as it
+    /// was fetched. The caller sends the read on to be decoded.
     ///
     /// Otherwise the row group is finished, and nothing is kept for it.
-    pub(super) fn end_read(&mut self, row_group_index: usize) -> bool {
+    pub(super) fn end_read(&mut self, row_group_index: usize) -> Option<RowGroupBuffer> {
         let read = self.reads.remove(&row_group_index);
         let read = read.expect("the read that ends is under way");
         if read.is_last || read.passing_rows.is_empty() {
             self.filter_columns_of_passing_rows.remove(&row_group_index);
+            self.fetched_row_groups.remove(&row_group_index);
             if self.unfinished_row_groups.fetch_sub(1, Ordering::AcqRel) == 1 {
                 // This was the scan's last unfinished row group. The
-                // fetchers were waiting for it and may be parked, so wake
+                // indexers were waiting for it and may be parked, so wake
                 // them to let them finish.
                 dispatch::waker::waker_set().notify_all();
             }
-            return false;
+            return None;
         }
         // The batches of a read arrive in any order. No batch is empty,
         // and no two batches hold the same row.
@@ -267,9 +278,14 @@ impl FetchingFilterState {
         passing_rows.sort_unstable_by_key(|batch| row_index(batch).value(0));
         self.filter_columns_of_passing_rows
             .insert(row_group_index, passing_rows);
-        let next_read = self.plan_read(row_group_index, read.condition_groups.end);
-        self.reads.insert(row_group_index, next_read);
-        true
+        let planned = self.plan_read(row_group_index, read.condition_groups.end);
+        let fetched = &self.fetched_row_groups[&row_group_index];
+        let next_read = fetched.select_read(planned.metadata.clone());
+        if planned.is_last {
+            self.fetched_row_groups.remove(&row_group_index);
+        }
+        self.reads.insert(row_group_index, planned);
+        Some(next_read)
     }
 
     /// Returns `row_count` consecutive rows of `batches` as one batch,
@@ -351,8 +367,8 @@ impl PassCount {
 /// One read of a row group, from when it is planned until its last batch
 /// has been checked.
 pub(super) struct ReadInProgress {
-    /// What the fetcher reads the row group through. It names the columns
-    /// and the rows of this read.
+    /// What the read is decoded through. It names the columns and the rows
+    /// of this read.
     pub(super) metadata: QueryRowGroupMetadata,
     /// The condition groups the rows of this read are checked against.
     pub(super) condition_groups: Range<usize>,

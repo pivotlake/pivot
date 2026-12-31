@@ -277,7 +277,7 @@ pub fn table_input_with_filter_and_eq_predicates(
 
 /// What sends row groups to one worker's stage that takes a scan's (see
 /// [`take_row_groups`]).
-struct RowGroupInputs<Fetcher> {
+pub(super) struct RowGroupInputs<Fetcher> {
     fetcher: Fetcher,
     /// The last of the worker's stages that gather deleted positions, in a
     /// scan with files whose deleted positions are still to be read.
@@ -294,7 +294,7 @@ struct RowGroupInputs<Fetcher> {
 /// them after the fetcher in the order the worker looks for work, the last
 /// input first, so a read of positions the fetcher handed on is decoded
 /// before the fetcher is asked for anything else.
-fn take_row_groups<O, UF, Fetcher>(
+pub(super) fn take_row_groups<O, UF, Fetcher>(
     dispatcher: &DataFlowDispatcher,
     inputs: Vec<RowGroupInputs<Fetcher>>,
     takers: Vec<UF>,
@@ -335,7 +335,7 @@ where
 /// scan has claimed but not yet cut into decode ranges: a claim increments
 /// it, the range cutters decrement it, and the scan throttles its claims
 /// against it while its boundary converges.
-fn fetch_row_groups(
+pub(super) fn fetch_row_groups(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
     projection: Projection,

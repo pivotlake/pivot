@@ -2,6 +2,7 @@
 
 use super::plan::FetchingFilterPlan;
 use super::state::{FetchingFilterState, PassCount};
+use crate::RowGroupBuffer;
 use crate::reading::decoding::DecodedBatch;
 use crate::reading::record_batch_metadata::global_row_group;
 use arrow_array::RecordBatch;
@@ -22,23 +23,24 @@ use std::sync::{Arc, Mutex};
 pub(super) struct FetchingFilterFactory {
     plan: Arc<FetchingFilterPlan>,
     state: Arc<Mutex<FetchingFilterState>>,
-    row_groups_needing_more_columns: MpscSender<usize>,
+    later_reads: MpscSender<RowGroupBuffer>,
 }
 
 impl FetchingFilterFactory {
-    /// Creates one factory for each worker. Worker `i` gets `states[i]`
-    /// and `row_groups_needing_more_columns[i]`, which it shares with its fetcher.
+    /// Creates one factory for each worker. Worker `i` gets `states[i]`,
+    /// which it shares with its `FetchedRowGroupGate`, and
+    /// `later_reads[i]`, which sends to its indexer.
     pub(super) fn create_for_workers(
         plan: &Arc<FetchingFilterPlan>,
         states: Vec<Arc<Mutex<FetchingFilterState>>>,
-        row_groups_needing_more_columns: Vec<MpscSender<usize>>,
+        later_reads: Vec<MpscSender<RowGroupBuffer>>,
     ) -> Vec<Self> {
-        let workers = states.into_iter().zip(row_groups_needing_more_columns);
+        let workers = states.into_iter().zip(later_reads);
         workers
-            .map(|(state, row_groups_needing_more_columns)| Self {
+            .map(|(state, later_reads)| Self {
                 plan: plan.clone(),
                 state,
-                row_groups_needing_more_columns,
+                later_reads,
             })
             .collect()
     }
@@ -58,7 +60,7 @@ impl UnaryFactory<DecodedBatch, RecordBatch> for FetchingFilterFactory {
             conditions: conditions.collect(),
             read_order_of_output_columns: self.plan.read_order_of_output_columns.clone(),
             state: self.state,
-            row_groups_needing_more_columns: self.row_groups_needing_more_columns,
+            later_reads: self.later_reads,
             allocator: SlabAllocator::new(false),
             passing_row_bits: Vec::new(),
             passing_row_indices: Vec::new(),
@@ -78,7 +80,7 @@ impl UnaryFactory<DecodedBatch, RecordBatch> for FetchingFilterFactory {
 /// - In an earlier read, some columns are still missing. The rows are
 ///   kept in the worker's state, with the filter columns read so far.
 ///   When the read ends, the state plans the next read, and the operator
-///   sends the row group back to this worker's fetcher.
+///   sends it to this worker's indexer.
 pub struct FetchingFilter {
     /// This worker's evaluators of the conditions, for each condition
     /// group of the plan.
@@ -87,13 +89,13 @@ pub struct FetchingFilter {
     /// that has passed its last read (see
     /// `FetchingFilterPlan::read_order_of_output_columns`).
     read_order_of_output_columns: Vec<usize>,
-    /// The state this operator shares with this worker's fetcher. The two
-    /// run on the same worker and never at the same time, so neither ever
-    /// waits for the lock.
+    /// The state this operator shares with this worker's
+    /// `FetchedRowGroupGate`. The two run on the same worker and never at
+    /// the same time, so neither ever waits for the lock.
     state: Arc<Mutex<FetchingFilterState>>,
-    /// Sends a row group back to this worker's fetcher for its next read.
-    /// The value sent is the row group's index in the table.
-    row_groups_needing_more_columns: MpscSender<usize>,
+    /// Sends the next read of a row group to this worker's indexer: more
+    /// columns of the row group, for the rows that passed so far.
+    later_reads: MpscSender<RowGroupBuffer>,
     /// Allocates the copies of the rows that pass.
     allocator: SlabAllocator,
     /// One bit for each row of the batch being checked. A bit is set while
@@ -197,8 +199,10 @@ impl Unary<DecodedBatch, RecordBatch> for FetchingFilter {
             }
         }
         read.rows_awaited -= row_count;
-        if read.rows_awaited == 0 && state.end_read(row_group_index) {
-            self.row_groups_needing_more_columns.send(row_group_index)?;
+        if read.rows_awaited == 0
+            && let Some(next_read) = state.end_read(row_group_index)
+        {
+            self.later_reads.send(next_read)?;
         }
         Ok(())
     }
@@ -223,8 +227,8 @@ impl Unary<DecodedBatch, RecordBatch> for FetchingFilter {
         let Some((&row_group_index, _)) = without_batch else {
             return Ok(WorkStatus::Pending);
         };
-        if state.end_read(row_group_index) {
-            self.row_groups_needing_more_columns.send(row_group_index)?;
+        if let Some(next_read) = state.end_read(row_group_index) {
+            self.later_reads.send(next_read)?;
         }
         Ok(WorkStatus::Ran)
     }
