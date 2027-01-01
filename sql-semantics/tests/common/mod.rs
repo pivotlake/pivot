@@ -7,6 +7,7 @@ pub mod documents;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray};
 use arrow_ord::sort::sort_to_indices;
+use arrow_schema::Schema;
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use dispatch::{Dispatch, values_input};
@@ -99,7 +100,15 @@ pub fn create_rows(row_count: usize) -> RecordBatch {
 }
 
 pub fn join_batches(batches: &[RecordBatch]) -> RecordBatch {
-    concat_batches(&batches[0].schema(), batches).unwrap()
+    // A column can be declared to have no NULLs in one batch, and still have some in others.
+    let fields = batches[0].schema_ref().fields().iter().enumerate();
+    let fields = fields.map(|(i, field)| {
+        let has_nulls = batches.iter().any(|batch| batch.column(i).null_count() > 0);
+        let is_nullable = field.is_nullable() || has_nulls;
+        field.as_ref().clone().with_nullable(is_nullable)
+    });
+    let schema = Schema::new(Vec::from_iter(fields));
+    concat_batches(&Arc::new(schema), batches).unwrap()
 }
 
 /// The rows of all `batches`, in the order of their first column.
