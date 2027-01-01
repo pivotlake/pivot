@@ -315,8 +315,8 @@ impl OpenPage {
         self.done < self.row_count
     }
 
-    /// A block takes less time than going to each selected row if at least so many of its rows are
-    /// selected.
+    /// A block takes less time than going to each selected row if at least so many of them are
+    /// close to each other.
     pub fn find_fewest_in_block(&self) -> (fewest: usize)
         ensures
             fewest > 0,

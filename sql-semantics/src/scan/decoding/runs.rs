@@ -232,6 +232,9 @@ const RUNS_LOOKED_AT: usize = 16;
 /// Runs with less numbers are short.
 pub const SHORT_RUN_LEN: usize = 32;
 
+/// A page has short runs if these have less numbers on average.
+const SHORT_ON_AVERAGE: usize = 64;
+
 /// Which of the numbers in the runs of a page is the next one. It does not have the bytes, so an
 /// operator can keep it until it gets to the later rows of the page.
 pub struct RunReader {
@@ -299,8 +302,8 @@ impl RunReader {
         self.width
     }
 
-    /// Whether the next runs have less than `SHORT_RUN_LEN` numbers on average. This only looks at
-    /// the first few of them, and returns false if `bytes` do not have that many complete runs.
+    /// Whether the next runs have less than `SHORT_ON_AVERAGE` numbers on average. This only looks
+    /// at the first few of them, and returns false if `bytes` do not have that many complete runs.
     pub fn has_short_runs(&self, bytes: &[u8]) -> bool
         requires
             self.is_in(bytes@),
@@ -317,7 +320,7 @@ impl RunReader {
             let run = reader.take_run(usize::MAX, usize::MAX, Ghost(bytes@));
             count = count.saturating_add(run.count());
         }
-        count < RUNS_LOOKED_AT * SHORT_RUN_LEN
+        count < RUNS_LOOKED_AT * SHORT_ON_AVERAGE
     }
 
     /// Reads the next numbers that are in one run, `most` at the most. There are none if `None` is

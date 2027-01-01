@@ -46,7 +46,7 @@ pub open spec fn has_value_at<T>(values: Seq<T>, position: nat, value: T) -> boo
 }
 
 /// How many positions are unpacked before their values are found.
-const POSITIONS_AT_ONCE: usize = 1024;
+const POSITIONS_AT_ONCE: usize = 512;
 
 /// How many places are written for a short run that repeats a value.
 const REPEATED_AT_ONCE: usize = 64;

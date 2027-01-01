@@ -20,7 +20,7 @@ use vstd::slice::slice_subrange;
 verus! {
 
 /// How many rows a block has at most. Their values should fit in the first cache of the worker.
-pub const BLOCK_LEN: usize = 1024;
+pub const BLOCK_LEN: usize = 2048;
 
 /// How many rows are picked at once.
 const GROUP_LEN: usize = 8;

@@ -18,7 +18,6 @@ use crate::pipeline::ring_memory::SlabValues;
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
-use crate::scan::decoding::picked_texts::are_few_picked;
 use crate::scan::decoding::split_bytes::SplitBytes;
 use crate::scan::decoding::split_runs::SplitRunReader;
 #[cfg(verus_only)]
@@ -320,9 +319,10 @@ impl ValueReader {
         match &self.kind {
             ReaderKind::Own(place) => T::can_pick(place, self.physical_type, column_type, picked),
             ReaderKind::Positions(reader) => {
-                // If most rows of short runs are picked, finding out which of them these are takes
+                // If many rows of short runs are picked, finding out which of them these are takes
                 // longer than reading all.
-                are_few_picked(picked) || !reader.reader.has_short_runs(&reader.piece)
+                let row_count = (picked[picked.len() - 1] - picked[0]) as usize + 1;
+                picked.len() <= row_count / 4 || !reader.reader.has_short_runs(&reader.piece)
             },
             ReaderKind::NoPositions => true,
         }

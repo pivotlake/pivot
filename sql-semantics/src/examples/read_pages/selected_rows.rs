@@ -26,6 +26,9 @@ const LONG_STRETCH: usize = 64;
 /// Stretches of rows are long if so many of these follow each other on average.
 const MANY_NEIGHBORS: usize = 32;
 
+/// The fewest selected rows that are worth a block have to be this close to each other.
+const ROWS_OF_FEWEST: usize = 1024;
+
 /// The rows of a block with at most so many are all looked at to find those that are selected.
 const SHORT_BLOCK: usize = 16;
 
@@ -79,7 +82,8 @@ pub enum NextRows {
 }
 
 /// Finds out how to read the selected rows from the one at `start` on, where the page has
-/// `rows_left` from that on. A block has at least `fewest_in_block` of them.
+/// `rows_left` from that on. A block has at least `fewest_in_block` of them, in its first
+/// `ROWS_OF_FEWEST` rows.
 #[inline(always)]
 pub fn find_next_rows(
     positions: &[u32],
@@ -126,8 +130,13 @@ pub fn find_next_rows(
             positions_are_apart(positions@, start as int, start + LONG_STRETCH - 1);
         }
     }
+    let rows_of_fewest = if block_len < ROWS_OF_FEWEST {
+        block_len
+    } else {
+        ROWS_OF_FEWEST
+    };
     if !is_long && fewest_in_block <= left && ((positions[start + (fewest_in_block - 1)]
-        - first) as usize) < block_len {
+        - first) as usize) < rows_of_fewest {
         NextRows::Block(count_in_block(positions, start, block_len))
     } else {
         let most = if rows_left < left {
