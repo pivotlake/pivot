@@ -2,8 +2,7 @@
 
 #[cfg(verus_only)]
 use super::{
-    LOADED_BYTES, a_group_is_there, add_small_to_bits, number_of_group, sum_of_eight,
-    sum_of_packed, sum_with_next_group,
+    a_group_is_there, add_small_to_bits, sum_of_eight, sum_of_packed, sum_with_next_group,
 };
 #[cfg(verus_only)]
 use crate::facts::differences::{add_to_bits, small_numbers_are_their_bits};
@@ -11,7 +10,11 @@ use crate::facts::differences::{add_to_bits, small_numbers_are_their_bits};
 use crate::facts::packed_bits::{bits_are_shifted_out, number_is_bounded, number_is_in_window};
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
-use crate::scan::decoding::packed_numbers::{GROUP_LEN, create_mask};
+#[cfg(verus_only)]
+use crate::scan::decoding::constant_width::{LOADED_BYTES, number_of_group};
+#[cfg(verus_only)]
+use crate::scan::decoding::packed_numbers::GROUP_LEN;
+use crate::scan::decoding::packed_numbers::create_mask;
 #[cfg(verus_only)]
 use crate::scan::delta_encoding::bits_of;
 use crate::simd::avx2::{

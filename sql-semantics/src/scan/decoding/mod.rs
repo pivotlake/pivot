@@ -11,6 +11,7 @@
 //! - `marks` reads the levels as a bit for each row, and `one_bit_levels` those that are 0 or 1.
 //!   `marked_values` moves the values of a page to the rows that have one.
 //! - `packed_numbers` reads the numbers of a run, and `varints` those with a length of their own.
+//!   `constant_width` has the instructions that read eight of them at once.
 //!   `number_groups` is for the numbers of very short runs, and `number_sums` for those of which
 //!   only the sum is needed.
 //! - `value_tables` finds the values of a dictionary for many positions at once.
@@ -20,6 +21,7 @@
 //! - `signed_numbers` reads decimals.
 //! - `variants` reads the values of variants, and finds a field without reading the others.
 
+pub mod constant_width;
 pub mod differences;
 pub mod joined_buffers;
 pub mod marked_values;

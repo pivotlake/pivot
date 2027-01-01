@@ -9,6 +9,9 @@ use crate::pipeline::blocks::write_block;
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
 use crate::pipeline::bytes::{read_u16, read_u64};
+use crate::scan::decoding::constant_width::{ConstantWidthReader, LOADED_BYTES, can_read_at_once};
+#[cfg(verus_only)]
+use crate::scan::decoding::constant_width::{are_in_four_bytes, number_of_group};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::packed_number;
 #[cfg(verus_only)]
@@ -396,6 +399,27 @@ fn read_group<const WIDTH: u32>(bytes: &[u8], start: usize) -> (numbers: [u32; G
     ]
 }
 
+/// Whether a `ConstantWidthReader` takes less time for numbers with so many bits than the code that
+/// the compiler makes of `read_group`. That is good enough for very few bits, and for whole bytes.
+#[inline(always)]
+fn is_faster_at_once(width: u32) -> (is_faster: bool)
+    ensures
+        is_faster ==> are_in_four_bytes(width),
+{
+    3 < width && width != 8 && width != 16 && can_read_at_once(width) && width < 32
+}
+
+proof fn numbers_fit_into_32_bits(bytes: Seq<u8>, first_bit: nat, width: u32)
+    requires
+        width <= 32,
+    ensures
+        number_at_bit(bytes, first_bit, width as nat) <= u32::MAX,
+{
+    lemma_pow2_pos(width as nat);
+    lemma_pow2_strictly_increases(width as nat, 33);
+    lemma2_to64();
+}
+
 /// Unpacks the numbers from the start of the group at `first_group` on, and returns how many. It
 /// leaves out those near the end of `bytes`, and those that do not fill a group. With a constant
 /// width, the compiler knows where in the bytes of a group each number is.
@@ -428,9 +452,15 @@ fn unpack_groups<const WIDTH: u32>(bytes: &[u8], first_group: usize, numbers: &m
     } else {
         groups_wanted
     };
+    let reader = if is_faster_at_once(WIDTH) {
+        Some(ConstantWidthReader::<WIDTH>::create())
+    } else {
+        None
+    };
     for group in 0..group_count
         invariant
             0 < width == WIDTH <= MAX_WIDTH,
+            reader matches Some(reader) ==> reader.is_valid(),
             8 <= bytes.len(),
             groups_in_bytes == (bytes.len() - 8) / width as int,
             first_group + group_count <= groups_in_bytes,
@@ -454,14 +484,34 @@ fn unpack_groups<const WIDTH: u32>(bytes: &[u8], first_group: usize, numbers: &m
             ;
         }
         let start = place * width;
-        let block = read_group::<WIDTH>(bytes, start);
-        write_block(numbers, GROUP_LEN * group, block);
+        let ghost before = numbers@;
+        match &reader {
+            Some(reader) if width + LOADED_BYTES <= bytes.len() - start => {
+                reader.unpack(bytes, start, numbers, GROUP_LEN * group);
+            },
+            _ => {
+                let block = read_group::<WIDTH>(bytes, start);
+                write_block(numbers, GROUP_LEN * group, block);
+                assert forall|i: int| 0 <= i < GROUP_LEN implies #[trigger] numbers[GROUP_LEN
+                    * group + i] == number_of_group(bytes@, WIDTH, start, i) as u32 by {
+                    assert(numbers[GROUP_LEN * group + i] == block[i]);
+                }
+            },
+        }
         proof {
             assert forall|i: int| 0 <= i < GROUP_LEN * (group + 1) implies #[trigger] numbers[i]
                 == packed_number(bytes@, WIDTH as nat, GROUP_LEN * first_group + i) by {
                 let in_group = i - GROUP_LEN * group;
-                if in_group >= 0 {
-                    assert(numbers[i] == block[in_group]);
+                if in_group < 0 {
+                    assert(numbers[i] == before[i]);
+                } else {
+                    assert(numbers[GROUP_LEN * group + in_group] == number_of_group(
+                        bytes@,
+                        WIDTH,
+                        start,
+                        in_group,
+                    ) as u32);
+                    numbers_fit_into_32_bits(bytes@, (8 * start + in_group * WIDTH) as nat, WIDTH);
                     assert((GROUP_LEN * first_group + i) * width == 8 * start + in_group * width)
                         by (nonlinear_arith)
                         requires
