@@ -103,10 +103,19 @@ fn add_up_one_by_one<const WIDTH: u32>(
     let width = WIDTH as usize;
     // The numbers at the same place of all groups are added up, so that the compiler can add
     // several of them at once.
-    let mut sums = [0u64;GROUP_LEN];
+    let mut sums: [u64; GROUP_LEN] = [0, 0, 0, 0, 0, 0, 0, 0];
     let ghost mut added = Seq::new(GROUP_LEN as nat, |i: int| 0int);
     proof {
         small_numbers_are_their_bits(0);
+        assert forall|i: int| 0 <= i < GROUP_LEN implies #[trigger] sums[i] == bits_of(
+            added[i],
+        ) by {
+            assert(sums[i] == 0u64) by {
+                assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i
+                    == 7);
+            }
+            assert(added[i] == 0);
+        }
     }
     for group in 0..group_count
         invariant
