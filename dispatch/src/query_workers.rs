@@ -10,9 +10,9 @@
 //!
 //! The first dataflow has every worker. Each one launched after it takes the
 //! upper half of the widest range any dataflow holds, and when a dataflow is
-//! dropped on every worker its range goes to the dataflow next to it. Once
-//! every range is a single worker, a new dataflow shares the range that the
-//! fewest dataflows hold.
+//! dropped on every worker its range goes to the dataflow next to it. No
+//! range is halved below [`FEWEST_WORKERS_OF_A_DATAFLOW`]: once none can be
+//! halved, a new dataflow shares the range that the fewest dataflows hold.
 //!
 //! A range is of positions within a node, and every node uses the same one,
 //! so each node always keeps a worker for every dataflow: stealing and
@@ -22,6 +22,12 @@ use crate::waker::WakerSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// The fewest workers of a node a dataflow is given while the node has that
+/// many. A stage may keep one worker from receiving from a queue the others
+/// share, as a compaction keeps its coordinator from encoding, and such a
+/// queue needs another worker of the dataflow to receive from it.
+const FEWEST_WORKERS_OF_A_DATAFLOW: usize = 2;
 
 /// The workers of every node that take one dataflow's shared work. Shared by
 /// the dataflow's instances on all workers, and given back to the pool when
@@ -99,7 +105,7 @@ impl WorkerShares {
             .max_by_key(|&share| (shares[share].workers.len(), std::cmp::Reverse(share)));
         let (share, workers) = match widest {
             None => (0, 0..self.workers_per_node),
-            Some(widest) if shares[widest].workers.len() >= 2 => {
+            Some(widest) if shares[widest].workers.len() >= 2 * FEWEST_WORKERS_OF_A_DATAFLOW => {
                 let Range { start, end } = shares[widest].workers.clone();
                 let middle = start + (end - start).div_ceil(2);
                 shares[widest].workers = start..middle;
@@ -235,26 +241,26 @@ mod tests {
 
     #[test]
     fn every_node_gives_a_dataflow_the_same_positions() {
-        let waker = Arc::new(WorkerWaker::new(2));
-        let shares = WorkerShares::new(2, WakerSet::new(vec![waker.clone(), waker], 2));
+        let waker = Arc::new(WorkerWaker::new(4));
+        let shares = WorkerShares::new(4, WakerSet::new(vec![waker.clone(), waker], 4));
         let first = shares.assign_workers();
 
         let second = shares.assign_workers();
 
-        assert_eq!(workers_of(&first, 4), [0, 2]);
-        assert_eq!(workers_of(&second, 4), [1, 3]);
+        assert_eq!(workers_of(&first, 8), [0, 1, 4, 5]);
+        assert_eq!(workers_of(&second, 8), [2, 3, 6, 7]);
     }
 
     #[test]
-    fn dataflows_beyond_the_worker_count_share_a_worker() {
-        let shares = shares_of_one_node(2);
+    fn a_dataflow_shares_a_range_once_none_can_be_halved() {
+        let shares = shares_of_one_node(4);
         let first = shares.assign_workers();
         let second = shares.assign_workers();
 
         let third = shares.assign_workers();
 
-        assert_eq!(workers_of(&first, 2), [0]);
-        assert_eq!(workers_of(&second, 2), [1]);
-        assert_eq!(workers_of(&third, 2), [0]);
+        assert_eq!(workers_of(&first, 4), [0, 1]);
+        assert_eq!(workers_of(&second, 4), [2, 3]);
+        assert_eq!(workers_of(&third, 4), [0, 1]);
     }
 }
