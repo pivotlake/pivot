@@ -1,6 +1,6 @@
 //! Finds empty texts that follow each other. Each of them only has its length in the page.
 
-use super::load_ahead;
+use super::kinds::TextKind;
 #[cfg(verus_only)]
 use super::{has_text_of_part, is_part_at};
 #[cfg(verus_only)]
@@ -26,7 +26,7 @@ pub open spec fn are_empty_texts(bytes: Seq<u8>, start: int, count: nat) -> bool
 
 /// How many of the next texts are empty, where the first of them starts at `start`. There can be
 /// more than these, as it stops if one of the next `TEXTS_AT_ONCE` is not.
-pub fn count_empty_texts(bytes: &[u8], start: usize, most: usize) -> (count: usize)
+pub fn count_empty_texts(bytes: &[u8], start: usize, most: usize, kind: TextKind) -> (count: usize)
     requires
         start <= bytes.len(),
     ensures
@@ -43,7 +43,7 @@ pub fn count_empty_texts(bytes: &[u8], start: usize, most: usize) -> (count: usi
             are_empty_texts(bytes@, start as int, count as nat),
         decreases most - count,
     {
-        load_ahead(bytes, next);
+        kind.load_ahead(bytes, next);
         count += TEXTS_AT_ONCE;
         next += BYTES_AT_ONCE;
     }

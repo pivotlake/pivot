@@ -11,11 +11,11 @@ use crate::pipeline::views::bytes_of_buffers;
 #[cfg(verus_only)]
 use crate::scan::decoding::picked_texts::picked_text;
 use crate::scan::decoding::split_bytes::SplitBytes;
+use crate::scan::decoding::texts::{TextKind, read_texts, skip_texts};
 #[cfg(verus_only)]
 use crate::scan::decoding::texts::{
     a_text_stays, has_buffers_of, has_buffers_of_all_before, is_view_of, keeps_buffers,
 };
-use crate::scan::decoding::texts::{read_texts, skip_texts};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{text_at, text_start};
 use bytes::Bytes;
@@ -32,6 +32,7 @@ verus! {
 pub fn read_text_stretches(
     bytes: &SplitBytes,
     start: usize,
+    kind: TextKind,
     picked: &[u32],
     places: &mut [u128],
     buffers: &mut Vec<Bytes>,
@@ -97,7 +98,7 @@ pub fn read_text_stretches(
         proof {
             positions_are_apart(picked@, 0, done as int);
         }
-        next = read_texts(bytes, next, places_here, buffers, Ghost(first_here as int))?;
+        next = read_texts(bytes, next, kind, places_here, buffers, Ghost(first_here as int))?;
         proof {
             let buffers = bytes_of_buffers(buffers@);
             has_buffers_of_all_before(buffers, buffers_before, first_buffers);
@@ -124,7 +125,7 @@ pub fn read_text_stretches(
                 assert(picked[done - 1] < picked[done as int]);
             }
             let left_out = (picked[done] - picked[done - 1]) as usize - 1;
-            next = skip_texts(bytes, next, left_out, Ghost(first_here + count))?;
+            next = skip_texts(bytes, next, kind, left_out, Ghost(first_here + count))?;
         }
     }
     Ok(next)

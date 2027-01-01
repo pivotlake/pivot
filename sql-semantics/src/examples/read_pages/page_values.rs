@@ -45,9 +45,9 @@ use crate::scan::decoding::signed_numbers::read_signed_number_at;
 use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
 use crate::scan::decoding::split_bytes::is_part_at;
+use crate::scan::decoding::texts::{TextKind, read_texts, skip_texts};
 #[cfg(verus_only)]
 use crate::scan::decoding::texts::{has_buffers_of, is_view_of, keeps_buffers};
-use crate::scan::decoding::texts::{read_texts, skip_texts};
 use crate::scan::numbers_in_place::NumbersInPlace;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
@@ -314,7 +314,7 @@ pub enum ValuePlace {
     /// Each value has the same number of bits.
     SameLength,
     /// Each text follows its length, and that of the next one is at this place.
-    Texts(usize),
+    Texts { next: usize, kind: TextKind },
     /// The page starts with the lengths of all texts.
     TextsAfterLengths(TextsAfterLengths),
     /// Integers are stored as the differences between them.
@@ -326,7 +326,7 @@ pub enum ValuePlace {
 impl ValuePlace {
     pub open spec fn encoding(&self) -> ValueEncoding {
         match self {
-            ValuePlace::SameLength | ValuePlace::Texts(_) => ValueEncoding::Plain,
+            ValuePlace::SameLength | ValuePlace::Texts { .. } => ValueEncoding::Plain,
             ValuePlace::TextsAfterLengths(_) => ValueEncoding::DeltaLengthByteArray,
             ValuePlace::Integers(_) => ValueEncoding::DeltaBinaryPacked,
             ValuePlace::Runs(_) => ValueEncoding::Rle,
@@ -337,7 +337,7 @@ impl ValuePlace {
     pub open spec fn is_at(&self, values: Seq<u8>, physical_type: PhysicalType, i: nat) -> bool {
         match self {
             ValuePlace::SameLength => true,
-            ValuePlace::Texts(next) => {
+            ValuePlace::Texts { next, .. } => {
                 &&& physical_type is ByteArray
                 &&& text_start(values, i) == Some(*next as nat)
             },
@@ -375,7 +375,9 @@ impl ValuePlace {
             },
     {
         match (page, physical_type) {
-            (PageBytes::Plain(_), PhysicalType::ByteArray) => Ok(ValuePlace::Texts(0)),
+            (PageBytes::Plain(_), PhysicalType::ByteArray) => {
+                Ok(ValuePlace::Texts { next: 0, kind: TextKind::find(values) })
+            },
             (PageBytes::Plain(_), _) => Ok(ValuePlace::SameLength),
             (PageBytes::DeltaBinaryPacked(_), _) => {
                 Ok(ValuePlace::Integers(DifferenceReader::new(BytesToRead::Split(values))?))
@@ -420,8 +422,8 @@ impl ValuePlace {
             ValuePlace::Integers(reader) => {
                 reader.skip(BytesToRead::Split(values), count, Ghost(first as nat))?;
             },
-            ValuePlace::Texts(next) => {
-                *next = skip_texts(values, *next, count, Ghost(first as int))?;
+            ValuePlace::Texts { next, kind } => {
+                *next = skip_texts(values, *next, *kind, count, Ghost(first as int))?;
             },
             ValuePlace::TextsAfterLengths(texts) => {
                 texts.skip(values, first, count)?;
@@ -1354,8 +1356,8 @@ impl HeldValue for u128 {
     ) -> Result<(), UnaryError> {
         reveal(value_of_page);
         match place {
-            ValuePlace::Texts(next) => {
-                *next = read_texts(values, *next, places, buffers, Ghost(first as int))?;
+            ValuePlace::Texts { next, kind } => {
+                *next = read_texts(values, *next, *kind, places, buffers, Ghost(first as int))?;
             },
             ValuePlace::TextsAfterLengths(texts) => {
                 texts.read(values, first, places, buffers)?;
@@ -1380,7 +1382,7 @@ impl HeldValue for u128 {
         picked: &[u32],
     ) -> bool {
         match place {
-            ValuePlace::Texts(_) => have_long_stretches(picked),
+            ValuePlace::Texts { .. } => have_long_stretches(picked),
             ValuePlace::TextsAfterLengths(_) => are_few_picked(picked),
             _ => false,
         }
@@ -1397,8 +1399,8 @@ impl HeldValue for u128 {
     ) -> Result<(), UnaryError> {
         reveal(value_of_page);
         match place {
-            ValuePlace::Texts(next) => {
-                *next = read_text_stretches(values, *next, picked, places, buffers, first)?;
+            ValuePlace::Texts { next, kind } => {
+                *next = read_text_stretches(values, *next, *kind, picked, places, buffers, first)?;
             },
             ValuePlace::TextsAfterLengths(texts) => {
                 texts.read_picked(values, first, picked, places, buffers)?;

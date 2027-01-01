@@ -2,6 +2,7 @@
 //! as the buffers of the page become buffers of the column.
 
 mod empty;
+mod kinds;
 
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
@@ -32,22 +33,12 @@ use dispatch::UnaryError;
 use empty::count_empty_texts;
 #[cfg(verus_only)]
 use empty::has_empty_texts;
+use kinds::PREFETCHES_MORE;
+pub use kinds::TextKind;
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;
 
 verus! {
-
-/// How far ahead of the next text its page is loaded. The place of a text is only known once the
-/// one before it was read, so the processor cannot do this itself.
-const PREFETCHED_BYTES: usize = if PREFETCHES_MORE {
-    8192
-} else {
-    4096
-};
-
-/// Whether that also loads the 64 bytes after these. A processor that can wait for more places of
-/// its memory at the same time gains from this.
-const PREFETCHES_MORE: bool = cfg!(target_arch = "x86_64");
 
 /// If the lengths of all texts are known, this is the number of texts that are left out between the
 /// next one and the one to load. Only processors that gain from `PREFETCHES_MORE` do this.
@@ -55,20 +46,6 @@ const TEXTS_AHEAD: usize = 128;
 
 /// If so many texts that follow each other are empty, the next ones are likely to be empty too.
 const MANY_EMPTY: usize = 16;
-
-/// Loads the page ahead of the text that starts at `next`.
-#[inline(always)]
-fn load_ahead(bytes: &[u8], next: usize)
-    requires
-        next <= bytes.len(),
-{
-    if bytes.len() - next > PREFETCHED_BYTES + 64 {
-        prefetch(bytes, next + PREFETCHED_BYTES);
-        if PREFETCHES_MORE {
-            prefetch(bytes, next + PREFETCHED_BYTES + 64);
-        }
-    }
-}
 
 /// Whether `bytes` are the buffer with this number, or can become it as the next one.
 pub open spec fn can_be_buffer(buffers: Seq<Seq<u8>>, number: int, bytes: Seq<u8>) -> bool {
@@ -194,6 +171,7 @@ pub fn add_buffer(buffers: &mut Vec<Bytes>, number: u32, buffer: &Bytes)
 pub fn read_texts(
     bytes: &SplitBytes,
     start: usize,
+    kind: TextKind,
     places: &mut [u128],
     buffers: &mut Vec<Bytes>,
     first: Ghost<int>,
@@ -250,6 +228,7 @@ pub fn read_texts(
         let read = read_texts_in_buffer(
             buffer,
             offset,
+            kind,
             rest,
             number,
             Ghost(all),
@@ -345,6 +324,7 @@ proof fn has_text_of_part(all: Seq<u8>, bytes: Seq<u8>, part_start: int, start: 
 fn read_texts_in_buffer(
     bytes: &[u8],
     start: usize,
+    kind: TextKind,
     places: &mut [u128],
     buffer: u32,
     all: Ghost<Seq<u8>>,
@@ -428,7 +408,7 @@ fn read_texts_in_buffer(
             if bytes.len() - next < 4 {
                 return Ok(TextsRead { count: i, end: next, needs_buffer });
             }
-            load_ahead(bytes, next);
+            kind.load_ahead(bytes, next);
             let len = read_u32(bytes, next);
             let start = next + 4;
             if bytes.len() - start < len as usize {
@@ -438,7 +418,11 @@ fn read_texts_in_buffer(
             proof {
                 has_text_of_part(all@, bytes@, part_start@, next as int, (first@ + i) as nat);
             }
-            places[i] = create_view_of_any_length(bytes, start, len, buffer);
+            places[i] = if kind.are_mixed {
+                create_view_of_any_length(bytes, start, len, buffer)
+            } else {
+                create_view(bytes, start, len, buffer)
+            };
             if len > MOST_BYTES_IN_VIEW {
                 needs_buffer = true;
             }
@@ -446,7 +430,7 @@ fn read_texts_in_buffer(
         }
         done = end_of_block;
         if next - start_of_block == 4 * MANY_EMPTY {
-            let count = count_empty_texts(bytes, next, len - done);
+            let count = count_empty_texts(bytes, next, len - done, kind);
             let ghost before = places@;
             let (_, rest) = places.split_at_mut(done);
             let (empty, _) = rest.split_at_mut(count);
@@ -572,8 +556,13 @@ fn add_to_position(position: usize, count: usize) -> (result: Result<usize, Unar
 }
 
 /// Leaves out `count` texts, and returns where the one after them starts.
-pub fn skip_texts(bytes: &SplitBytes, start: usize, count: usize, first: Ghost<int>) -> (result:
-    Result<usize, UnaryError>)
+pub fn skip_texts(
+    bytes: &SplitBytes,
+    start: usize,
+    kind: TextKind,
+    count: usize,
+    first: Ghost<int>,
+) -> (result: Result<usize, UnaryError>)
     requires
         0 <= first@,
         text_start(bytes.bytes(), first@ as nat) == Some(start as nat),
@@ -599,6 +588,7 @@ pub fn skip_texts(bytes: &SplitBytes, start: usize, count: usize, first: Ghost<i
         let (skipped, end) = skip_texts_in_buffer(
             buffer,
             offset,
+            kind,
             count - done,
             Ghost(all),
             Ghost(next - offset),
@@ -622,6 +612,7 @@ pub fn skip_texts(bytes: &SplitBytes, start: usize, count: usize, first: Ghost<i
 fn skip_texts_in_buffer(
     bytes: &[u8],
     start: usize,
+    kind: TextKind,
     most: usize,
     all: Ghost<Seq<u8>>,
     part_start: Ghost<int>,
@@ -665,7 +656,7 @@ fn skip_texts_in_buffer(
             if bytes.len() - next < 4 {
                 return (i, next);
             }
-            load_ahead(bytes, next);
+            kind.load_ahead(bytes, next);
             let len = read_u32(bytes, next) as usize;
             let start = next + 4;
             if bytes.len() - start < len {
@@ -678,7 +669,7 @@ fn skip_texts_in_buffer(
         }
         done = end_of_block;
         if next - start_of_block == 4 * MANY_EMPTY {
-            let count = count_empty_texts(bytes, next, most - done);
+            let count = count_empty_texts(bytes, next, most - done, kind);
             proof {
                 let next_text = (first@ + done) as nat;
                 has_empty_texts(all@, bytes@, part_start@, next as int, next_text, count as nat);
