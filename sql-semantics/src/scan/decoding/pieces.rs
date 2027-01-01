@@ -134,6 +134,29 @@ impl<'a> Piece<'a> {
         Ok(())
     }
 
+    /// The same for the bytes from `start` on, but not more than the next `most` of them. Returns
+    /// how many it has at least.
+    pub fn go_to_some(&mut self, all: BytesToRead<'a>, start: usize, most: usize) -> (result:
+        Result<usize, UnaryError>)
+        requires
+            old(self).is_of(all.bytes()),
+            start <= all.bytes().len(),
+        ensures
+            result matches Ok(count) ==> {
+                &&& final(self).is_of(all.bytes())
+                &&& final(self).has(start as int, count as int)
+            },
+    {
+        let left = all.count_bytes()? - start;
+        let count = if left < most {
+            left
+        } else {
+            most
+        };
+        self.go_to(all, start, count)?;
+        Ok(count)
+    }
+
     #[inline(never)]
     fn find(all: BytesToRead<'a>, start: usize, count: usize) -> (result: Result<Self, UnaryError>)
         requires

@@ -626,3 +626,30 @@ fn reads_pages_that_are_larger_than_a_buffer() {
 
     dispatch.exit();
 }
+
+/// Even a list of 4 bytes for each text of the page is longer than a buffer of the ring.
+#[test]
+fn reads_a_page_with_more_lengths_than_a_buffer_has_room_for() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let row_count = 600_000;
+    let texts = (0..row_count).map(|row| format!("{row} ").repeat(row % 4));
+    let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
+    let (rows, types) = create_batch(vec![(Type::Utf8, texts)], false);
+    let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
+        set_encoding(properties, [1], Encoding::DELTA_LENGTH_BYTE_ARRAY)
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(row_count))
+            .set_data_page_size_limit(64 << 20)
+            .set_data_page_row_count_limit(row_count)
+    });
+    let selected = Vec::from_iter((0..row_count as u32).filter(|&row| is_selected(row)));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let columns = Projection::columns(0..types.len());
+
+    assert_reads_table(&dispatch, &table, &types);
+    let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+    dispatch.exit();
+
+    let expected = take_record_batch(&rows, &UInt32Array::from(selected)).unwrap();
+    assert_same_columns(&read.unwrap(), &expected);
+}

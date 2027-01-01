@@ -244,6 +244,16 @@ pub assume_specification<T: Copy>[ SlabColumn::<T>::push ](column: &mut SlabColu
         final(column).capacity() == old(column).capacity(),
 ;
 
+/// Leaves out all values, so that the column can get others in the same place.
+#[verifier::external_body]
+pub fn clear_slab_column<T: Copy>(column: &mut SlabColumn<T>)
+    ensures
+        final(column).values() == Seq::<T>::empty(),
+        final(column).capacity() == old(column).capacity(),
+{
+    trusted_body!(column.len = 0)
+}
+
 /// Adds `count` values, which are what the caller leaves in `added`.
 pub assume_specification<T: Copy>[ SlabColumn::<T>::spare_mut ](
     column: &mut SlabColumn<T>,

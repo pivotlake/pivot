@@ -2,7 +2,7 @@
 
 use dispatch::arrays::SlabColumn;
 use dispatch::memory::{MultiSlabBuffer, SlabBuffer, init_test_free_pool};
-use sql_semantics::pipeline::ring_memory::{SlabAllocator, create_slab_column};
+use sql_semantics::pipeline::ring_memory::{SlabAllocator, clear_slab_column, create_slab_column};
 
 const BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
@@ -32,6 +32,24 @@ fn a_column_has_what_was_added() {
     assert_eq!(nothing_added, 0);
     assert_eq!(column.len(), numbers.len());
     assert_eq!(column.as_slice(), numbers);
+}
+
+#[test]
+fn a_cleared_column_gets_other_values() {
+    init_test_free_pool(4);
+    let mut allocator = SlabAllocator::new(false);
+    let mut column = SlabColumn::with_capacity(&mut allocator, 1_000);
+    column.spare_mut(1_000).fill(1_u32);
+
+    clear_slab_column(&mut column);
+    let was_empty = column.is_empty();
+    column.push(2);
+    column.spare_mut(999).fill(3);
+
+    assert!(was_empty);
+    assert_eq!(column.len(), 1_000);
+    assert_eq!(column.as_slice()[0], 2);
+    assert!(column.as_slice()[1..].iter().all(|&number| number == 3));
 }
 
 #[test]

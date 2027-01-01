@@ -12,7 +12,9 @@
 //! - `packed_numbers` reads the numbers of a run, and `varints` those with a length of their own.
 //! - `value_tables` finds the values of a dictionary for many positions at once.
 //! - `differences` reads numbers that are stored as the differences between them.
-//! - `texts` finds the texts of a page, and `signed_numbers` reads decimals.
+//! - `texts` finds the texts of a page, `text_lengths` reads their lengths if the page has these
+//!   first, and `picked_texts` then finds the texts of selected rows.
+//! - `signed_numbers` reads decimals.
 //! - `variants` reads the values of variants, and finds a field without reading the others.
 
 pub mod differences;
@@ -27,6 +29,7 @@ pub mod runs;
 pub mod signed_numbers;
 pub mod split_bytes;
 pub mod split_runs;
+pub mod text_lengths;
 pub mod texts;
 pub mod value_tables;
 pub mod variants;

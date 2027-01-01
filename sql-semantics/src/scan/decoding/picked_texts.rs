@@ -10,14 +10,15 @@ use crate::pipeline::views::{MOST_BYTES_IN_VIEW, create_view};
 use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
 use crate::scan::decoding::split_bytes::is_part_at;
+use crate::scan::decoding::text_lengths::add_lengths;
+#[cfg(verus_only)]
+use crate::scan::decoding::text_lengths::{are_lengths_from, starts_after_lengths};
 #[cfg(verus_only)]
 use crate::scan::decoding::texts::{
     a_text_stays, can_be_buffer, has_buffers_of, has_buffers_of_all_before, is_view_of,
-    keeps_buffers, starts_after_lengths, with_buffer,
+    keeps_buffers, with_buffer,
 };
-use crate::scan::decoding::texts::{
-    add_buffer, add_lengths, create_view_of_buffer, find_buffer_number,
-};
+use crate::scan::decoding::texts::{add_buffer, create_view_of_buffer, find_buffer_number};
 #[cfg(verus_only)]
 use crate::scan::delta_encoding::text_after_lengths;
 #[cfg(verus_only)]
@@ -67,7 +68,7 @@ impl TextPlace {
 }
 
 /// Which text the row at `picked[i]` has if the first of these rows has the one at `first`.
-pub open spec fn picked_text(first: usize, picked: Seq<u32>, i: int) -> nat {
+pub open spec fn picked_text(first: nat, picked: Seq<u32>, i: int) -> nat {
     (first + (picked[i] - picked[0])) as nat
 }
 
@@ -78,22 +79,24 @@ spec fn are_places_in(texts: Seq<TextPlace>, bytes: Seq<u8>) -> bool {
 }
 
 /// Creates the views of the texts for the rows at `picked`, where the first of them has the text at
-/// `first`, for a column with these `buffers`. That text starts at `start`. Returns where the text
-/// after the last one starts. Fails if there are less texts.
+/// `first`, for a column with these `buffers`. That text starts at `start`, and its length is the
+/// first of `lengths`. Returns where the text after the last one starts. Fails if there are less
+/// texts.
 ///
 /// The column gets the buffers of `bytes` that have its longer texts. It only copies a text that
 /// is split over several of them.
 pub fn pick_texts_after_lengths(
     bytes: &SplitBytes,
-    lengths: &[u64],
+    lengths: &[u32],
     start: usize,
     picked: &[u32],
     places: &mut [u128],
     buffers: &mut Vec<Bytes>,
-    first: usize,
+    first: Ghost<nat>,
 ) -> (result: Result<usize, UnaryError>)
     requires
-        starts_after_lengths(bytes.bytes(), lengths@, first as int, start as int),
+        are_lengths_from(bytes.bytes(), lengths@, first@ as int),
+        starts_after_lengths(bytes.bytes(), first@ as int, start as int),
         0 < picked.len() == old(places).len(),
         is_ascending(picked@),
     ensures
@@ -102,12 +105,12 @@ pub fn pick_texts_after_lengths(
             let all = bytes.bytes();
             let buffers_after = bytes_of_buffers(final(buffers)@);
             let row_count = picked[picked.len() - 1] - picked[0] + 1;
-            &&& starts_after_lengths(all, lengths@, first + row_count, end as int)
+            &&& starts_after_lengths(all, first@ + row_count, end as int)
             &&& has_buffers_of(buffers_after, bytes_of_buffers(old(buffers)@))
             &&& forall|i: int|
                 0 <= i < final(places).len() ==> is_view_of(
                     #[trigger] final(places)[i],
-                    text_after_lengths(all, picked_text(first, picked@, i)),
+                    text_after_lengths(all, picked_text(first@, picked@, i)),
                     buffers_after,
                 )
         },
@@ -128,18 +131,14 @@ pub fn pick_texts_after_lengths(
             byte_count == all.len(),
             done <= len == picked.len() == places.len() == old(places).len(),
             is_ascending(picked@),
-            starts_after_lengths(
-                all,
-                lengths@,
-                first + rows_before(picked@, done as int),
-                next as int,
-            ),
+            are_lengths_from(all, lengths@, first@ as int),
+            starts_after_lengths(all, first@ + rows_before(picked@, done as int), next as int),
             has_buffers_of(bytes_of_buffers(buffers@), first_buffers),
             first_buffers == bytes_of_buffers(old(buffers)@),
             forall|i: int|
                 0 <= i < done ==> is_view_of(
                     #[trigger] places[i],
-                    text_after_lengths(all, picked_text(first, picked@, i)),
+                    text_after_lengths(all, picked_text(first@, picked@, i)),
                     bytes_of_buffers(buffers@),
                 ),
         decreases len - done,
@@ -151,7 +150,6 @@ pub fn pick_texts_after_lengths(
         };
         next = find_texts(
             lengths,
-            first,
             picked,
             done,
             next,
@@ -159,6 +157,7 @@ pub fn pick_texts_after_lengths(
             &mut texts,
             count,
             Ghost(all),
+            first,
         )?;
         let ghost earlier = places@;
         let ghost buffers_before = bytes_of_buffers(buffers@);
@@ -174,7 +173,7 @@ pub fn pick_texts_after_lengths(
             has_buffers_of_all_before(buffers, buffers_before, first_buffers);
             assert forall|i: int| 0 <= i < done + count implies is_view_of(
                 #[trigger] places[i],
-                text_after_lengths(all, picked_text(first, picked@, i)),
+                text_after_lengths(all, picked_text(first@, picked@, i)),
                 buffers,
             ) by {
                 if i < done {
@@ -204,8 +203,7 @@ spec fn rows_before(picked: Seq<u32>, done: int) -> int {
 /// text of the row after the one before them starts at `next`. Returns the same for the last of
 /// them.
 fn find_texts(
-    lengths: &[u64],
-    first: usize,
+    lengths: &[u32],
     picked: &[u32],
     done: usize,
     next: usize,
@@ -213,30 +211,22 @@ fn find_texts(
     texts: &mut [TextPlace; TEXTS_AT_ONCE],
     count: usize,
     all: Ghost<Seq<u8>>,
+    first: Ghost<nat>,
 ) -> (result: Result<usize, UnaryError>)
     requires
         byte_count == all@.len(),
         count <= TEXTS_AT_ONCE,
         done + count <= picked.len(),
         is_ascending(picked@),
-        starts_after_lengths(
-            all@,
-            lengths@,
-            first + rows_before(picked@, done as int),
-            next as int,
-        ),
+        are_lengths_from(all@, lengths@, first@ as int),
+        starts_after_lengths(all@, first@ + rows_before(picked@, done as int), next as int),
     ensures
         result matches Ok(end) ==> {
-            &&& starts_after_lengths(
-                all@,
-                lengths@,
-                first + rows_before(picked@, done + count),
-                end as int,
-            )
+            &&& starts_after_lengths(all@, first@ + rows_before(picked@, done + count), end as int)
             &&& are_places_in(final(texts)@.take(count as int), all@)
             &&& forall|k: int|
                 0 <= k < count ==> (#[trigger] final(texts)[k]).text_in(all@)
-                    == text_after_lengths(all@, picked_text(first, picked@, done + k))
+                    == text_after_lengths(all@, picked_text(first@, picked@, done + k))
         },
 {
     let mut next = next;
@@ -255,13 +245,14 @@ fn find_texts(
             done + count <= picked.len(),
             is_ascending(picked@),
             passed == rows_before(picked@, done + i),
-            starts_after_lengths(all@, lengths@, first + passed, next as int),
+            are_lengths_from(all@, lengths@, first@ as int),
+            starts_after_lengths(all@, first@ + passed, next as int),
             are_places_in(texts@.take(i as int), all@),
             i > 0 ==> texts[i - 1].end() == next,
             forall|k: int|
                 0 <= k < i ==> (#[trigger] texts[k]).text_in(all@) == text_after_lengths(
                     all@,
-                    picked_text(first, picked@, done + k),
+                    picked_text(first@, picked@, done + k),
                 ),
     {
         proof {
@@ -269,7 +260,7 @@ fn find_texts(
         }
         let row = (picked[done + i] - picked[0]) as usize;
         let ghost before = texts@.take(i as int);
-        let text = find_text(lengths, first, passed, row, next, byte_count, all)?;
+        let text = find_text(lengths, passed, row, next, byte_count, all, first)?;
         texts[i] = text;
         next = text.start + text.len as usize;
         passed = row + 1;
@@ -288,34 +279,36 @@ fn find_texts(
 }
 
 /// Finds the text of the row at `row`, where the one of the row at `passed` starts at `next`. The
-/// text at `first` is that of the first row.
+/// first of `lengths` is for the first row, which has the text at `first`.
 #[inline(always)]
 fn find_text(
-    lengths: &[u64],
-    first: usize,
+    lengths: &[u32],
     passed: usize,
     row: usize,
     next: usize,
     byte_count: usize,
     all: Ghost<Seq<u8>>,
+    first: Ghost<nat>,
 ) -> (result: Result<TextPlace, UnaryError>)
     requires
         byte_count == all@.len(),
-        starts_after_lengths(all@, lengths@, first + passed, next as int),
+        are_lengths_from(all@, lengths@, first@ as int),
+        starts_after_lengths(all@, first@ + passed, next as int),
         passed <= row <= u32::MAX,
     ensures
         result matches Ok(text) ==> {
             &&& next <= text.start
             &&& text.text_in(all@) is Some
-            &&& text.text_in(all@) == text_after_lengths(all@, (first + row) as nat)
-            &&& starts_after_lengths(all@, lengths@, first + row + 1, text.end())
+            &&& text.text_in(all@) == text_after_lengths(all@, (first@ + row) as nat)
+            &&& starts_after_lengths(all@, first@ + row + 1, text.end())
         },
 {
-    if lengths.len() - first <= row {
+    if lengths.len() <= row {
         return Err(create_error("a page has less texts than values"));
     }
-    let skipped = add_lengths(lengths, first + passed, row - passed);
-    let len = lengths[first + row] as u32;
+    let skipped_lengths = slice_subrange(lengths, passed, row);
+    let skipped = add_lengths(skipped_lengths, all, Ghost(first@ + passed));
+    let len = lengths[row];
     proof {
         assert((row - passed) * u32::MAX + u32::MAX <= u64::MAX) by (nonlinear_arith)
             requires

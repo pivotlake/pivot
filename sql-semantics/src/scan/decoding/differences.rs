@@ -113,15 +113,15 @@ pub fn read_all_numbers(
 }
 
 /// What a page starts with, see `DeltaHeader`.
-struct Header {
-    part_len: usize,
-    part_count: usize,
-    count: u64,
-    first_number: i64,
+pub struct Header {
+    pub part_len: usize,
+    pub part_count: usize,
+    pub count: u64,
+    pub first_number: i64,
 }
 
 /// Reads the header, and returns in how many bytes it is.
-fn read_header(bytes: &[u8]) -> (result: Result<(Header, usize), UnaryError>)
+pub fn read_header(bytes: &[u8]) -> (result: Result<(Header, usize), UnaryError>)
     ensures
         result matches Ok((header, len)) ==> {
             &&& len <= bytes.len()
@@ -185,37 +185,10 @@ fn read_header(bytes: &[u8]) -> (result: Result<(Header, usize), UnaryError>)
 }
 
 /// The most bytes that a header has, which are those of four numbers.
-const MOST_IN_HEADER: usize = 40;
+pub const MOST_IN_HEADER: usize = 40;
 
 /// The same for a number.
-const MOST_IN_NUMBER: usize = 10;
-
-/// Goes to a piece with the bytes from `start` on, but not more than the next `most` of them.
-/// Returns how many it has at least.
-fn go_to_some<'a>(
-    piece: &mut Piece<'a>,
-    bytes: BytesToRead<'a>,
-    start: usize,
-    most: usize,
-) -> (result: Result<usize, UnaryError>)
-    requires
-        old(piece).is_of(bytes.bytes()),
-        start <= bytes.bytes().len(),
-    ensures
-        result matches Ok(count) ==> {
-            &&& final(piece).is_of(bytes.bytes())
-            &&& final(piece).has(start as int, count as int)
-        },
-{
-    let left = bytes.count_bytes()? - start;
-    let count = if left < most {
-        left
-    } else {
-        most
-    };
-    piece.go_to(bytes, start, count)?;
-    Ok(count)
-}
+pub const MOST_IN_NUMBER: usize = 10;
 
 /// Goes through the numbers of a page. It unpacks `GROUP_LEN` differences at a time.
 pub struct DifferenceReader {
@@ -374,7 +347,7 @@ impl DifferenceReader {
     {
         let ghost all = bytes.bytes();
         let mut piece = Piece::create_empty();
-        go_to_some(&mut piece, bytes, 0, MOST_IN_HEADER)?;
+        piece.go_to_some(bytes, 0, MOST_IN_HEADER)?;
         let first_bytes = piece.get_from(0, Ghost(all));
         let (header, header_len) = read_header(first_bytes)?;
         proof {
@@ -767,7 +740,7 @@ impl DifferenceReader {
         let ghost all = bytes.bytes();
         let len = bytes.count_bytes()?;
         let end = self.find_part_end(bytes, header)?;
-        go_to_some(piece, bytes, end, MOST_IN_NUMBER)?;
+        piece.go_to_some(bytes, end, MOST_IN_NUMBER)?;
         let first_bytes = piece.get_from(end, Ghost(all));
         let (smallest, smallest_len) = read_signed_varint(first_bytes)?;
         let ghost block = after(all, end as nat);

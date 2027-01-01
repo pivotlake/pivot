@@ -209,7 +209,7 @@ pub fn read_picked_positions<T: Copy>(
 
 /// How many of the rows from the one at `start` on are less than `limit` after the first of all.
 #[inline(always)]
-fn count_rows_before(picked: &[u32], start: usize, limit: usize) -> (count: usize)
+pub fn count_rows_before(picked: &[u32], start: usize, limit: usize) -> (count: usize)
     requires
         is_ascending(picked@),
         start < picked.len(),

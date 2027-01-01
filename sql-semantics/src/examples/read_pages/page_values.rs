@@ -6,6 +6,7 @@ use super::held_values::{fits, is_stored_as, read_held, value_of_long, value_of_
 use super::picked_numbers::{can_pick_numbers, read_picked_numbers};
 use super::selected_rows::have_long_stretches;
 use super::text_stretches::read_text_stretches;
+use super::texts_after_lengths::TextsAfterLengths;
 #[cfg(verus_only)]
 use crate::facts::packed_bits::number_is_a_bit;
 #[cfg(verus_only)]
@@ -29,12 +30,12 @@ use crate::pipeline::views::{
     a_text_stays_with_more_buffers, bytes_of_buffers, text_of_view, zero_is_an_empty_text,
 };
 use crate::pipeline::views::{create_binary_column, create_text_column};
+use crate::scan::decoding::differences::DifferenceReader;
 #[cfg(verus_only)]
 use crate::scan::decoding::differences::is_converted;
-use crate::scan::decoding::differences::{DifferenceReader, read_all_numbers};
 use crate::scan::decoding::marks::append_booleans;
 use crate::scan::decoding::page_parts::find_boolean_runs;
-use crate::scan::decoding::picked_texts::{are_few_picked, pick_texts_after_lengths};
+use crate::scan::decoding::picked_texts::are_few_picked;
 use crate::scan::decoding::pieces::{BytesToRead, Piece};
 use crate::scan::decoding::runs::RunReader;
 #[cfg(verus_only)]
@@ -44,12 +45,8 @@ use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
 use crate::scan::decoding::split_bytes::is_part_at;
 #[cfg(verus_only)]
-use crate::scan::decoding::texts::{
-    has_buffers_of, is_view_of, keeps_buffers, starts_after_lengths,
-};
-use crate::scan::decoding::texts::{
-    read_texts, read_texts_after_lengths, skip_texts, skip_texts_after_lengths,
-};
+use crate::scan::decoding::texts::{has_buffers_of, is_view_of, keeps_buffers};
+use crate::scan::decoding::texts::{read_texts, skip_texts};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
     ValueEncoding, boolean_runs, encoded_value, numbers_in_runs, plain_value, text_start,
@@ -293,8 +290,8 @@ pub enum ValuePlace {
     SameLength,
     /// Each text follows its length, and that of the next one is at this place.
     Texts(usize),
-    /// The page starts with the lengths of all texts. The next text is at `next`.
-    TextsAfterLengths { lengths: SlabColumn<u64>, next: usize },
+    /// The page starts with the lengths of all texts.
+    TextsAfterLengths(TextsAfterLengths),
     /// Integers are stored as the differences between them.
     Integers(DifferenceReader),
     /// Booleans are stored as runs.
@@ -305,7 +302,7 @@ impl ValuePlace {
     pub open spec fn encoding(&self) -> ValueEncoding {
         match self {
             ValuePlace::SameLength | ValuePlace::Texts(_) => ValueEncoding::Plain,
-            ValuePlace::TextsAfterLengths { .. } => ValueEncoding::DeltaLengthByteArray,
+            ValuePlace::TextsAfterLengths(_) => ValueEncoding::DeltaLengthByteArray,
             ValuePlace::Integers(_) => ValueEncoding::DeltaBinaryPacked,
             ValuePlace::Runs(_) => ValueEncoding::Rle,
         }
@@ -319,9 +316,9 @@ impl ValuePlace {
                 &&& physical_type is ByteArray
                 &&& text_start(values, i) == Some(*next as nat)
             },
-            ValuePlace::TextsAfterLengths { lengths, next } => {
+            ValuePlace::TextsAfterLengths(texts) => {
                 &&& physical_type is ByteArray
-                &&& starts_after_lengths(values, lengths.values(), i as int, *next as int)
+                &&& texts.is_at(values, i as int)
             },
             ValuePlace::Integers(reader) => reader.is_in(values, i),
             ValuePlace::Runs(reader) => {
@@ -359,8 +356,8 @@ impl ValuePlace {
                 Ok(ValuePlace::Integers(DifferenceReader::new(BytesToRead::Split(values))?))
             },
             (PageBytes::DeltaLengthByteArray(_), PhysicalType::ByteArray) => {
-                let read = read_all_numbers(allocator, BytesToRead::Split(values), row_count)?;
-                Ok(ValuePlace::TextsAfterLengths { lengths: read.numbers, next: read.end })
+                let texts = TextsAfterLengths::new(allocator, values, row_count)?;
+                Ok(ValuePlace::TextsAfterLengths(texts))
             },
             (PageBytes::Rle(_), PhysicalType::Boolean) => {
                 let runs = find_boolean_runs(values.get_only_buffer()?)?;
@@ -401,8 +398,8 @@ impl ValuePlace {
             ValuePlace::Texts(next) => {
                 *next = skip_texts(values, *next, count, Ghost(first as int))?;
             },
-            ValuePlace::TextsAfterLengths { lengths, next } => {
-                *next = skip_texts_after_lengths(values, lengths.as_slice(), *next, first, count)?;
+            ValuePlace::TextsAfterLengths(texts) => {
+                texts.skip(values, first, count)?;
             },
             ValuePlace::Runs(reader) => {
                 let runs = find_boolean_runs(values.get_only_buffer()?)?;
@@ -1388,15 +1385,8 @@ impl HeldValue for u128 {
             ValuePlace::Texts(next) => {
                 *next = read_texts(values, *next, places, buffers, Ghost(first as int))?;
             },
-            ValuePlace::TextsAfterLengths { lengths, next } => {
-                *next = read_texts_after_lengths(
-                    values,
-                    lengths.as_slice(),
-                    *next,
-                    places,
-                    buffers,
-                    first,
-                )?;
+            ValuePlace::TextsAfterLengths(texts) => {
+                texts.read(values, first, places, buffers)?;
             },
             _ => return Err(create_error("a column of texts has other values")),
         }
@@ -1411,7 +1401,7 @@ impl HeldValue for u128 {
     ) -> bool {
         match place {
             ValuePlace::Texts(_) => have_long_stretches(picked),
-            ValuePlace::TextsAfterLengths { .. } => are_few_picked(picked),
+            ValuePlace::TextsAfterLengths(_) => are_few_picked(picked),
             _ => false,
         }
     }
@@ -1430,16 +1420,8 @@ impl HeldValue for u128 {
             ValuePlace::Texts(next) => {
                 *next = read_text_stretches(values, *next, picked, places, buffers, first)?;
             },
-            ValuePlace::TextsAfterLengths { lengths, next } => {
-                *next = pick_texts_after_lengths(
-                    values,
-                    lengths.as_slice(),
-                    *next,
-                    picked,
-                    places,
-                    buffers,
-                    first,
-                )?;
+            ValuePlace::TextsAfterLengths(texts) => {
+                texts.read_picked(values, first, picked, places, buffers)?;
             },
             _ => return Err(create_error("a column of texts has other values")),
         }

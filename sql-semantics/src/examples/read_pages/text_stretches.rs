@@ -54,7 +54,7 @@ pub fn read_text_stretches(
             &&& forall|i: int|
                 0 <= i < final(places).len() ==> is_view_of(
                     #[trigger] final(places)[i],
-                    text_at(all, picked_text(first, picked@, i)),
+                    text_at(all, picked_text(first as nat, picked@, i)),
                     buffers_after,
                 )
         },
@@ -75,9 +75,9 @@ pub fn read_text_stretches(
             text_start(
                 all,
                 if done < len {
-                    picked_text(first, picked@, done as int)
+                    picked_text(first as nat, picked@, done as int)
                 } else {
-                    picked_text(first, picked@, len - 1) + 1
+                    picked_text(first as nat, picked@, len - 1) + 1
                 },
             ) == Some(next as nat),
             has_buffers_of(bytes_of_buffers(buffers@), first_buffers),
@@ -85,7 +85,7 @@ pub fn read_text_stretches(
             forall|i: int|
                 0 <= i < done ==> is_view_of(
                     #[trigger] places[i],
-                    text_at(all, picked_text(first, picked@, i)),
+                    text_at(all, picked_text(first as nat, picked@, i)),
                     bytes_of_buffers(buffers@),
                 ),
         decreases len - done,
@@ -93,7 +93,7 @@ pub fn read_text_stretches(
         let count = count_neighbors(picked, done, len - done);
         let ghost earlier = places@;
         let ghost buffers_before = bytes_of_buffers(buffers@);
-        let ghost first_here = picked_text(first, picked@, done as int);
+        let ghost first_here = picked_text(first as nat, picked@, done as int);
         let (_, rest) = places.split_at_mut(done);
         let (places_here, _) = rest.split_at_mut(count);
         proof {
@@ -105,7 +105,7 @@ pub fn read_text_stretches(
             has_buffers_of_all_before(buffers, buffers_before, first_buffers);
             assert forall|i: int| 0 <= i < done + count implies is_view_of(
                 #[trigger] places[i],
-                text_at(all, picked_text(first, picked@, i)),
+                text_at(all, picked_text(first as nat, picked@, i)),
                 buffers,
             ) by {
                 if i < done {
@@ -118,7 +118,7 @@ pub fn read_text_stretches(
             }
             let last = done + (count - 1);
             assert(picked[done + (count - 1)] == picked[done as int] + (count - 1));
-            assert(picked_text(first, picked@, last) + 1 == first_here + count);
+            assert(picked_text(first as nat, picked@, last) + 1 == first_here + count);
         }
         done += count;
         if done < len {
