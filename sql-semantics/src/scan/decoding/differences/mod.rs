@@ -1,6 +1,7 @@
 //! Reads the numbers of a page that has the differences between them.
 
 mod groups;
+mod parts;
 mod picked;
 
 #[cfg(verus_only)]
@@ -509,7 +510,16 @@ impl DifferenceReader {
             let (count, size_here) = if self.kept_start < self.kept_end {
                 (self.take_kept(Ghost(all), rest, &convert, at), self.kept_size)
             } else {
-                self.unpack_next(bytes, &mut piece, rest, &convert, at)?
+                let parts = if self.unpacked == self.part_len {
+                    self.unpack_parts(bytes, &piece, rest, &convert, at)?
+                } else {
+                    (0, 0)
+                };
+                if parts.0 > 0 {
+                    parts
+                } else {
+                    self.unpack_next(bytes, &mut piece, rest, &convert, at)?
+                }
             };
             size = if size_here > size {
                 size_here
@@ -850,29 +860,8 @@ impl DifferenceReader {
         self.widths_start += 1;
         self.parts_left -= 1;
         proof {
-            let bytes = all;
-            let header = header@;
-            let part_len = self.part_len as nat;
-            bytes_after_both(bytes, end as nat, part_len * width as nat / 8);
-            assert(before.widths(bytes).drop_first() =~= self.widths(bytes));
-            assert(before.widths(bytes)[0] == width);
-            assert forall|count: nat| 1 <= count <= self.left implies #[trigger] self.can_go_on(
-                bytes,
-                header,
-                count,
-            ) by {
-                assert(before.can_go_on(bytes, header, count));
-                let here = smaller_of(part_len, count);
-                assert(here * width <= smaller_of(part_len, self.left as nat) * width)
-                    by (nonlinear_arith)
-                    requires
-                        here <= smaller_of(part_len, self.left as nat),
-                ;
-                if let Some((later, _)) = self.later_differences(bytes, count) {
-                    let (all, _) = before.later_differences(bytes, count)->0;
-                    assert(all =~= later);
-                }
-            }
+            before.is_valid_at_next_part(all, header@, width);
+            assert(*self == before.at_next_part(width));
         }
         Ok(())
     }

@@ -218,6 +218,25 @@ impl<'a> Piece<'a> {
         }
         rest
     }
+
+    /// The same, but no bytes if this piece does not have that one.
+    #[inline(always)]
+    pub fn get_some_from(&self, start: usize, all: Ghost<Seq<u8>>) -> (bytes: &[u8])
+        requires
+            self.is_of(all@),
+            start <= all@.len(),
+        ensures
+            is_part_at(all@, bytes@, start as int),
+    {
+        if start < self.start || start - self.start > self.count_bytes() {
+            let bytes: &[u8] = &[];
+            proof {
+                assert(all@.subrange(start as int, start as int) =~= bytes@);
+            }
+            return bytes;
+        }
+        self.get_from(start, all)
+    }
 }
 
 } // verus!
