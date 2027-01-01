@@ -51,7 +51,7 @@ fn load_ahead(bytes: &[u8], next: usize)
     requires
         next <= bytes.len(),
 {
-    if bytes.len() - next > PREFETCHED_BYTES {
+    if bytes.len() - next > PREFETCHED_BYTES + 64 {
         prefetch(bytes, next + PREFETCHED_BYTES);
         if PREFETCHES_MORE {
             prefetch(bytes, next + PREFETCHED_BYTES + 64);
