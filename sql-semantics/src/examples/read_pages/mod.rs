@@ -16,6 +16,7 @@ pub mod ranges;
 pub mod row_groups;
 pub mod row_marks;
 pub mod selected_rows;
+pub mod stored_differences;
 pub mod table;
 pub mod text_stretches;
 pub mod texts_after_lengths;

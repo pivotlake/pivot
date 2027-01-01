@@ -300,15 +300,19 @@ fn reads_batches_that_start_without_nulls() {
 }
 
 /// Numbers whose differences take each number of bits up to 64.
-#[test]
-fn reads_differences_of_any_size() {
-    let dispatch = Dispatch::spin_up(4, 512, None);
+fn create_numbers_with_any_differences() -> (RecordBatch, Vec<Type>) {
     let numbers = (0..ROW_COUNT).map(|row| {
         let largest = u64::MAX.unbounded_shr((row / 700 % 65) as u32) as i64;
         largest.wrapping_mul(row as i64 * 7_919 % 5)
     });
     let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(numbers));
-    let (rows, types) = create_batch(vec![(Type::Int64, numbers)], false);
+    create_batch(vec![(Type::Int64, numbers)], false)
+}
+
+#[test]
+fn reads_differences_of_any_size() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let (rows, types) = create_numbers_with_any_differences();
     let (_directory, table) = write_table_with(&dispatch, &rows, |properties| {
         let properties = properties.set_dictionary_enabled(false);
         set_encoding(properties, [0, 1], Encoding::DELTA_BINARY_PACKED)
@@ -416,6 +420,44 @@ fn reads_selected_rows_of_every_encoding() {
             let expected = take_record_batch(&scanned, &selected).unwrap();
             assert_same_columns(&read.unwrap(), &expected);
         }
+    }
+
+    dispatch.exit();
+}
+
+/// So few rows that the numbers between them do not have to be unpacked.
+#[test]
+fn reads_few_selected_rows_of_pages_with_differences() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let is_selected = |row: &u32| row % 977 < 3 || row * 7_919 % 65_537 < 700;
+    let selected = Vec::from_iter((0..ROW_COUNT as u32).filter(is_selected));
+    let selection = RowSelection::Indices(selected.clone().into());
+    let selected = UInt32Array::from(selected);
+    let (columns, column_types) = create_columns(20_000, false);
+    let (numbers, number_types) = create_numbers_with_any_differences();
+    let tables = [
+        (
+            write_table_with(&dispatch, &columns, store_differences_and_runs),
+            column_types,
+        ),
+        (
+            write_table_with(&dispatch, &numbers, |properties| {
+                let properties = properties.set_dictionary_enabled(false);
+                set_encoding(properties, [0, 1], Encoding::DELTA_BINARY_PACKED)
+            }),
+            number_types.clone(),
+        ),
+        (write_table_with_pivot(&dispatch, &numbers), number_types),
+    ];
+
+    for ((_directory, table), types) in tables {
+        let columns = Projection::columns(0..types.len());
+        let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+
+        let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+
+        let expected = take_record_batch(&scanned, &selected).unwrap();
+        assert_same_columns(&read.unwrap(), &expected);
     }
 
     dispatch.exit();

@@ -321,10 +321,11 @@ impl OpenPage {
         ensures
             fewest > 0,
     {
-        if matches!(self.page.bytes(), PageBytes::DeltaBinaryPacked(_)) {
+        let has_differences = matches!(self.page.bytes(), PageBytes::DeltaBinaryPacked(_));
+        if has_differences && self.marks.is_none() {
             // All differences have to be added up anyway.
             1
-        } else if self.marks.is_some() && self.values.can_find_each() {
+        } else if self.marks.is_some() && (has_differences || self.values.can_find_each()) {
             FEWEST_IN_BLOCK_WITH_MARKS
         } else {
             FEWEST_IN_BLOCK

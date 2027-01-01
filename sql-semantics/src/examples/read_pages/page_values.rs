@@ -5,6 +5,9 @@ use super::held_values::{HeldNumber, ValueInColumn};
 use super::held_values::{fits, is_stored_as, read_held, value_of_long, value_of_short};
 use super::picked_numbers::{can_pick_numbers, read_picked_numbers};
 use super::selected_rows::have_long_stretches;
+#[cfg(verus_only)]
+use super::stored_differences::find_number;
+use super::stored_differences::{can_pick_differences, read_differences, read_picked_differences};
 use super::text_stretches::read_text_stretches;
 use super::texts_after_lengths::TextsAfterLengths;
 #[cfg(verus_only)]
@@ -31,8 +34,6 @@ use crate::pipeline::views::{
 };
 use crate::pipeline::views::{create_binary_column, create_text_column};
 use crate::scan::decoding::differences::DifferenceReader;
-#[cfg(verus_only)]
-use crate::scan::decoding::differences::is_converted;
 use crate::scan::decoding::marks::append_booleans;
 use crate::scan::decoding::page_parts::find_boolean_runs;
 use crate::scan::decoding::picked_texts::are_few_picked;
@@ -154,7 +155,7 @@ pub trait HeldValue: ValueInColumn {
 
     /// Reads the values for the rows at `picked`, where the first of them has the one at `first`,
     /// and leaves out those between them. The column also gets the `buffers` that it needs for
-    /// them. Fails if a value can only be found by reading those before it.
+    /// them. Can fail if `can_pick` is false.
     fn read_picked_values(
         place: &mut ValuePlace,
         values: &SplitBytes,
@@ -651,74 +652,21 @@ fn read_next_numbers<T: HeldNumber>(
         },
 {
     reveal(value_of_page);
-    let StoredAs { physical_type, column_type } = stored_as;
-    let is_short = T::is_short(physical_type, column_type);
-    let is_long = T::is_long(physical_type, column_type);
     match place {
         ValuePlace::SameLength => read_plain_numbers(values, stored_as, first, places),
         ValuePlace::Integers(reader) => {
-            let first = Ghost(first as nat);
-            let stored = Ghost((physical_type, *column_type));
-            if is_short && matches!(physical_type, PhysicalType::Int32) {
-                let convert = |number: u64| -> (held: T)
-                    requires
-                        T::is_short_in(stored@.0, stored@.1),
-                    ensures
-                        is_stored_as(
-                            value_of_short(number as u32, stored@.0, stored@.1),
-                            held.held(),
-                            stored@.1,
-                        ),
-                    { T::of_short(number as u32, stored) };
-                let _size = reader.read(BytesToRead::Split(values), places, convert, first)?;
-                proof {
-                    assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
-                        value_of_page(values.bytes(), place.encoding(), stored_as, first@ + i),
-                        (#[trigger] places[i]).held(),
-                        *column_type,
-                    ) by {
-                        let bytes = values.bytes();
-                        assert(is_converted(bytes, (first@ + i) as nat, places[i], _size, convert));
-                    }
-                }
-            } else if is_long && matches!(physical_type, PhysicalType::Int64) {
-                let convert = |number: u64| -> (held: T)
-                    requires
-                        T::is_long_in(stored@.0, stored@.1),
-                    ensures
-                        is_stored_as(
-                            value_of_long(number, stored@.0, stored@.1),
-                            held.held(),
-                            stored@.1,
-                        ),
-                        forall|size: u64| #[trigger]
-                            is_long_within(number as i64, size) ==> held.is_within(size),
-                    { T::of_long(number, stored) };
-                let size = reader.read(BytesToRead::Split(values), places, convert, first)?;
-                proof {
-                    assert forall|i: int| 0 <= i < places.len() implies {
-                        &&& is_stored_as(
-                            value_of_page(values.bytes(), place.encoding(), stored_as, first@ + i),
-                            (#[trigger] places[i]).held(),
-                            *column_type,
-                        )
-                        &&& places[i].is_within(size)
-                    } by {
-                        let bytes = values.bytes();
-                        assert(is_converted(bytes, (first@ + i) as nat, places[i], size, convert));
-                    }
-                }
-                return Ok(size);
-            } else {
-                return Err(create_error("a column has integers but another type"));
-            }
+            let size = read_differences(reader, values, stored_as, first, None, places)?;
             proof {
-                assert forall|i: int| 0 <= i < places.len() implies (
-                #[trigger] places[i]).is_within(u64::MAX) by {
-                    places[i].all_are_within_the_largest();
+                let bytes = values.bytes();
+                assert forall|i: int| 0 <= i < places.len() implies is_stored_as(
+                    value_of_page(bytes, place.encoding(), stored_as, first + i),
+                    (#[trigger] places[i]).held(),
+                    *stored_as.column_type,
+                ) by {
+                    assert(find_number(first as int, None, i) == first + i);
                 }
             }
-            Ok(u64::MAX)
+            Ok(size)
         },
         _ => Err(create_error("a column of numbers has other values")),
     }
@@ -1622,10 +1570,14 @@ macro_rules! hold_numbers {
                 column_type: &Type,
                 picked: &[u32],
             ) -> bool {
-                matches!(place, ValuePlace::SameLength) && can_pick_numbers::<$number>(
-                    StoredAs { physical_type, column_type },
-                    picked,
-                )
+                match place {
+                    ValuePlace::SameLength => {
+                        let stored_as = StoredAs { physical_type, column_type };
+                        can_pick_numbers::<$number>(stored_as, picked)
+                    },
+                    ValuePlace::Integers(_) => can_pick_differences(picked),
+                    _ => false,
+                }
             }
 
             fn read_picked_values(
@@ -1640,10 +1592,15 @@ macro_rules! hold_numbers {
                 proof {
                     keeps_buffers(bytes_of_buffers(buffers@));
                 }
-                if !matches!(place, ValuePlace::SameLength) {
-                    return Err(create_error("numbers of a page have to be read in their order"));
+                match place {
+                    ValuePlace::SameLength => {
+                        read_picked_numbers(values, stored_as, first, picked, places)
+                    },
+                    ValuePlace::Integers(reader) => {
+                        read_picked_differences(reader, values, stored_as, first, picked, places)
+                    },
+                    _ => Err(create_error("a column of numbers has other values")),
                 }
-                read_picked_numbers(values, stored_as, first, picked, places)
             }
 
             fn create_zero() -> $number {

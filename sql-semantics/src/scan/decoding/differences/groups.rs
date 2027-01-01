@@ -24,7 +24,7 @@ use vstd::prelude::*;
 verus! {
 
 /// The most bits that a difference can have.
-const MOST_BITS: u32 = 64;
+pub const MOST_BITS: u32 = 64;
 
 /// Adds the difference at `i`, which is `smallest + number`.
 proof fn add_difference(first_number: int, all: Seq<int>, i: nat, smallest: i64, number: u64)
@@ -110,7 +110,7 @@ proof fn add_to_group(
 
 /// The next numbers after `last`, for the differences that are `smallest` larger than `numbers`.
 #[inline(always)]
-fn add_up(
+pub fn add_up(
     last: u64,
     smallest: u64,
     numbers: [u64; GROUP_LEN],
@@ -412,7 +412,7 @@ fn read_groups<const WIDTH: u32, T: Copy, F: Fn(u64) -> T>(
 
 /// Finds the number after `group_count` groups of differences, as `read_groups` does, but not those
 /// before it.
-fn add_up_groups<const WIDTH: u32>(
+pub fn add_up_groups<const WIDTH: u32>(
     part: &[u8],
     first_group: usize,
     group_count: usize,
