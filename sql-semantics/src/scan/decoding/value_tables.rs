@@ -15,6 +15,7 @@ use crate::scan::decoding::runs::{
 use crate::scan::decoding::runs::{Run, RunReader, fill_places, find_short_run};
 use crate::scan::decoding::split_bytes::SplitBytes;
 use crate::scan::decoding::split_runs::SplitRunReader;
+use crate::scan::numbers_in_place::NumbersInPlace;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{after, numbers_in_runs, packed_number};
 #[cfg(verus_only)]
@@ -38,6 +39,8 @@ pub enum ValueTable<T: Copy> {
     InOneBuffer(SlabColumn<T>),
     /// For more values than a buffer of the ring has room for. The number says how many there are.
     InSeveral(MultiSlabBuffer<T>, usize),
+    /// For values that are still in the page that they are from.
+    InPlace(NumbersInPlace<T>),
 }
 
 pub open spec fn has_value_at<T>(values: Seq<T>, position: nat, value: T) -> bool {
@@ -59,6 +62,7 @@ impl<T: Copy> ValueTable<T> {
         match self {
             ValueTable::InOneBuffer(values) => values.values(),
             ValueTable::InSeveral(values, _) => values.values(),
+            ValueTable::InPlace(values) => values.values(),
         }
     }
 
@@ -79,6 +83,23 @@ impl<T: Copy> ValueTable<T> {
         match self {
             ValueTable::InOneBuffer(values) => values.len(),
             ValueTable::InSeveral(_, count) => *count,
+            ValueTable::InPlace(values) => values.as_slice().len(),
+        }
+    }
+
+    /// The values, if they are one after the other.
+    #[inline(always)]
+    pub fn as_slice(&self) -> (values: Option<&[T]>)
+        ensures
+            match values {
+                Some(values) => values@ == self.values() && !(self is InSeveral),
+                None => self is InSeveral,
+            },
+    {
+        match self {
+            ValueTable::InOneBuffer(values) => Some(values.as_slice()),
+            ValueTable::InSeveral(..) => None,
+            ValueTable::InPlace(values) => Some(values.as_slice()),
         }
     }
 
@@ -114,37 +135,33 @@ impl<T: Copy> ValueTable<T> {
     {
         let len = places.len();
         let positions = vstd::slice::slice_subrange(positions, 0, len);
-        match self {
-            ValueTable::InOneBuffer(values) => {
-                let values = values.as_slice();
-                for i in 0..len
-                    invariant
-                        len == places.len() == old(places).len() == positions.len(),
-                        values@ == self.values(),
-                        forall|i: int|
-                            0 <= i < positions.len() ==> #[trigger] positions[i] < values.len(),
-                        forall|earlier: int|
-                            0 <= earlier < i ==> #[trigger] places[earlier]
-                                == values[positions[earlier] as int],
-                {
-                    places[i] = unsafe { *values.get_unchecked(positions[i] as usize) };
-                }
-            },
-            ValueTable::InSeveral(values, _) => {
-                for i in 0..len
-                    invariant
-                        len == places.len() == old(places).len() == positions.len(),
-                        values.values() == self.values(),
-                        forall|i: int|
-                            0 <= i < positions.len() ==> #[trigger] positions[i]
-                                < values.values().len(),
-                        forall|earlier: int|
-                            0 <= earlier < i ==> #[trigger] places[earlier]
-                                == values.values()[positions[earlier] as int],
-                {
-                    places[i] = values[positions[i] as usize];
-                }
-            },
+        if let Some(values) = self.as_slice() {
+            for i in 0..len
+                invariant
+                    len == places.len() == old(places).len() == positions.len(),
+                    values@ == self.values(),
+                    forall|i: int|
+                        0 <= i < positions.len() ==> #[trigger] positions[i] < values.len(),
+                    forall|earlier: int|
+                        0 <= earlier < i ==> #[trigger] places[earlier]
+                            == values[positions[earlier] as int],
+            {
+                places[i] = unsafe { *values.get_unchecked(positions[i] as usize) };
+            }
+        } else if let ValueTable::InSeveral(values, _) = self {
+            for i in 0..len
+                invariant
+                    len == places.len() == old(places).len() == positions.len(),
+                    values.values() == self.values(),
+                    forall|i: int|
+                        0 <= i < positions.len() ==> #[trigger] positions[i]
+                            < values.values().len(),
+                    forall|earlier: int|
+                        0 <= earlier < i ==> #[trigger] places[earlier]
+                            == values.values()[positions[earlier] as int],
+            {
+                places[i] = values[positions[i] as usize];
+            }
         }
     }
 
@@ -224,8 +241,8 @@ impl<T: Copy> ValueTable<T> {
         ensures
             groups matches Some(groups) ==> self.has_group_reader(&groups, width),
     {
-        match self {
-            ValueTable::InOneBuffer(values) => {
+        match self.as_slice() {
+            Some(values) => {
                 let count = values.len();
                 if width <= MOST_BITS && 0 < count && count <= u32::MAX as usize {
                     Some(GroupReader::new(width, (count - 1) as u32))
@@ -233,12 +250,12 @@ impl<T: Copy> ValueTable<T> {
                     None
                 }
             },
-            ValueTable::InSeveral(..) => None,
+            None => None,
         }
     }
 
     spec fn has_group_reader(&self, groups: &GroupReader, width: u32) -> bool {
-        &&& self is InOneBuffer
+        &&& !(self is InSeveral)
         &&& groups.is_valid()
         &&& groups.width() == width
         &&& groups.most() < self.values().len()
@@ -285,12 +302,12 @@ impl<T: Copy> ValueTable<T> {
             },
             Run::Packed { bytes, first: 0, count } => {
                 let has_bytes = bytes.len() >= 2 * width as usize + LOADED_BYTES;
-                if let (ValueTable::InOneBuffer(values), Some(groups)) = (self, groups) {
+                if let (Some(values), Some(groups)) = (self.as_slice(), groups) {
                     if count <= PACKED_AT_ONCE && PACKED_AT_ONCE <= room && has_bytes {
                         let (_, rest) = places.split_at_mut(first);
                         let (places, _) = rest.split_at_mut(PACKED_AT_ONCE);
                         return find_two_groups(
-                            values.as_slice(),
+                            values,
                             bytes,
                             groups,
                             width,
@@ -593,6 +610,7 @@ impl<T: Copy> ValueTable<T> {
         match self {
             ValueTable::InOneBuffer(values) => values.as_slice()[i],
             ValueTable::InSeveral(values, _) => values[i],
+            ValueTable::InPlace(values) => values.as_slice()[i],
         }
     }
 }

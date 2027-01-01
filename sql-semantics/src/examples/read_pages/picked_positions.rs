@@ -467,46 +467,42 @@ fn find_picked_values<T: Copy>(
                 #[trigger] final(places)[i],
             ),
 {
-    match table {
-        ValueTable::InOneBuffer(values) => {
-            let values = values.as_slice();
-            let find = |row: usize| -> (value: T)
-                requires
-                    row < positions.len(),
-                ensures
-                    value == values[positions[row as int] as int],
-                { unsafe { *values.get_unchecked(*positions.get_unchecked(row) as usize) } };
-            pick_values(find, picked, places);
-            proof {
-                assert forall|i: int| 0 <= i < places.len() implies table.has_value(
-                    positions[picked[i] - picked[0]] as nat,
-                    #[trigger] places[i],
-                ) by {
-                    positions_are_apart(picked@, 0, i);
-                    positions_are_apart(picked@, i, picked.len() - 1);
-                    assert(find.ensures((row_in_block(picked@, i),), places[i]));
-                }
+    if let Some(values) = table.as_slice() {
+        let find = |row: usize| -> (value: T)
+            requires
+                row < positions.len(),
+            ensures
+                value == values[positions[row as int] as int],
+            { unsafe { *values.get_unchecked(*positions.get_unchecked(row) as usize) } };
+        pick_values(find, picked, places);
+        proof {
+            assert forall|i: int| 0 <= i < places.len() implies table.has_value(
+                positions[picked[i] - picked[0]] as nat,
+                #[trigger] places[i],
+            ) by {
+                positions_are_apart(picked@, 0, i);
+                positions_are_apart(picked@, i, picked.len() - 1);
+                assert(find.ensures((row_in_block(picked@, i),), places[i]));
             }
-        },
-        ValueTable::InSeveral(values, _) => {
-            let find = |row: usize| -> (value: T)
-                requires
-                    row < positions.len(),
-                ensures
-                    value == table.values()[positions[row as int] as int],
-                { values[positions[row] as usize] };
-            pick_values(find, picked, places);
-            proof {
-                assert forall|i: int| 0 <= i < places.len() implies table.has_value(
-                    positions[picked[i] - picked[0]] as nat,
-                    #[trigger] places[i],
-                ) by {
-                    positions_are_apart(picked@, 0, i);
-                    positions_are_apart(picked@, i, picked.len() - 1);
-                    assert(find.ensures((row_in_block(picked@, i),), places[i]));
-                }
+        }
+    } else {
+        let find = |row: usize| -> (value: T)
+            requires
+                row < positions.len(),
+            ensures
+                value == table.values()[positions[row as int] as int],
+            { table.read_value(positions[row] as usize) };
+        pick_values(find, picked, places);
+        proof {
+            assert forall|i: int| 0 <= i < places.len() implies table.has_value(
+                positions[picked[i] - picked[0]] as nat,
+                #[trigger] places[i],
+            ) by {
+                positions_are_apart(picked@, 0, i);
+                positions_are_apart(picked@, i, picked.len() - 1);
+                assert(find.ensures((row_in_block(picked@, i),), places[i]));
             }
-        },
+        }
     }
 }
 

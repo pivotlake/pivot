@@ -16,6 +16,8 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::split_bytes::SplitBytes;
+#[cfg(verus_only)]
+use crate::scan::decoding::split_bytes::{joined_up_to, nothing_is_joined};
 use crate::scan::decoding::value_tables::ValueTable;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::ValueEncoding;
@@ -101,7 +103,22 @@ impl<T: HeldValue> OpenDictionary<T> {
             None => false,
         };
         let mut buffers = Vec::new();
-        let values = if fits_in_buffer {
+        let in_place = if page.buffers.len() == 1 {
+            T::find_values_in_place(&page.buffers[0], stored_as, count)
+        } else {
+            None
+        };
+        let values = if let Some(values) = in_place {
+            proof {
+                assert(bytes_of_buffers(buffers@) =~= seq![]);
+                joined_up_to(page.buffers@, 0);
+                nothing_is_joined();
+                assert(page.buffers@.take(0) =~= seq![]);
+                assert(page.buffers@.take(1) =~= page.buffers@);
+                assert(joined(page.buffers@) =~= buffer_bytes(page.buffers[0]));
+            }
+            ValueTable::InPlace(values)
+        } else if fits_in_buffer {
             let mut values = create_slab_column(allocator, count)?;
             proof {
                 T::can_be_any_bits();

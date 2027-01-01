@@ -47,11 +47,14 @@ use crate::scan::decoding::split_bytes::is_part_at;
 #[cfg(verus_only)]
 use crate::scan::decoding::texts::{has_buffers_of, is_view_of, keeps_buffers};
 use crate::scan::decoding::texts::{read_texts, skip_texts};
+use crate::scan::numbers_in_place::NumbersInPlace;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{
     ValueEncoding, boolean_runs, encoded_value, numbers_in_runs, plain_value, text_start,
     value_of_bytes,
 };
+#[cfg(verus_only)]
+use crate::scan::stored_pages::buffer_bytes;
 #[cfg(verus_only)]
 use crate::sql::value::Value;
 use arrow_array::ArrayRef;
@@ -110,6 +113,27 @@ pub trait HeldValue: ValueInColumn {
                     stored_as,
                     first as int,
                     buffers_after,
+                )
+            },
+    ;
+
+    /// The first `count` values in `buffer` where they are, if a page has them in the form of this
+    /// type. The column needs no other buffers for them.
+    fn find_values_in_place(
+        buffer: &Bytes,
+        stored_as: StoredAs<'_>,
+        count: usize,
+    ) -> (found: Option<NumbersInPlace<Self>>)
+        ensures
+            found matches Some(values) ==> {
+                &&& values.values().len() == count
+                &&& are_values_of(
+                    values.values(),
+                    buffer_bytes(*buffer),
+                    ValueEncoding::Plain,
+                    stored_as,
+                    0,
+                    seq![],
                 )
             },
     ;
@@ -1393,6 +1417,14 @@ impl HeldValue for u128 {
         Ok(())
     }
 
+    fn find_values_in_place(
+        buffer: &Bytes,
+        stored_as: StoredAs<'_>,
+        count: usize,
+    ) -> Option<NumbersInPlace<Self>> {
+        None
+    }
+
     fn can_pick(
         place: &ValuePlace,
         physical_type: PhysicalType,
@@ -1550,6 +1582,38 @@ macro_rules! hold_numbers {
                     keeps_buffers(bytes_of_buffers(buffers@));
                 }
                 read_numbers(place, values, stored_as, first, places)
+            }
+
+            fn find_values_in_place(
+                buffer: &Bytes,
+                stored_as: StoredAs<'_>,
+                count: usize,
+            ) -> Option<NumbersInPlace<Self>> {
+                let StoredAs { physical_type, column_type } = stored_as;
+                let found = <$number as HeldNumber>::find_numbers_in_place(
+                    buffer,
+                    count,
+                    physical_type,
+                    column_type,
+                );
+                proof {
+                    reveal(value_of_page);
+                    if found is Some {
+                        let numbers = found->0.values();
+                        let bytes = buffer_bytes(*buffer);
+                        let encoding = ValueEncoding::Plain;
+                        assert forall|i: int|
+                            #![trigger numbers[i]]
+                            0 <= i < numbers.len() implies {
+                            let value = value_of_page(bytes, encoding, stored_as, 0 + i);
+                            value is Some && numbers[i].value_in(*column_type, seq![]) == value
+                        } by {
+                            let value = plain_value(bytes, physical_type, *column_type, i as nat);
+                            assert(value == Some(read_held(numbers[i].held(), *column_type)));
+                        }
+                    }
+                }
+                found
             }
 
             fn can_pick(

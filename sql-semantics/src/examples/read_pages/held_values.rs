@@ -22,13 +22,19 @@ use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret};
 use crate::scan::decoding::signed_numbers::add_long_to_size;
 #[cfg(verus_only)]
 use crate::scan::decoding::signed_numbers::is_long_within;
+use crate::scan::numbers_in_place::NumbersInPlace;
 #[cfg(verus_only)]
-use crate::scan::page_encoding::{value_of_32_bits, value_of_64_bits, value_of_digits};
+use crate::scan::page_encoding::{
+    plain_value, value_of_32_bits, value_of_64_bits, value_of_digits,
+};
+#[cfg(verus_only)]
+use crate::scan::stored_pages::buffer_bytes;
 #[cfg(verus_only)]
 use crate::sql::float::{float_of_bits, single_of_bits};
 #[cfg(verus_only)]
 use crate::sql::value::Value;
 use arrow_array::ArrayRef;
+use bytes::Bytes;
 use dispatch::UnaryError;
 use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use parquet_engine::PhysicalType;
@@ -112,6 +118,14 @@ pub open spec fn value_of_long(
     }
 }
 
+/// A page does not have numbers in the form of the shorter types.
+fn find_none<T>(buffer: &Bytes, count: usize) -> (none: Option<NumbersInPlace<T>>)
+    ensures
+        none is None,
+{
+    None
+}
+
 /// A type that columns of numbers are read as.
 pub trait HeldNumber: Copy + Sized {
     /// The SQL value this is.
@@ -153,6 +167,29 @@ pub trait HeldNumber: Copy + Sized {
             is_stored_as(value_of_long(bits, stored@.0, stored@.1), value.held(), stored@.1),
             forall|size: u64|
                 is_long_within(bits as i64, size) ==> #[trigger] value.is_within(size),
+    ;
+
+    /// The first `count` numbers in `buffer` where they are, if a page has them in the form of this
+    /// type, and there is none that does not fit in the column.
+    fn find_numbers_in_place(
+        buffer: &Bytes,
+        count: usize,
+        physical_type: PhysicalType,
+        column_type: &Type,
+    ) -> (found: Option<NumbersInPlace<Self>>)
+        ensures
+            found matches Some(numbers) ==> {
+                &&& numbers.values().len() == count
+                &&& forall|i: int|
+                    0 <= i < count ==> {
+                        let held = (#[trigger] numbers.values()[i]).held();
+                        let bytes = buffer_bytes(*buffer);
+                        &&& fits(held, *column_type)
+                        &&& plain_value(bytes, physical_type, *column_type, i as nat) == Some(
+                            read_held(held, *column_type),
+                        )
+                    }
+            },
     ;
 
     /// Whether a column of `column_type` is read as this type, and its values can be stored as the
@@ -295,7 +332,7 @@ fn create_column_of<T: Copy + ArrowNumber<'static>>(
 } // verus!
 /// Integers whose values are stored with 32 bits.
 macro_rules! hold_short_integers {
-    ($(($integer:ident: $($type:pat_param)|+),)+) => {
+    ($(($integer:ident: $($type:pat_param)|+, $find:expr),)+) => {
         $(verus! {
 
         impl HeldNumber for $integer {
@@ -340,6 +377,19 @@ macro_rules! hold_short_integers {
             #[inline(always)]
             fn of_long(bits: u64, stored: Ghost<(PhysicalType, Type)>) -> $integer {
                 0
+            }
+
+            fn find_numbers_in_place(
+                buffer: &Bytes,
+                count: usize,
+                physical_type: PhysicalType,
+                column_type: &Type,
+            ) -> Option<NumbersInPlace<Self>> {
+                if Self::is_short(physical_type, column_type) {
+                    $find(buffer, count)
+                } else {
+                    None
+                }
             }
 
             open spec fn are_digits_in(column_type: Type) -> bool {
@@ -396,12 +446,12 @@ macro_rules! hold_short_integers {
 }
 
 hold_short_integers! {
-    (i8: Type::Int8),
-    (i16: Type::Int16),
-    (i32: Type::Int32 | Type::Date),
-    (u8: Type::UInt8),
-    (u16: Type::UInt16),
-    (u32: Type::UInt32),
+    (i8: Type::Int8, find_none),
+    (i16: Type::Int16, find_none),
+    (i32: Type::Int32 | Type::Date, NumbersInPlace::<i32>::find),
+    (u8: Type::UInt8, find_none),
+    (u16: Type::UInt16, find_none),
+    (u32: Type::UInt32, NumbersInPlace::<u32>::find),
 }
 
 verus! {
@@ -442,6 +492,19 @@ impl HeldNumber for u64 {
             assert forall|size: u64| #[trigger] bits.is_within(size) by {}
         }
         bits
+    }
+
+    fn find_numbers_in_place(
+        buffer: &Bytes,
+        count: usize,
+        physical_type: PhysicalType,
+        column_type: &Type,
+    ) -> Option<NumbersInPlace<Self>> {
+        if Self::is_long(physical_type, column_type) {
+            NumbersInPlace::<u64>::find(buffer, count)
+        } else {
+            None
+        }
     }
 
     open spec fn are_digits_in(column_type: Type) -> bool {
@@ -539,6 +602,20 @@ impl HeldNumber for i64 {
                 number.is_within(size) by {}
         }
         number
+    }
+
+    fn find_numbers_in_place(
+        buffer: &Bytes,
+        count: usize,
+        physical_type: PhysicalType,
+        column_type: &Type,
+    ) -> Option<NumbersInPlace<Self>> {
+        let has_limit = matches!(column_type, Type::Decimal { .. });
+        if Self::is_long(physical_type, column_type) && !has_limit {
+            NumbersInPlace::<i64>::find(buffer, count)
+        } else {
+            None
+        }
     }
 
     open spec fn are_digits_in(column_type: Type) -> bool {
@@ -732,6 +809,15 @@ impl HeldNumber for i128 {
         number
     }
 
+    fn find_numbers_in_place(
+        buffer: &Bytes,
+        count: usize,
+        physical_type: PhysicalType,
+        column_type: &Type,
+    ) -> Option<NumbersInPlace<Self>> {
+        None
+    }
+
     open spec fn are_digits_in(column_type: Type) -> bool {
         column_type is Int128 || column_type is Decimal && !is_narrow_decimal(column_type)
     }
@@ -849,6 +935,19 @@ impl HeldNumber for f32 {
         0.0
     }
 
+    fn find_numbers_in_place(
+        buffer: &Bytes,
+        count: usize,
+        physical_type: PhysicalType,
+        column_type: &Type,
+    ) -> Option<NumbersInPlace<Self>> {
+        if Self::is_short(physical_type, column_type) {
+            NumbersInPlace::<f32>::find(buffer, count)
+        } else {
+            None
+        }
+    }
+
     open spec fn are_digits_in(column_type: Type) -> bool {
         false
     }
@@ -934,6 +1033,19 @@ impl HeldNumber for f64 {
             assert forall|size: u64| #[trigger] number.is_within(size) by {}
         }
         number
+    }
+
+    fn find_numbers_in_place(
+        buffer: &Bytes,
+        count: usize,
+        physical_type: PhysicalType,
+        column_type: &Type,
+    ) -> Option<NumbersInPlace<Self>> {
+        if Self::is_long(physical_type, column_type) {
+            NumbersInPlace::<f64>::find(buffer, count)
+        } else {
+            None
+        }
     }
 
     open spec fn are_digits_in(column_type: Type) -> bool {
