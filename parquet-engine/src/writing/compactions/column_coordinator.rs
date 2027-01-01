@@ -320,6 +320,7 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
         &mut self,
         output: &mut dyn Sender<ColumnJob>,
         _io: &mut OperatorIO,
+        _worker_is_on_query: bool,
     ) -> UnaryResult<WorkStatus> {
         Self::send_columns_when_planned(&self.layout, &mut self.columns_waiting_for_layout, output)
     }

@@ -83,6 +83,7 @@ mod numa;
 mod operations;
 #[cfg(feature = "perf")]
 mod profiler;
+mod query_workers;
 mod scan;
 mod stats;
 
@@ -119,6 +120,7 @@ pub use operations::{
 };
 #[cfg(feature = "perf")]
 pub use profiler::worker_tids;
+pub use query_workers::QueryWorkers;
 pub use scan::{
     Projection, ROW_GROUP_IDX_FIELD, ROW_IDX_FIELD, VariantExtract, trailing_metadata_columns,
 };
@@ -220,6 +222,9 @@ pub struct DataFlowDispatcher {
     /// Shared by every clone so arbitrary single-worker stages rotate across
     /// this pool rather than accumulating on its first worker.
     next_worker: Arc<AtomicUsize>,
+    /// How the pool's workers are divided between the dataflows running on
+    /// it. Shared by every clone, since they all launch onto the one pool.
+    worker_shares: Arc<query_workers::WorkerShares>,
     /// The pool's shared exit flag, the same `Arc<AtomicBool>` the [`Shutdown`]
     /// handle flips. Lets long-lived background work owned elsewhere (per-table
     /// refresh and compaction loops) observe that the pool is tearing down and
@@ -394,7 +399,7 @@ impl DataFlowDispatcher {
             )
         });
         let spec = OperatorSpec::new(self.clone(), factories);
-        let mut results = spec.collect()?;
+        let mut results = spec.collect_on_every_worker()?;
         Ok(results
             .pop()
             .expect("OneShotNullary should have produced exactly one result"))
@@ -419,7 +424,7 @@ impl DataFlowDispatcher {
             )
         });
         OperatorSpec::new(self.clone(), factories)
-            .collect()
+            .collect_on_every_worker()
             .expect("run_on_workers dataflow failed")
     }
 }
@@ -565,6 +570,10 @@ impl Dispatch {
                 buffers: layout.total_slots(),
                 spill_directory,
                 next_worker: Arc::new(AtomicUsize::new(0)),
+                worker_shares: query_workers::WorkerShares::new(
+                    topology.workers_per_node,
+                    waker_set.clone(),
+                ),
                 shutdown_flag: should_exit.clone(),
                 #[cfg(feature = "perf")]
                 profiled: false,

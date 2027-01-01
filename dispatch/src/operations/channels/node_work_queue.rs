@@ -68,6 +68,11 @@ impl<T> Receiver<T> for NodeWorkQueueReceiver<T> {
         self.queues[self.node_id].is_empty()
     }
 
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     fn try_recv(&self) -> Option<T> {
         loop {
             match self.queues[self.node_id].steal() {

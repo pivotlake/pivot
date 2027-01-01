@@ -143,12 +143,12 @@ pub fn run_unary_to_completion<I, O, U: Unary<I, O>>(mut unary: U, inputs: Vec<I
     let mut io = test_io.io();
     for item in inputs {
         while !unary.ready_for_more_work() {
-            unary.run(&mut sender, &mut io).unwrap();
+            unary.run(&mut sender, &mut io, true).unwrap();
         }
         unary.consume(item, &mut sender, &mut io).unwrap();
     }
     loop {
-        unary.run(&mut sender, &mut io).unwrap();
+        unary.run(&mut sender, &mut io, true).unwrap();
         if unary.finish(&mut sender).unwrap() {
             break;
         }
@@ -219,10 +219,10 @@ pub fn run_consumers_with<C: Consumer<RecordBatch, RecordBatch>>(
         all_done = true;
         for (worker, outputter) in &mut outputters {
             let io = &mut worker_ios[*worker];
-            match outputter.output(&mut sender, &mut io.io()).unwrap() {
+            match outputter.output(&mut sender, &mut io.io(), true).unwrap() {
                 OutputStatus::Done => {}
                 OutputStatus::Working => all_done = false,
-                OutputStatus::WaitingForIo => {
+                OutputStatus::Waiting => {
                     all_done = false;
                     io.deliver_completed_reads(|response| {
                         outputter.process_read_response(response).unwrap()

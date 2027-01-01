@@ -443,8 +443,11 @@ impl Outputter<RecordBatch> for WindowOutputter {
         &mut self,
         sender: &mut dyn Sender<RecordBatch>,
         _io: &mut crate::io::OperatorIO,
+        worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus> {
-        if let Some(task) = self.shared.claim_task(self.node_id) {
+        // A worker that is not on the query leaves the tasks to the workers
+        // that are, and waits here for every bucket to finish.
+        if worker_is_on_query && let Some(task) = self.shared.claim_task(self.node_id) {
             self.run_task(task, sender)?;
             // One task per call keeps the worker responsive to the rest of
             // its dataflow.
@@ -452,8 +455,13 @@ impl Outputter<RecordBatch> for WindowOutputter {
         }
         if !self.shared.every_bucket_finished() {
             // Other workers are still consuming or merging. Their progress
-            // feeds the queues.
-            return Ok(OutputStatus::Working);
+            // feeds the queues, and whoever finishes the last bucket wakes
+            // the workers that are not on the query and wait for it.
+            return Ok(if worker_is_on_query {
+                OutputStatus::Working
+            } else {
+                OutputStatus::Waiting
+            });
         }
         // Send the last rows that passed the row limit, which did not fill a
         // batch. Rows only wait here after an allocator was taken to copy

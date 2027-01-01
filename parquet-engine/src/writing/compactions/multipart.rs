@@ -391,6 +391,7 @@ impl Unary<Part, CompletedFile> for PartUploader {
         &mut self,
         _: &mut dyn Sender<CompletedFile>,
         io: &mut OperatorIO,
+        _worker_is_on_query: bool,
     ) -> UnaryResult<WorkStatus> {
         let Some(upload) = self.ready_to_complete.pop() else {
             return Ok(WorkStatus::Pending);

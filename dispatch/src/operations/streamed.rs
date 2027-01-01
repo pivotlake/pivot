@@ -150,6 +150,11 @@ impl<T: Send> Receiver<T> for ChannelSource<T> {
         self.shared.closed.load(Ordering::Acquire) && self.shared.queue.is_empty()
     }
 
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     fn try_recv(&self) -> Option<T> {
         let item = self.shared.queue.pop()?;
         self.after_claim();

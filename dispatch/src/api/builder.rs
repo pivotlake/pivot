@@ -236,6 +236,10 @@ pub struct DataFlowBuilder {
     /// The live stats of this dataflow, which every worker's builder of it
     /// is given a clone of. `None` when the query did not subscribe.
     live_stats: Option<DataFlowLiveStats>,
+    /// The workers that take this dataflow's shared work, which every
+    /// worker's builder of it is given a clone of. `None` for a dataflow
+    /// that every worker works on in full.
+    query_workers: Option<Arc<crate::QueryWorkers>>,
     /// Builds the per-worker operator graph.
     build: Box<dyn FnOnce(&mut BuildContext) -> OperatorGraphBuilder + Send>,
 }
@@ -256,8 +260,16 @@ impl DataFlowBuilder {
             #[cfg(feature = "perf")]
             profiled: false,
             live_stats: None,
+            query_workers: None,
             build,
         }
+    }
+
+    /// Have only the workers of `query_workers` take the shared work of the
+    /// dataflow this builds.
+    pub(crate) fn with_query_workers(mut self, query_workers: Arc<crate::QueryWorkers>) -> Self {
+        self.query_workers = Some(query_workers);
+        self
     }
 
     /// Have the dataflow this builds send its live stats. Every worker's
@@ -336,6 +348,10 @@ impl DataFlowBuilder {
         );
         #[cfg(feature = "perf")]
         let data_flow = data_flow.with_profiling(self.profiled);
+        let data_flow = match self.query_workers {
+            Some(query_workers) => data_flow.with_query_workers(query_workers),
+            None => data_flow,
+        };
         Ok(match self.live_stats {
             Some(live_stats) => data_flow.with_live_stats(
                 live_stats,
@@ -360,7 +376,7 @@ mod tests {
     struct InertOperator;
 
     impl Operator for InertOperator {
-        fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> Result<WorkStatus> {
+        fn run_cpu_work(&mut self, _io: &mut OperatorIO, _: bool) -> Result<WorkStatus> {
             Ok(WorkStatus::Pending)
         }
         fn process_fs_write_response(&mut self, _request: FsWriteRequest) -> Result<()> {

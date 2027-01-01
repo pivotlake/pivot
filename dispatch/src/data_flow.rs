@@ -373,6 +373,10 @@ pub struct DataFlow {
     /// context as evictors (see [`DataflowEvict`]), and so must be unregistered
     /// when it drops. False when no operator declared one.
     registered_evictors: bool,
+    /// The workers that take this dataflow's shared work (see
+    /// [`crate::QueryWorkers`]). `None` for a dataflow that every worker
+    /// works on in full.
+    query_workers: Option<Arc<crate::QueryWorkers>>,
 }
 
 impl Debug for DataFlow {
@@ -478,10 +482,27 @@ impl DataFlow {
             #[cfg(feature = "perf")]
             profiled: false,
             registered_evictors,
+            query_workers: None,
         }
     }
     pub fn id(&self) -> Identifier {
         self.id
+    }
+
+    /// Have only the workers of `query_workers` take this dataflow's shared
+    /// work.
+    pub(crate) fn with_query_workers(mut self, query_workers: Arc<crate::QueryWorkers>) -> Self {
+        self.query_workers = Some(query_workers);
+        self
+    }
+
+    /// Whether this worker takes the dataflow's shared work right now. The
+    /// answer changes as other dataflows start and end, so each pass over
+    /// the operators asks again.
+    fn is_worker_on_query(&self) -> bool {
+        self.query_workers
+            .as_ref()
+            .is_none_or(|query_workers| query_workers.contains_worker(WORKER_IDX.get()))
     }
 
     /// Mark this dataflow profiled. Bumps the global live-profiled count (paired
@@ -737,11 +758,12 @@ impl DataFlow {
     /// Returns [`WorkStatus::Ran`] if any operator did work.
     pub fn run_ready_cpu_work(&mut self, requester: &RefCell<IORequester>) -> WorkStatus {
         self.try_run_or(WorkStatus::Ran, |d| {
+            let worker_is_on_query = d.is_worker_on_query();
             let mut io = OperatorIO::new(requester, d.id, 0, &mut d.stats, &mut d.next_request_id);
             d.graph
                 .traverse_backwards(|node_id, operator| {
                     io.set_operator_idx(node_id);
-                    let status = operator.run_cpu_work(&mut io)?;
+                    let status = operator.run_cpu_work(&mut io, worker_is_on_query)?;
                     match status {
                         WorkStatus::Pending => Ok(ControlFlow::Continue(())),
                         WorkStatus::Ran => Ok(ControlFlow::Break(())),
@@ -749,7 +771,17 @@ impl DataFlow {
                 })
                 .map(|c| match c {
                     ControlFlow::Continue(_) => WorkStatus::Pending,
-                    ControlFlow::Break(_) => WorkStatus::Ran,
+                    ControlFlow::Break(_) => {
+                        // What this worker just sent may sit in a queue the
+                        // workers share, which it does not take from itself
+                        // while it is not on the query. A send wakes one
+                        // parked worker, and that one may not be on the
+                        // query either, so wake them all.
+                        if !worker_is_on_query {
+                            waker_set().notify_all();
+                        }
+                        WorkStatus::Ran
+                    }
                 })
         })
     }
@@ -802,7 +834,9 @@ impl DataFlow {
     /// [`WorkStatus::Ran`] if any of them issued something. A dataflow with
     /// no such operator (the common case) costs a single `is_empty` check.
     pub fn saturate_available_io(&mut self, requester: &RefCell<IORequester>) -> WorkStatus {
-        if self.io_saturators.is_empty() {
+        // A read asked for ahead of the CPU work is work any worker of the
+        // query could ask for.
+        if self.io_saturators.is_empty() || !self.is_worker_on_query() {
             return WorkStatus::Pending;
         }
         self.try_run_or(WorkStatus::Pending, |d| {
@@ -840,6 +874,9 @@ impl DataFlow {
     /// Attempt to steal work from peer workers, traversing root-to-leaf (upstream first
     /// so the original worker's downstream data stays hot).
     pub fn try_stealing_work(&mut self, requester: &RefCell<IORequester>) -> WorkStatus {
+        if !self.is_worker_on_query() {
+            return WorkStatus::Pending;
+        }
         self.try_run_or(WorkStatus::Ran, |d| {
             let mut io = OperatorIO::new(requester, d.id, 0, &mut d.stats, &mut d.next_request_id);
             d.graph
@@ -870,7 +907,11 @@ mod tests {
     /// own, so a node still holding one is visibly "live".
     struct LiveOperator;
     impl Operator for LiveOperator {
-        fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> crate::operations::Result<WorkStatus> {
+        fn run_cpu_work(
+            &mut self,
+            _io: &mut OperatorIO,
+            _worker_is_on_query: bool,
+        ) -> crate::operations::Result<WorkStatus> {
             Ok(WorkStatus::Ran)
         }
         fn process_fs_write_response(
@@ -922,7 +963,11 @@ mod tests {
     }
 
     impl Operator for FinishOperator {
-        fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> crate::operations::Result<WorkStatus> {
+        fn run_cpu_work(
+            &mut self,
+            _io: &mut OperatorIO,
+            _worker_is_on_query: bool,
+        ) -> crate::operations::Result<WorkStatus> {
             Ok(WorkStatus::Pending)
         }
         fn process_fs_write_response(
@@ -948,7 +993,11 @@ mod tests {
         asked: Arc<Mutex<Vec<usize>>>,
     }
     impl Operator for SpillingOperator {
-        fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> crate::operations::Result<WorkStatus> {
+        fn run_cpu_work(
+            &mut self,
+            _io: &mut OperatorIO,
+            _worker_is_on_query: bool,
+        ) -> crate::operations::Result<WorkStatus> {
             Ok(WorkStatus::Pending)
         }
         fn process_fs_write_response(
@@ -1039,7 +1088,11 @@ mod tests {
         reads_issued: Arc<AtomicUsize>,
     }
     impl Operator for ReadingAheadOperator {
-        fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> crate::operations::Result<WorkStatus> {
+        fn run_cpu_work(
+            &mut self,
+            _io: &mut OperatorIO,
+            _worker_is_on_query: bool,
+        ) -> crate::operations::Result<WorkStatus> {
             Ok(WorkStatus::Pending)
         }
         fn process_fs_write_response(
@@ -1204,7 +1257,11 @@ mod tests {
 
     struct CountingOperator(Arc<AtomicUsize>);
     impl Operator for CountingOperator {
-        fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> crate::operations::Result<WorkStatus> {
+        fn run_cpu_work(
+            &mut self,
+            _io: &mut OperatorIO,
+            _worker_is_on_query: bool,
+        ) -> crate::operations::Result<WorkStatus> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(WorkStatus::Ran)
         }

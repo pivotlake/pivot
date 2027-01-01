@@ -94,6 +94,11 @@ impl<T: Send> Receiver<T> for InjectorSource<T> {
         self.items.is_empty()
     }
 
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     fn try_recv(&self) -> Option<T> {
         // Consume from the eager `run_cpu_work` path, not only the idle `steal`
         // path: when downstream of this source does per-item IO, deferring to the

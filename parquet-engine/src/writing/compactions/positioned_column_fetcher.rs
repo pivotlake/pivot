@@ -391,6 +391,7 @@ impl Unary<MergedRows, RecordBatch> for PositionedColumnFetcher {
         &mut self,
         _sender: &mut dyn Sender<RecordBatch>,
         _io: &mut OperatorIO,
+        _worker_is_on_query: bool,
     ) -> dispatch::UnaryResult<WorkStatus> {
         self.request_non_key_columns()
     }

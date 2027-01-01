@@ -233,7 +233,17 @@ pub trait Unary<I, O> {
     /// or the unary is not [ready](Self::ready_for_more_work) for more. Useful
     /// for operators that generate work independently of input (e.g. emitting
     /// buffered results, or advancing a held job by one step).
-    fn run(&mut self, _sender: &mut dyn Sender<O>, _io: &mut OperatorIO) -> Result<WorkStatus> {
+    ///
+    /// `worker_is_on_query` is whether this worker takes the dataflow's
+    /// shared work (see [`Operator::run_cpu_work`]). A unary that takes work
+    /// from somewhere every worker can reach, such as a queue of jobs,
+    /// leaves it there on a worker that does not.
+    fn run(
+        &mut self,
+        _sender: &mut dyn Sender<O>,
+        _io: &mut OperatorIO,
+        _worker_is_on_query: bool,
+    ) -> Result<WorkStatus> {
         Ok(WorkStatus::Pending)
     }
 
@@ -330,15 +340,23 @@ impl<I: 'static, O, U: Unary<I, O>, IN: Receiver<I> + 'static> Operator
         self.unary.name()
     }
 
-    fn run_cpu_work(&mut self, io: &mut OperatorIO) -> super::Result<WorkStatus> {
+    fn run_cpu_work(
+        &mut self,
+        io: &mut OperatorIO,
+        worker_is_on_query: bool,
+    ) -> super::Result<WorkStatus> {
         // A transform that is not taking input may still have work of its own
-        // to advance, e.g. a job it steps through one batch per turn.
-        if !self.unary.ready_for_more_work() {
-            return Ok(self.unary.run(&mut *self.sender, io)?);
+        // to advance, e.g. a job it steps through one batch per turn. A worker
+        // that is not on the query leaves input any worker can take to the
+        // workers that are.
+        if !self.unary.ready_for_more_work() || (self.receiver.is_shared() && !worker_is_on_query) {
+            return Ok(self.unary.run(&mut *self.sender, io, worker_is_on_query)?);
         }
 
         let item = match self.receiver.try_recv() {
-            None => return Ok(self.unary.run(&mut *self.sender, io)?),
+            None => {
+                return Ok(self.unary.run(&mut *self.sender, io, worker_is_on_query)?);
+            }
             Some(t) => t,
         };
 
@@ -485,7 +503,11 @@ struct DiscardedInput<I, R: Receiver<I>> {
 impl<I: 'static, R: Receiver<I> + 'static> Operator for DiscardedInput<I, R> {
     /// Discarding is not work the worker has to come back for, so this never
     /// reports [`WorkStatus::Ran`].
-    fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> super::Result<WorkStatus> {
+    fn run_cpu_work(
+        &mut self,
+        _io: &mut OperatorIO,
+        _worker_is_on_query: bool,
+    ) -> super::Result<WorkStatus> {
         while self.receiver.try_recv().is_some() {}
         Ok(WorkStatus::Pending)
     }
@@ -535,7 +557,7 @@ impl<I: 'static, R: Receiver<I> + 'static> Operator for DiscardedInput<I, R> {
 mod tests {
     use super::*;
     use crate::io::TestOperatorIO;
-    use crate::operations::channels::mpsc_channel;
+    use crate::operations::channels::{ChannelFactory, mpsc_channel, shared_work_queue};
     use test_utils::CollectSender;
 
     /// A transform holding a job it steps through: it takes no input, and each
@@ -553,7 +575,12 @@ mod tests {
             false
         }
 
-        fn run(&mut self, _: &mut dyn Sender<()>, _: &mut OperatorIO) -> Result<WorkStatus> {
+        fn run(
+            &mut self,
+            _: &mut dyn Sender<()>,
+            _: &mut OperatorIO,
+            _: bool,
+        ) -> Result<WorkStatus> {
             self.steps += 1;
             Ok(WorkStatus::Ran)
         }
@@ -634,7 +661,7 @@ mod tests {
 
         let mut abandoned = operator.abandon().unwrap();
         input.send(sent.clone()).unwrap();
-        let status = abandoned.run_cpu_work(&mut test_io.io()).unwrap();
+        let status = abandoned.run_cpu_work(&mut test_io.io(), true).unwrap();
 
         assert_eq!(Arc::strong_count(&sent), 1);
         assert!(matches!(status, WorkStatus::Pending));
@@ -676,11 +703,56 @@ mod tests {
         );
         let mut test_io = TestOperatorIO::default();
 
-        let status = operator.run_cpu_work(&mut test_io.io()).unwrap();
+        let status = operator.run_cpu_work(&mut test_io.io(), true).unwrap();
 
         assert!(matches!(status, WorkStatus::Ran));
         assert_eq!(operator.unary.steps, 1);
         assert!(!operator.receiver.is_empty());
+    }
+
+    /// A worker that is not on the query leaves input another worker can
+    /// take where it is.
+    #[test]
+    fn a_worker_off_the_query_leaves_shared_input_queued() {
+        crate::waker::install_test_worker_waker();
+        let (mut input, receiver) = shared_work_queue::<()>(1)
+            .into_iter()
+            .next()
+            .unwrap()
+            .build();
+        input.send(()).unwrap();
+        let mut operator = UnaryOperator::new(
+            Reader { reads_issued: 0 },
+            receiver,
+            Box::new(CollectSender::<()>::new()),
+            Arc::new(AtomicUsize::new(1)),
+        );
+        let mut test_io = TestOperatorIO::default();
+
+        let status = operator.run_cpu_work(&mut test_io.io(), false).unwrap();
+
+        assert!(matches!(status, WorkStatus::Pending));
+        assert!(!operator.receiver.is_empty());
+    }
+
+    /// Input only this worker receives is still its to consume when it is
+    /// not on the query.
+    #[test]
+    fn a_worker_off_the_query_consumes_input_sent_to_it_alone() {
+        let (mut input, receiver) = mpsc_channel::<()>();
+        input.send(()).unwrap();
+        let mut operator = UnaryOperator::new(
+            Reader { reads_issued: 0 },
+            receiver,
+            Box::new(CollectSender::<()>::new()),
+            Arc::new(AtomicUsize::new(1)),
+        );
+        let mut test_io = TestOperatorIO::default();
+
+        let status = operator.run_cpu_work(&mut test_io.io(), false).unwrap();
+
+        assert!(matches!(status, WorkStatus::Ran));
+        assert!(operator.receiver.is_empty());
     }
 
     /// Records how many buffers it was asked to spill.

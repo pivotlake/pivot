@@ -147,7 +147,14 @@ pub trait Operator {
 
     /// Try to consume one item from the input and produce output.
     /// Returns [`WorkStatus::Ran`] if work was done, [`Pending`](WorkStatus::Pending) otherwise.
-    fn run_cpu_work(&mut self, io: &mut OperatorIO) -> Result<WorkStatus>;
+    ///
+    /// `worker_is_on_query` is whether this worker is one of those that take
+    /// the dataflow's shared work (see [`crate::QueryWorkers`]). An operator
+    /// on a worker that is not takes nothing another worker could take in
+    /// its place, and goes on with what only it can do: what is in its own
+    /// input, what it holds, and what other workers send to it by name.
+    fn run_cpu_work(&mut self, io: &mut OperatorIO, worker_is_on_query: bool)
+    -> Result<WorkStatus>;
 
     /// Handle a completed logical read. Dispatch has already resolved cache
     /// hits and committed any physical reads before making this callback.

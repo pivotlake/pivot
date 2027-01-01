@@ -56,6 +56,11 @@ impl Receiver<FileSlice> for FileSliceInjector {
         self.slices.is_empty()
     }
 
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     fn try_recv(&self) -> Option<FileSlice> {
         // A single non-spinning attempt, as the file injector's: the hot loop
         // must not spin on `Steal::Retry`, and the next iteration retries.

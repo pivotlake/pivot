@@ -191,6 +191,7 @@ impl Outputter<RecordBatch> for LimitOutputter {
         &mut self,
         sender: &mut dyn Sender<RecordBatch>,
         _io: &mut crate::io::OperatorIO,
+        _worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus> {
         match self.rx.try_recv() {
             Ok(batch) => {

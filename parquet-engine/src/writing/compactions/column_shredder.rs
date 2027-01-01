@@ -35,6 +35,7 @@ impl Unary<ColumnJob, ColumnJob> for ColumnShredder {
         &mut self,
         output: &mut dyn Sender<ColumnJob>,
         _: &mut OperatorIO,
+        _worker_is_on_query: bool,
     ) -> UnaryResult<WorkStatus> {
         let Some(column) = self.column_in_progress.take() else {
             return Ok(WorkStatus::Pending);

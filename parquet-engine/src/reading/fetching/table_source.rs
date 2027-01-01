@@ -343,6 +343,11 @@ impl Receiver<ScanClaim> for InMemoryInjector {
         queues.is_some_and(|queues| queues.are_in_memory_queues_empty())
     }
 
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     /// Pull eagerly from this node's own queue. The injector is the *only*
     /// source of row groups, so it must be reachable from `run_cpu_work` (which
     /// calls `try_recv`), otherwise row groups are claimed only in the worker's
@@ -422,6 +427,11 @@ impl Receiver<ScanClaim> for ReadInjector {
             queues.expected_reads.is_pinned_deletes_queue_empty()
                 && queues.expected_reads.is_planned_empty()
         })
+    }
+
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
     }
 
     /// Claim from this node's own queues. A read must be reachable from the

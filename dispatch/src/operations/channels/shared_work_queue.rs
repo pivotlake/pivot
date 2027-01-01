@@ -104,6 +104,11 @@ impl<T> Receiver<T> for SharedWorkQueueReceiver<T> {
         self.queue.as_ref().is_none_or(|queue| queue.is_empty())
     }
 
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     fn try_recv(&self) -> Option<T> {
         let queue = self.queue.as_ref()?;
         loop {

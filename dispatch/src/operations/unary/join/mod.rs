@@ -532,7 +532,7 @@ mod tests {
         loop {
             let mut all_done = true;
             for o in &mut outputters {
-                if o.output(&mut void, &mut build_io.io()).unwrap() != OutputStatus::Done {
+                if o.output(&mut void, &mut build_io.io(), true).unwrap() != OutputStatus::Done {
                     all_done = false;
                 }
             }

@@ -146,9 +146,14 @@ impl<I, O, U: Unary<I, O>> Unary<I, O> for SingleWorkerUnary<U> {
         }
     }
 
-    fn run(&mut self, sender: &mut dyn Sender<O>, io: &mut OperatorIO) -> Result<WorkStatus> {
+    fn run(
+        &mut self,
+        sender: &mut dyn Sender<O>,
+        io: &mut OperatorIO,
+        worker_is_on_query: bool,
+    ) -> Result<WorkStatus> {
         match self {
-            Self::Operator(unary) => unary.run(sender, io),
+            Self::Operator(unary) => unary.run(sender, io, worker_is_on_query),
             Self::Idle => Ok(WorkStatus::Pending),
         }
     }

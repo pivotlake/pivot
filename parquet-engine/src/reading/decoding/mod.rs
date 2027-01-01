@@ -217,6 +217,7 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
         &mut self,
         sender: &mut dyn Sender<RecordBatch>,
         _io: &mut dispatch::OperatorIO,
+        _worker_is_on_query: bool,
     ) -> dispatch::UnaryResult<WorkStatus> {
         if self.produce_batch(sender)? {
             Ok(WorkStatus::Ran)

@@ -239,10 +239,17 @@ impl<R> RowGroupFetcher<R> {
 
     /// Ask for the next read. The delete files of a claimed data file that
     /// wait for a turn with a read left come first, whatever room the
-    /// read-ahead budget has. Anything else is asked for while the budget
-    /// has room, in the order of
-    /// [`take_next_to_read`](Self::take_next_to_read).
-    fn issue_next_read<I>(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus>
+    /// read-ahead budget has: only this fetcher can ask for them. Anything
+    /// else is asked for while the budget has room, in the order of
+    /// [`take_next_to_read`](Self::take_next_to_read), and only when
+    /// `worker_is_on_query`: it is taken from queues every worker's fetcher
+    /// shares, and a worker that is not on the query leaves it to those that
+    /// are.
+    fn issue_next_read<I>(
+        &mut self,
+        io: &mut OperatorIO,
+        worker_is_on_query: bool,
+    ) -> dispatch::UnaryResult<WorkStatus>
     where
         I: Into<FetcherInput>,
         R: Receiver<I>,
@@ -252,7 +259,7 @@ impl<R> RowGroupFetcher<R> {
         {
             return delete_reads.read_queued_delete_files(io);
         }
-        if !io.has_read_ahead_room(self.read_medium) {
+        if !worker_is_on_query || !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
         match self.take_next_to_read() {
@@ -435,7 +442,9 @@ where
         if !self.reads_ahead_of_cpu_work {
             return Ok(WorkStatus::Pending);
         }
-        self.issue_next_read(io)
+        // Only a worker that is on the query is asked for reads ahead of
+        // its CPU work.
+        self.issue_next_read(io, true)
     }
 
     /// Keep what has come back until the worker's CPU turn reaches the
@@ -465,28 +474,40 @@ where
     /// claimed. Hand on a read of deleted positions that has come back.
     /// Otherwise ask for the next read while the budget has room and, in
     /// the same turn, send on a row group whose read is back.
+    ///
+    /// A worker that is not on the query asks for no read of a row group
+    /// and starts on none. A row group whose read is back goes to the
+    /// row-group cache misses, where a worker that is on the query takes it
+    /// and finds its bytes in the cache. A scan that has no such queue, or
+    /// that sends its row groups on in request order, sends it on as ever.
     fn run(
         &mut self,
         sender: &mut dyn Sender<RowGroupBuffer>,
         io: &mut OperatorIO,
+        worker_is_on_query: bool,
     ) -> dispatch::UnaryResult<WorkStatus> {
         if let Some(delete_reads) = &mut self.delete_reads
             && delete_reads.try_hand_on_fetched_positions()?
         {
             return Ok(WorkStatus::Ran);
         }
-        let read_status = self.issue_next_read(io)?;
-        match self.next_ready_read() {
-            Some(row_group_buffer) => {
-                let request_number = row_group_buffer.metadata.request_number;
-                sender.send(row_group_buffer)?;
-                if let Some(order) = &self.release_order {
-                    order.sent(request_number);
-                }
-                Ok(WorkStatus::Ran)
-            }
-            None => Ok(read_status),
+        let read_status = self.issue_next_read(io, worker_is_on_query)?;
+        let Some(row_group_buffer) = self.next_ready_read() else {
+            return Ok(read_status);
+        };
+        if !worker_is_on_query
+            && self.release_order.is_none()
+            && let Some((misses, _)) = &mut self.row_group_cache_misses
+        {
+            misses.send(row_group_buffer.metadata)?;
+            return Ok(WorkStatus::Ran);
         }
+        let request_number = row_group_buffer.metadata.request_number;
+        sender.send(row_group_buffer)?;
+        if let Some(order) = &self.release_order {
+            order.sent(request_number);
+        }
+        Ok(WorkStatus::Ran)
     }
 
     fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {

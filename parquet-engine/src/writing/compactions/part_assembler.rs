@@ -656,6 +656,7 @@ impl Unary<ColumnPage, Part> for PartAssembler {
         &mut self,
         output: &mut dyn Sender<Part>,
         io: &mut OperatorIO,
+        _worker_is_on_query: bool,
     ) -> UnaryResult<WorkStatus> {
         let reloads = self.request_reloads(io)?;
         let upload = self.start_upload(output, io)?;

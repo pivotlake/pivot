@@ -61,17 +61,24 @@ impl<O, OF: OperatorFactory<O>> OperatorSpec<O, OF> {
 
 impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O, OF> {
     pub fn execute(self) -> DataFlowHandle<O> {
-        self.execute_inner(false)
+        self.execute_inner(false, true)
     }
 
     /// Like [`execute`](Self::execute) but with per-dataflow stats collection
     /// enabled; read the aggregated tally back via
     /// [`DataFlowHandle::collect_with_stats`](crate::DataFlowHandle::collect_with_stats).
     pub fn execute_with_stats(self) -> DataFlowHandle<O> {
-        self.execute_inner(true)
+        self.execute_inner(true, true)
     }
 
-    fn execute_inner(self, collect_stats: bool) -> DataFlowHandle<O> {
+    /// Run a dataflow whose every worker has work only it can do, and drain
+    /// what it produces into a `Vec`. Such a dataflow takes no workers from
+    /// the dataflows already running (see [`crate::QueryWorkers`]).
+    pub(crate) fn collect_on_every_worker(self) -> crate::data_flow::Result<Vec<O>> {
+        self.execute_inner(false, false).collect()
+    }
+
+    fn execute_inner(self, collect_stats: bool, shares_workers: bool) -> DataFlowHandle<O> {
         let (tx, rx) = mpsc_channel();
         let (err_tx, err_rx) = std::sync::mpsc::channel();
         let (stats_tx, stats_rx) = std::sync::mpsc::channel();
@@ -85,6 +92,12 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
             .dispatcher
             .live_stats()
             .map(|subscription| DataFlowLiveStats::new(subscription.clone()));
+        // A dataflow built on fewer workers than the pool has is left on all
+        // of them: the workers it would be given might be ones it has no
+        // operators on.
+        let query_workers = (shares_workers
+            && self.factories.len() == self.dispatcher.worker_count())
+        .then(|| self.dispatcher.worker_shares.assign_workers());
         let wakers = self
             .dispatcher
             .push_data_flow(self.factories.into_iter().map(|f| {
@@ -101,6 +114,10 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
                 );
                 #[cfg(feature = "perf")]
                 let builder = builder.with_profiling(profiled);
+                let builder = match &query_workers {
+                    Some(query_workers) => builder.with_query_workers(query_workers.clone()),
+                    None => builder,
+                };
                 match &live_stats {
                     Some(live_stats) => builder.with_live_stats(live_stats.clone()),
                     None => builder,

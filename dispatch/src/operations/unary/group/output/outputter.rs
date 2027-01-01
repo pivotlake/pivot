@@ -21,6 +21,7 @@ use crate::operations::unary::group::output::topk_pruning::{
     HashBinTotals, SharedBinTotals, TopKBounds, TopKThreshold,
 };
 use crate::operations::unary::pipeline_breaker::{OutputStatus, Outputter};
+use crate::waker::waker_set;
 use crate::worker::current_node;
 use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
@@ -464,6 +465,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Outputter<RecordBatch>
         &mut self,
         sender: &mut dyn Sender<RecordBatch>,
         io: &mut OperatorIO,
+        worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus> {
         if self.zero_hash_pending && self.count_only {
             self.zero_hash_pending = false;
@@ -471,9 +473,12 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Outputter<RecordBatch>
         }
 
         // With nothing running, a job is always started, however big: a
-        // partition larger than the budget must still be merged.
-        while self.running_merges.is_empty()
-            || self.running_jobs_memory_bytes() < RUNNING_JOBS_MEMORY_BYTES
+        // partition larger than the budget must still be merged. A worker
+        // that is not on the query starts none, and only finishes the jobs
+        // it started while it was.
+        while worker_is_on_query
+            && (self.running_merges.is_empty()
+                || self.running_jobs_memory_bytes() < RUNNING_JOBS_MEMORY_BYTES)
         {
             let Steal::Success(job) = self.steal_next_partition_job() else {
                 break;
@@ -503,7 +508,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Outputter<RecordBatch>
             return Ok(OutputStatus::Working);
         }
         if !self.running_merges.is_empty() {
-            return Ok(OutputStatus::WaitingForIo);
+            return Ok(OutputStatus::Waiting);
         }
 
         // Nothing running: either the jobs are not out yet, or every queue
@@ -518,7 +523,15 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Outputter<RecordBatch>
             ) {
                 acc.flush(allocator, sender).map_err(unary::Error::from)?;
             }
+            // The workers that are not on the query wait for the queues to
+            // drain.
+            if worker_is_on_query {
+                waker_set().notify_all();
+            }
             return Ok(OutputStatus::Done);
+        }
+        if !worker_is_on_query {
+            return Ok(OutputStatus::Waiting);
         }
         Ok(OutputStatus::Working)
     }

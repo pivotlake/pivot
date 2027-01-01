@@ -97,6 +97,11 @@ impl<O> Receiver<O> for MpscReceiver<O> {
         self.count.load(Ordering::Acquire) == 0
     }
 
+    /// Only this worker receives what is queued here.
+    fn is_shared(&self) -> bool {
+        false
+    }
+
     fn try_recv(&self) -> Option<O> {
         match self.inner.try_recv().ok() {
             Some(s) => {

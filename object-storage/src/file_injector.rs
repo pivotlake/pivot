@@ -65,6 +65,11 @@ impl Receiver<DataFile> for FileInjector {
         self.files.is_empty()
     }
 
+    /// Every worker of the stage takes from this queue.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     fn try_recv(&self) -> Option<DataFile> {
         // Drive the fetch from the eager `run_cpu_work` path (which calls
         // `try_recv`), not only the worker's idle `steal` path; otherwise each

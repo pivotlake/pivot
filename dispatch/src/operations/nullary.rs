@@ -106,7 +106,13 @@ impl<O, N: Nullary<O>> Operator for NullaryOperator<O, N> {
         std::any::type_name::<N>()
     }
 
-    fn run_cpu_work(&mut self, io: &mut OperatorIO) -> super::Result<WorkStatus> {
+    /// A source's work is its own on every worker: no other worker could
+    /// take it.
+    fn run_cpu_work(
+        &mut self,
+        io: &mut OperatorIO,
+        _worker_is_on_query: bool,
+    ) -> super::Result<WorkStatus> {
         Ok(self.nullary.run(&mut *self.sender, io)?)
     }
 
@@ -315,12 +321,12 @@ mod tests {
         let mut io = test_io.io();
 
         assert!(matches!(
-            operator.run_cpu_work(&mut io).unwrap(),
+            operator.run_cpu_work(&mut io, true).unwrap(),
             WorkStatus::Ran
         ));
         assert_eq!(*items.borrow(), vec![7]);
         assert!(matches!(
-            operator.run_cpu_work(&mut io).unwrap(),
+            operator.run_cpu_work(&mut io, true).unwrap(),
             WorkStatus::Pending
         ));
         assert_eq!(operator.try_finish().unwrap(), FinishStatus::Done);
@@ -335,7 +341,7 @@ mod tests {
         let mut io = test_io.io();
 
         assert!(matches!(
-            operator.run_cpu_work(&mut io).unwrap(),
+            operator.run_cpu_work(&mut io, true).unwrap(),
             WorkStatus::Pending
         ));
 

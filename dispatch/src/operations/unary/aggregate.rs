@@ -617,6 +617,7 @@ impl<A: IntCell + F64Cell + WideCell> Outputter<RecordBatch> for AggregateOutput
         &mut self,
         output: &mut dyn Sender<RecordBatch>,
         _io: &mut crate::io::OperatorIO,
+        _worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus> {
         loop {
             match self.rx.try_recv() {

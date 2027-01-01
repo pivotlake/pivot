@@ -404,6 +404,7 @@ impl Unary<RecordBatch, SortKeyMergeJob> for SortKeyMergePlanner {
         &mut self,
         sender: &mut dyn Sender<SortKeyMergeJob>,
         _io: &mut OperatorIO,
+        _worker_is_on_query: bool,
     ) -> dispatch::UnaryResult<WorkStatus> {
         if !self.waiting_for_layout || self.layout.find_planned().is_none() {
             return Ok(WorkStatus::Pending);

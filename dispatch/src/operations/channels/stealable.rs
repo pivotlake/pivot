@@ -85,6 +85,11 @@ impl<I> Receiver<I> for StealableReceiver<I> {
         self.worker.is_empty()
     }
 
+    /// Only this worker receives what is queued here.
+    fn is_shared(&self) -> bool {
+        false
+    }
+
     /// Pop a message from the local deque (newest first, or oldest first for
     /// a [`stealable_fifo`] channel).
     fn try_recv(&self) -> Option<I> {

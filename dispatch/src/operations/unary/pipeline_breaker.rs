@@ -71,9 +71,13 @@ pub enum OutputStatus {
     Done,
     /// Made progress, or expects to on the next call.
     Working,
-    /// Cannot make progress until reads it issued have landed, so the worker
-    /// may wait for IO rather than call again at once.
-    WaitingForIo,
+    /// Cannot make progress until something it waits for has happened, so
+    /// the worker may sleep rather than call again at once: reads it issued
+    /// have to land, or other workers have to finish the jobs that make up
+    /// the output, which a worker that is not on the query leaves to them.
+    /// Whatever ends the wait wakes the worker: a read's completion does,
+    /// and whoever finishes the last job wakes every worker.
+    Waiting,
 }
 
 /// Emits final results after the consuming phase is complete.
@@ -83,10 +87,19 @@ pub enum OutputStatus {
 pub trait Outputter<O> {
     /// Emit the next batch of results, issuing through `io` whatever reads
     /// the coming results need.
+    ///
+    /// `worker_is_on_query` is whether this worker takes the dataflow's
+    /// shared work (see [`Unary::run`]). An outputter whose workers share
+    /// the jobs that make up the output takes none on a worker that does
+    /// not, and reports [`OutputStatus::Waiting`] until the others have
+    /// finished them. It still does there what no other worker can do for
+    /// it, and still reports [`OutputStatus::Done`] once the output is
+    /// complete.
     fn output(
         &mut self,
         sender: &mut dyn Sender<O>,
         io: &mut OperatorIO,
+        worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus>;
 
     /// Handle a completed read this outputter issued through
@@ -144,16 +157,19 @@ impl<I, O, C: Consumer<I, O>> Unary<I, O> for PipelineBreaker<I, O, C> {
         &mut self,
         sender: &mut dyn Sender<O>,
         io: &mut OperatorIO,
+        worker_is_on_query: bool,
     ) -> unary::Result<WorkStatus> {
         match self {
-            PipelineBreaker::Outputting(outputter, ..) => match outputter.output(sender, io)? {
-                OutputStatus::Done => {
-                    *self = PipelineBreaker::Complete;
-                    Ok(WorkStatus::Ran)
+            PipelineBreaker::Outputting(outputter, ..) => {
+                match outputter.output(sender, io, worker_is_on_query)? {
+                    OutputStatus::Done => {
+                        *self = PipelineBreaker::Complete;
+                        Ok(WorkStatus::Ran)
+                    }
+                    OutputStatus::Working => Ok(WorkStatus::Ran),
+                    OutputStatus::Waiting => Ok(WorkStatus::Pending),
                 }
-                OutputStatus::Working => Ok(WorkStatus::Ran),
-                OutputStatus::WaitingForIo => Ok(WorkStatus::Pending),
-            },
+            }
             _ => Ok(WorkStatus::Pending),
         }
     }
@@ -261,6 +277,7 @@ mod tests {
             &mut self,
             _: &mut dyn Sender<()>,
             _: &mut OperatorIO,
+            _: bool,
         ) -> unary::Result<OutputStatus> {
             Ok(OutputStatus::Working)
         }

@@ -66,8 +66,12 @@ impl Operator for TimedOperator {
         self.operator.name()
     }
 
-    fn run_cpu_work(&mut self, io: &mut OperatorIO) -> Result<WorkStatus> {
-        let status = self.operator.run_cpu_work(io)?;
+    fn run_cpu_work(
+        &mut self,
+        io: &mut OperatorIO,
+        worker_is_on_query: bool,
+    ) -> Result<WorkStatus> {
+        let status = self.operator.run_cpu_work(io, worker_is_on_query)?;
         self.attribute_work(status);
         Ok(status)
     }

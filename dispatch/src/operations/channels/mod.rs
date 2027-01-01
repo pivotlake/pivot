@@ -98,6 +98,12 @@ pub trait Sender<O> {
 pub trait Receiver<I> {
     /// Returns `true` if no messages are currently available.
     fn is_empty(&self) -> bool;
+    /// Whether [`try_recv`](Self::try_recv) takes from a queue every worker
+    /// of the stage takes from, so that a message this worker leaves is
+    /// taken by another. `false` when only this worker receives what is
+    /// queued here. A worker that is not on the query receives nothing from
+    /// a shared queue (see [`crate::QueryWorkers`]).
+    fn is_shared(&self) -> bool;
     /// Try to receive a message from this worker's local queue.
     fn try_recv(&self) -> Option<I>;
     /// Try to steal a message from a peer worker's queue.
@@ -114,6 +120,9 @@ impl<T> RootChannelFactory<T> for () {
 impl<T> Receiver<T> for () {
     fn is_empty(&self) -> bool {
         true
+    }
+    fn is_shared(&self) -> bool {
+        false
     }
     fn try_recv(&self) -> Option<T> {
         None

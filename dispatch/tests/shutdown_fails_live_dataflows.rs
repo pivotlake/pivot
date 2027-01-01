@@ -38,6 +38,7 @@ impl Outputter<i64> for EndlessOutputter {
         &mut self,
         _sender: &mut dyn Sender<i64>,
         _io: &mut dispatch::OperatorIO,
+        _worker_is_on_query: bool,
     ) -> UnaryResult<OutputStatus> {
         Ok(OutputStatus::Working)
     }

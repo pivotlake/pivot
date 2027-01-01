@@ -592,8 +592,11 @@ impl Outputter<RecordBatch> for RunMerger {
         &mut self,
         sender: &mut dyn Sender<RecordBatch>,
         _io: &mut crate::io::OperatorIO,
+        worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus> {
-        if let Some(task) = self.shared.claim_task(self.node_id) {
+        // A worker that is not on the query leaves the tasks to the workers
+        // that are, and waits here for the merges to complete.
+        if worker_is_on_query && let Some(task) = self.shared.claim_task(self.node_id) {
             let allocator = self
                 .allocator
                 .get_or_insert_with(|| SlabAllocator::new(false));
@@ -604,8 +607,13 @@ impl Outputter<RecordBatch> for RunMerger {
         }
         if !self.shared.merges_complete.load(Ordering::Acquire) {
             // Other workers are still sorting or merging; their completions
-            // will feed the queues.
-            return Ok(OutputStatus::Working);
+            // will feed the queues, and the one that completes the output
+            // wakes the workers that are not on the query and wait for it.
+            return Ok(if worker_is_on_query {
+                OutputStatus::Working
+            } else {
+                OutputStatus::Waiting
+            });
         }
         if !self.shared.output_claimed.swap(true, Ordering::AcqRel) {
             let output = self
@@ -767,8 +775,10 @@ mod tests {
         loop {
             let mut done = true;
             for outputter in &mut outputters {
-                done &=
-                    outputter.output(&mut output, &mut test_io.io()).unwrap() == OutputStatus::Done;
+                done &= outputter
+                    .output(&mut output, &mut test_io.io(), true)
+                    .unwrap()
+                    == OutputStatus::Done;
             }
             if done {
                 break;

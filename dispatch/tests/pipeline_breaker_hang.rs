@@ -64,6 +64,7 @@ impl Outputter<i64> for SilentOutputter {
         &mut self,
         _sender: &mut dyn Sender<i64>,
         _io: &mut dispatch::OperatorIO,
+        _worker_is_on_query: bool,
     ) -> UnaryResult<OutputStatus> {
         if self.steps_left > 0 {
             self.steps_left -= 1;

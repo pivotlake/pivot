@@ -10,7 +10,7 @@ use crate::operations::unary::join::keys::JoinKey;
 use crate::operations::unary::join::row_arena::{RowArena, RowId};
 use crate::operations::unary::{BatchesOutputter, InitializableOutputter, NormalizationBatches};
 use crate::operations::{Consumer, OutputStatus, Outputter, unary};
-use crate::waker::worker_waker;
+use crate::waker::{waker_set, worker_waker};
 use ahash::RandomState;
 use arrow::compute::{concat, sort_to_indices, take};
 use arrow_array::{Array, ArrayRef, RecordBatch};
@@ -355,7 +355,10 @@ impl<K: Copy + Send> PartitionScatterJob<K> {
 
         // Release-publish this job's writes; the outputter's Acquire load of
         // the drained counter is what makes the table readable.
-        self.remaining_jobs.fetch_sub(1, Ordering::Release);
+        if self.remaining_jobs.fetch_sub(1, Ordering::Release) == 1 {
+            // The workers that are not on the query wait for the last job.
+            waker_set().notify_all();
+        }
     }
 
     /// Pass 3: scatter tuples into the parallel key/row arenas. For each
@@ -453,6 +456,9 @@ impl<K: Copy + Send, const TRACK_MATCHED_BUILD_ROWS: bool>
             directory_capacity,
         );
         self.jobs_injected.store(true, Ordering::Release);
+        // The workers that are not on the query wait for the jobs to make
+        // their own pass over their rows.
+        waker_set().notify_all();
         Ok(())
     }
 
@@ -517,7 +523,10 @@ impl<K: Copy + Send, const TRACK_MATCHED_BUILD_ROWS: bool>
             }
         }
         self.applied_filter_arrays = true;
-        self.remaining_jobs.fetch_sub(1, Ordering::Release);
+        if self.remaining_jobs.fetch_sub(1, Ordering::Release) == 1 {
+            // The workers that are not on the query wait for the last job.
+            waker_set().notify_all();
+        }
     }
 
     /// Merge the stored build rows and publish them on the shared table.
@@ -674,17 +683,29 @@ impl<K: Copy + Send, const TRACK_MATCHED_BUILD_ROWS: bool> Outputter<()>
         &mut self,
         _sender: &mut dyn Sender<()>,
         _io: &mut crate::io::OperatorIO,
+        worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus> {
         // Nothing to do until the final gather arrival has initialized the
         // table; the first thing after that is this worker's own key bitset
         // pass, which no other worker can do for it.
         if !self.applied_filter_arrays {
             if !self.jobs_injected.load(Ordering::Acquire) {
-                return Ok(OutputStatus::Working);
+                return Ok(if worker_is_on_query {
+                    OutputStatus::Working
+                } else {
+                    OutputStatus::Waiting
+                });
             }
             self.apply_filter_arrays();
         }
-        match self.injector.steal() {
+        // A worker that is not on the query leaves the partition jobs to the
+        // workers that are, and waits here for the table to be ready.
+        let job = if worker_is_on_query {
+            self.injector.steal()
+        } else {
+            Steal::Empty
+        };
+        match job {
             Steal::Success(job) => {
                 job.run();
             }
@@ -707,6 +728,10 @@ impl<K: Copy + Send, const TRACK_MATCHED_BUILD_ROWS: bool> Outputter<()>
             Steal::Retry => {}
         }
 
-        Ok(OutputStatus::Working)
+        Ok(if worker_is_on_query {
+            OutputStatus::Working
+        } else {
+            OutputStatus::Waiting
+        })
     }
 }

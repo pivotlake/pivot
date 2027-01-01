@@ -26,6 +26,7 @@ use crate::operations::unary::pipeline_breaker::{
     Consumer, OutputStatus, Outputter, PipelineBreaker,
 };
 use crate::operations::unary::{self, Unary};
+use crate::waker::waker_set;
 
 /// A worker-local result containing the record batches an operation will
 /// combine after its consume phase.
@@ -84,7 +85,10 @@ impl NormalizationJob {
             .map_err(unary::Error::from);
         // Release-publish the replacement. The emitting outputter's Acquire
         // load observes every replacement before taking the groups.
-        self.remaining.fetch_sub(1, Ordering::Release);
+        if self.remaining.fetch_sub(1, Ordering::Release) == 1 {
+            // The workers that are not on the query wait for the last job.
+            waker_set().notify_all();
+        }
         result
     }
 }
@@ -183,8 +187,16 @@ impl<G: NormalizationBatches> Outputter<G> for Normalizer<G> {
         &mut self,
         sender: &mut dyn Sender<G>,
         _io: &mut crate::io::OperatorIO,
+        worker_is_on_query: bool,
     ) -> unary::Result<OutputStatus> {
-        match self.shared.jobs.steal() {
+        // A worker that is not on the query leaves the jobs to the workers
+        // that are, and waits here for them to finish.
+        let job = if worker_is_on_query {
+            self.shared.jobs.steal()
+        } else {
+            Steal::Empty
+        };
+        match job {
             Steal::Success(job) => {
                 job.run()?;
                 return Ok(OutputStatus::Working);
@@ -196,7 +208,11 @@ impl<G: NormalizationBatches> Outputter<G> for Normalizer<G> {
         if !self.shared.jobs_injected.load(Ordering::Acquire)
             || self.shared.remaining.load(Ordering::Acquire) != 0
         {
-            return Ok(OutputStatus::Working);
+            return Ok(if worker_is_on_query {
+                OutputStatus::Working
+            } else {
+                OutputStatus::Waiting
+            });
         }
 
         if !self.shared.output_claimed.swap(true, Ordering::AcqRel) {
@@ -348,7 +364,9 @@ mod tests {
         loop {
             let mut done = true;
             for normalizer in &mut normalizers {
-                done &= normalizer.output(&mut sender, &mut test_io.io()).unwrap()
+                done &= normalizer
+                    .output(&mut sender, &mut test_io.io(), true)
+                    .unwrap()
                     == OutputStatus::Done;
             }
             if done {
