@@ -1482,21 +1482,23 @@ impl DifferenceReader {
             self.has_differences_of_part(bytes@, part@, count as nat);
         }
         let size = find_size_of_next(self.last, self.smallest, self.width, count);
-        let kept = read_few(
+        // They are written where they are kept. To copy them from somewhere else would take longer,
+        // as the processor has to wait until all of them are written before it can load several.
+        read_few(
             part,
             self.width,
             self.unpacked,
             count,
             self.smallest,
             self.last,
+            &mut self.kept,
             Ghost(header@.first_number),
             Ghost(all),
             Ghost(start),
         );
-        self.last = kept[count - 1];
+        self.last = self.kept[count - 1];
         self.unpacked += count;
         self.left -= count;
-        self.kept = kept;
         self.kept_start = 0;
         self.kept_end = count;
         self.kept_size = size;

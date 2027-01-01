@@ -130,8 +130,7 @@ impl<'a> Piece<'a> {
         if self.start <= start && start - self.start <= len && count <= len - (start - self.start) {
             return Ok(());
         }
-        *self = Piece::find(all, start, count)?;
-        Ok(())
+        self.go_to_another(all, start, count)
     }
 
     /// The same for the bytes from `start` on, but not more than the next `most` of them. Returns
@@ -157,14 +156,19 @@ impl<'a> Piece<'a> {
         Ok(count)
     }
 
+    /// Does what `go_to` does without looking at this piece. It does not return the other one, but
+    /// writes it where it is needed, which takes less time than to copy it.
     #[inline(never)]
-    fn find(all: BytesToRead<'a>, start: usize, count: usize) -> (result: Result<Self, UnaryError>)
+    fn go_to_another(&mut self, all: BytesToRead<'a>, start: usize, count: usize) -> (result: Result<
+        (),
+        UnaryError,
+    >)
         requires
             start <= all.bytes().len(),
         ensures
-            result matches Ok(piece) ==> {
-                &&& piece.is_of(all.bytes())
-                &&& piece.has(start as int, count as int)
+            result is Ok ==> {
+                &&& final(self).is_of(all.bytes())
+                &&& final(self).has(start as int, count as int)
             },
     {
         let split = match all {
@@ -175,14 +179,16 @@ impl<'a> Piece<'a> {
                 proof {
                     assert(bytes@.subrange(0, bytes.len() as int) =~= bytes@);
                 }
-                return Ok(Piece { place: PieceBytes::InPlace(bytes), start: 0 });
+                *self = Piece { place: PieceBytes::InPlace(bytes), start: 0 };
+                return Ok(());
             },
             BytesToRead::Split(split) => split,
         };
         if let Some((buffer, offset)) = split.find_buffer(start) {
             if count <= buffer.len() - offset {
                 let bytes: &'a [u8] = buffer;
-                return Ok(Piece { place: PieceBytes::InPlace(bytes), start: start - offset });
+                *self = Piece { place: PieceBytes::InPlace(bytes), start: start - offset };
+                return Ok(());
             }
         }
         let left = split.count_bytes()? - start;
@@ -194,7 +200,8 @@ impl<'a> Piece<'a> {
         if copied < count {
             return Err(create_error("a page has less bytes than it should"));
         }
-        Ok(Piece { place: PieceBytes::Copied(split.get(start, copied)?), start })
+        *self = Piece { place: PieceBytes::Copied(split.get(start, copied)?), start };
+        Ok(())
     }
 
     /// Its bytes from the one on that is at `start` in the page.

@@ -194,7 +194,7 @@ pub fn add_up(
 }
 
 /// Reads `count` differences one after the other, from the one at `first` on, and adds them up.
-/// Returns the numbers that these lead to. `all` are the differences of the page, where these start
+/// Writes the numbers that these lead to. `all` are the differences of the page, where these start
 /// at `start`.
 pub fn read_few(
     part: &[u8],
@@ -203,10 +203,11 @@ pub fn read_few(
     count: usize,
     smallest: i64,
     last: u64,
+    numbers: &mut [u64; GROUP_LEN],
     first_number: Ghost<int>,
     all: Ghost<Seq<int>>,
     start: Ghost<nat>,
-) -> (numbers: [u64; GROUP_LEN])
+)
     requires
         width <= 64,
         count <= GROUP_LEN,
@@ -222,14 +223,13 @@ pub fn read_few(
             ),
     ensures
         forall|i: int|
-            0 <= i < count ==> #[trigger] numbers[i] == number_after(
+            0 <= i < count ==> #[trigger] final(numbers)[i] == number_after(
                 first_number@,
                 all@,
                 (start@ + i + 1) as nat,
             ),
 {
     let smallest_bits = smallest as u64;
-    let mut numbers = [0u64;GROUP_LEN];
     let mut last = last;
     proof {
         bits_of_signed(smallest);
@@ -270,7 +270,6 @@ pub fn read_few(
             add_difference(first_number@, all@, (start@ + i) as nat, smallest, number);
         }
     }
-    numbers
 }
 
 /// Reads the differences of groups and adds them up. Writes what `convert` makes of the numbers,
