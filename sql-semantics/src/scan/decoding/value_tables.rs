@@ -14,7 +14,7 @@ use crate::scan::decoding::runs::{
 };
 use crate::scan::decoding::runs::{Run, RunReader, fill_places, find_short_run};
 use crate::scan::decoding::split_bytes::SplitBytes;
-use crate::scan::decoding::split_runs::SplitRunReader;
+use crate::scan::decoding::split_runs::{FEW_OF_EACH, SplitRunReader};
 use crate::scan::numbers_in_place::NumbersInPlace;
 #[cfg(verus_only)]
 use crate::scan::page_encoding::{after, numbers_in_runs, packed_number};
@@ -272,6 +272,7 @@ impl<T: Copy> ValueTable<T> {
         width: u32,
         has_all_positions: bool,
         groups: &Option<GroupReader>,
+        has_few_of_each: bool,
         unpacked: &mut [u32; POSITIONS_AT_ONCE],
         places: &mut [T],
         first: usize,
@@ -297,7 +298,7 @@ impl<T: Copy> ValueTable<T> {
         match run {
             Run::Repeated { number, count } => {
                 if count <= REPEATED_AT_ONCE && REPEATED_AT_ONCE <= room {
-                    return self.repeat_value(number, count, places, first);
+                    return self.repeat_value(number, count, has_few_of_each, places, first);
                 }
             },
             Run::Packed { bytes, first: 0, count } => {
@@ -331,6 +332,7 @@ impl<T: Copy> ValueTable<T> {
         &self,
         position: u32,
         count: usize,
+        has_few_of_each: bool,
         places: &mut [T],
         first: usize,
     ) -> (result: Result<(), UnaryError>)
@@ -351,7 +353,9 @@ impl<T: Copy> ValueTable<T> {
             return Err(create_error("a dictionary does not have a value"));
         }
         let value = self.read_value(position as usize);
-        if size_of::<T>() > 8 && count <= REPEATED_AT_ONCE / 2 {
+        if has_few_of_each && count <= FEW_OF_EACH {
+            write_block(places, first, [value;FEW_OF_EACH]);
+        } else if size_of::<T>() > 8 && count <= REPEATED_AT_ONCE / 2 {
             write_block(places, first, [value;REPEATED_AT_ONCE / 2]);
         } else {
             write_block(places, first, [value;REPEATED_AT_ONCE]);
@@ -368,6 +372,7 @@ impl<T: Copy> ValueTable<T> {
         reader: &mut RunReader,
         bytes: &[u8],
         groups: &Option<GroupReader>,
+        has_few_of_each: bool,
         unpacked: &mut [u32; POSITIONS_AT_ONCE],
         places: &mut [T],
         first: usize,
@@ -444,6 +449,7 @@ impl<T: Copy> ValueTable<T> {
                 width,
                 has_all_positions,
                 groups,
+                has_few_of_each,
                 unpacked,
                 places,
                 done,
@@ -535,6 +541,7 @@ impl<T: Copy> ValueTable<T> {
                 &mut reader.reader,
                 &reader.piece,
                 &groups,
+                reader.has_few_of_each,
                 &mut unpacked,
                 places,
                 done,

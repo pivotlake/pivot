@@ -323,6 +323,33 @@ impl RunReader {
         count < RUNS_LOOKED_AT * SHORT_ON_AVERAGE
     }
 
+    /// Whether nearly all of the next runs repeat a number, and do so at most `most` times. This
+    /// only looks at the first few of them.
+    pub fn has_few_of_each(&self, bytes: &[u8], most: usize) -> bool
+        requires
+            self.is_in(bytes@),
+    {
+        let mut next = self.next;
+        let mut found: usize = 0;
+        for i in 0..RUNS_LOOKED_AT
+            invariant
+                self.width <= MAX_WIDTH,
+                next <= bytes.len(),
+                found <= i,
+        {
+            let Some((run, end)) = find_short_run(bytes, self.width, next) else {
+                return false;
+            };
+            if let Run::Repeated { count, .. } = run {
+                if count <= most {
+                    found += 1;
+                }
+            }
+            next = end;
+        }
+        found >= RUNS_LOOKED_AT - 1
+    }
+
     /// Reads the next numbers that are in one run, `most` at the most. There are none if `None` is
     /// returned. Fails if the bytes end before the run does.
     #[inline(always)]

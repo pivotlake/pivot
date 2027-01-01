@@ -32,10 +32,16 @@ pub struct SplitRunReader {
     pub piece: Bytes,
     /// Where in the page the piece starts.
     pub start: usize,
+    /// Whether most runs repeat a number, and do so at most `FEW_OF_EACH` times. Only the time that
+    /// it takes to read them depends on this.
+    pub has_few_of_each: bool,
 }
 
 /// The most bytes that the header of a run can have.
 const MOST_IN_HEADER: usize = 10;
+
+/// A page has few of each number if most runs repeat one at most so many times.
+pub const FEW_OF_EACH: usize = 16;
 
 /// How many more bytes than those of the run are copied, so that its last numbers can be read
 /// several bytes at once.
@@ -106,7 +112,8 @@ impl SplitRunReader {
             assert(after(bytes, 0) =~= bytes);
             numbers_from_run_on(all@, bytes, start as nat, 0, width as nat);
         }
-        SplitRunReader { reader, piece, start }
+        let has_few_of_each = reader.has_few_of_each(&piece, FEW_OF_EACH);
+        SplitRunReader { reader, piece, start, has_few_of_each }
     }
 
     #[inline(always)]
