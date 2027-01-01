@@ -983,19 +983,50 @@ impl DifferenceReader {
         ensures
             self.is_valid(bytes, header, 0),
     {
+        assert(self.is_at_part(bytes, header));
         assert forall|later_count: nat| later_count <= self.left implies #[trigger] self.can_go_on(
             bytes,
             header,
             later_count,
         ) by {
-            let both = count + later_count;
-            assert(before.can_go_on(bytes, header, both));
-            let here = smaller_of((self.part_len - self.unpacked) as nat, later_count);
-            assert(smaller_of((before.part_len - before.unpacked) as nat, both) == count + here);
-            if let Some((later, _)) = self.later_differences(bytes, later_count) {
-                let (all, _) = before.later_differences(bytes, both)->0;
-                assert(before.differences@ + all =~= self.differences@ + later);
-            }
+            assert(before.can_go_on(bytes, header, count + later_count));
+            self.can_still_go_on(before, bytes, header, count, later_count);
+        }
+    }
+
+    /// The differences that come after `count` of a part are still there when these were unpacked.
+    proof fn can_still_go_on(
+        self,
+        before: Self,
+        bytes: Seq<u8>,
+        header: DeltaHeader,
+        count: nat,
+        later_count: nat,
+    )
+        requires
+            before.can_go_on(bytes, header, count + later_count),
+            count <= before.part_len - before.unpacked,
+            self == (DifferenceReader {
+                left: self.left,
+                unpacked: (before.unpacked + count) as usize,
+                last: self.last,
+                kept: self.kept,
+                kept_start: self.kept_start,
+                kept_end: self.kept_end,
+                kept_size: self.kept_size,
+                differences: self.differences,
+                ..before
+            }),
+            self.differences@ == before.differences@ + before.differences_here(bytes, count),
+        ensures
+            self.can_go_on(bytes, header, later_count),
+    {
+        let both = count + later_count;
+        let here = smaller_of((self.part_len - self.unpacked) as nat, later_count);
+        assert(smaller_of((before.part_len - before.unpacked) as nat, both) == count + here);
+        if let Some((later, _)) = self.later_differences(bytes, later_count) {
+            let (all, _) = before.later_differences(bytes, both)->0;
+            assert(before.differences@ + all =~= self.differences@ + later);
         }
     }
 
