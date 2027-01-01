@@ -43,7 +43,7 @@ const PREFETCHES_MORE: bool = cfg!(target_arch = "x86_64");
 
 /// If the lengths of all texts are known, this is the number of texts that are left out between the
 /// next one and the one to load. Only processors that gain from `PREFETCHES_MORE` do this.
-const TEXTS_AHEAD: usize = 32;
+const TEXTS_AHEAD: usize = 128;
 
 /// Loads the page ahead of the text that starts at `next`.
 #[inline(always)]
