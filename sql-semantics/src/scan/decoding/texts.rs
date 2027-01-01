@@ -5,7 +5,7 @@
 use crate::pipeline::bytes::number_of;
 use crate::pipeline::bytes::read_u32;
 use crate::pipeline::operator::create_error;
-use crate::pipeline::views::{MOST_BYTES_IN_VIEW, create_view};
+use crate::pipeline::views::{MOST_BYTES_IN_VIEW, create_view, create_view_of_any_length};
 #[cfg(verus_only)]
 use crate::pipeline::views::{a_text_stays_with_more_buffers, bytes_of_buffers, text_of_view};
 use crate::scan::decoding::split_bytes::SplitBytes;
@@ -400,7 +400,7 @@ fn read_texts_in_buffer(
         proof {
             has_text_of_part(all@, bytes@, part_start@, next as int, (first@ + i) as nat);
         }
-        places[i] = create_view(bytes, start, len, buffer);
+        places[i] = create_view_of_any_length(bytes, start, len, buffer);
         if len > MOST_BYTES_IN_VIEW {
             needs_buffer = true;
         }
@@ -716,9 +716,94 @@ pub fn read_texts_after_lengths(
     Ok(next)
 }
 
+/// So many lengths are looked at to find out whether those of a page are mixed.
+const LENGTHS_LOOKED_AT: usize = 256;
+
+/// Whether more than one of eight texts is in its view, and more than one of eight is not. This
+/// only looks at the first few.
+fn have_mixed_lengths(lengths: &[u32]) -> bool {
+    let count = if lengths.len() < LENGTHS_LOOKED_AT {
+        lengths.len()
+    } else {
+        LENGTHS_LOOKED_AT
+    };
+    let mut longer_count = 0;
+    for i in 0..count
+        invariant
+            count <= lengths.len(),
+            longer_count <= i,
+    {
+        if lengths[i] > MOST_BYTES_IN_VIEW {
+            longer_count += 1;
+        }
+    }
+    let most_of_a_kind = count - count / 8;
+    longer_count < most_of_a_kind && count - longer_count < most_of_a_kind
+}
+
 /// Creates the views for `read_texts_after_lengths` of the texts that are completely in `bytes`,
 /// which are the part of `all` at `part_start`. The first one is at `start` of them.
 fn create_views_after_lengths(
+    bytes: &[u8],
+    lengths: &[u32],
+    start: usize,
+    places: &mut [u128],
+    buffer: u32,
+    first: Ghost<int>,
+    all: Ghost<Seq<u8>>,
+    part_start: Ghost<int>,
+    buffers: Ghost<Seq<Seq<u8>>>,
+) -> (result: Result<TextsRead, UnaryError>)
+    requires
+        start <= bytes.len(),
+        lengths.len() == old(places).len(),
+        is_part_at(all@, bytes@, part_start@),
+        are_lengths_from(all@, lengths@, first@),
+        starts_after_lengths(all@, first@, part_start@ + start),
+        can_be_buffer(buffers@, buffer as int, bytes@),
+    ensures
+        final(places).len() == old(places).len(),
+        result matches Ok(read) ==> {
+            &&& read.count <= final(places).len()
+            &&& start <= read.end <= bytes.len()
+            &&& starts_after_lengths(all@, first@ + read.count, part_start@ + read.end)
+            &&& forall|i: int|
+                0 <= i < read.count ==> is_view_of(
+                    #[trigger] final(places)[i],
+                    text_after_lengths(all@, (first@ + i) as nat),
+                    with_buffer(buffers@, buffer as int, bytes@, read.needs_buffer),
+                )
+        },
+{
+    if have_mixed_lengths(lengths) {
+        create_views_one_by_one::<true>(
+            bytes,
+            lengths,
+            start,
+            places,
+            buffer,
+            first,
+            all,
+            part_start,
+            buffers,
+        )
+    } else {
+        create_views_one_by_one::<false>(
+            bytes,
+            lengths,
+            start,
+            places,
+            buffer,
+            first,
+            all,
+            part_start,
+            buffers,
+        )
+    }
+}
+
+/// Does the same. This takes less time if `ARE_MIXED` is what `have_mixed_lengths` says.
+fn create_views_one_by_one<const ARE_MIXED: bool>(
     bytes: &[u8],
     lengths: &[u32],
     start: usize,
@@ -795,7 +880,11 @@ fn create_views_after_lengths(
             let at = part_start@ + next;
             assert(bytes@.subrange(next as int, next + len) =~= all@.subrange(at, at + len));
         }
-        places[i] = create_view(bytes, next, len, buffer);
+        places[i] = if ARE_MIXED {
+            create_view_of_any_length(bytes, next, len, buffer)
+        } else {
+            create_view(bytes, next, len, buffer)
+        };
         if len > MOST_BYTES_IN_VIEW {
             needs_buffer = true;
         }

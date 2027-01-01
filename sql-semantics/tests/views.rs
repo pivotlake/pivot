@@ -5,7 +5,9 @@ use bytes::Bytes;
 use dispatch::arrays::{BitmapBuilder, SlabColumn};
 use dispatch::memory::init_test_free_pool;
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
-use sql_semantics::pipeline::views::{create_binary_column, create_text_column, create_view};
+use sql_semantics::pipeline::views::{
+    create_binary_column, create_text_column, create_view, create_view_of_any_length,
+};
 use sql_semantics::scan::stored_pages::{
     create_buffer, is_same_buffer, skip_in_buffer, slice_buffer,
 };
@@ -65,6 +67,17 @@ fn texts_of_each_length_are_read_from_their_buffer() {
     assert_eq!(some.as_ref(), &expected as &dyn Array);
     let expected = BinaryViewArray::from_iter_values(texts());
     assert_eq!(binary.as_ref(), &expected as &dyn Array);
+}
+
+#[test]
+fn views_of_any_length_are_the_same() {
+    for (start, len) in list_places() {
+        let view = create_view(TEXTS.as_bytes(), start, len as u32, 1);
+
+        let same = create_view_of_any_length(TEXTS.as_bytes(), start, len as u32, 1);
+
+        assert_eq!(same, view, "{len} bytes from {start} on");
+    }
 }
 
 #[test]

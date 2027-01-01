@@ -28,9 +28,23 @@ use bytes::Bytes;
 use dispatch::arrays::{BitmapBuilder, SlabColumn};
 #[cfg(verus_only)]
 use planner::types::Type;
+#[cfg(not(verus_only))]
+use std::hint::select_unpredictable;
 use vstd::prelude::*;
 #[cfg(verus_only)]
 use vstd::utf8::valid_utf8;
+
+/// Which bits are those of a text, for each length that a text in a view can have.
+#[cfg(not(verus_only))]
+static BYTES_OF_TEXT: [u128; MOST_BYTES_IN_VIEW as usize + 1] = {
+    let mut masks = [0; MOST_BYTES_IN_VIEW as usize + 1];
+    let mut len = 0;
+    while len < masks.len() {
+        masks[len] = (1 << (8 * len)) - 1;
+        len += 1;
+    }
+    masks
+};
 
 verus! {
 
@@ -91,6 +105,34 @@ pub fn create_view(bytes: &[u8], start: usize, len: u32, buffer: u32) -> (view: 
         let word = u128::from_le(unsafe { text.cast::<u128>().read_unaligned() });
         let after = u128::MAX << (8 * len);
         len as u128 | (word & !after) << 32
+    })
+}
+
+/// Does the same without a branch for the length of the text. That takes less time if some texts
+/// are in their views and others are not, as the processor cannot guess which ones are, and more
+/// time otherwise.
+#[verifier::external_body]
+#[inline(always)]
+pub fn create_view_of_any_length(bytes: &[u8], start: usize, len: u32, buffer: u32) -> (view: u128)
+    requires
+        start + len <= bytes.len() <= u32::MAX,
+    ensures
+        forall|buffers: Seq<Seq<u8>>|
+            len <= MOST_BYTES_IN_VIEW || buffer < buffers.len() && buffers[buffer as int] == bytes@
+                ==> #[trigger] text_of_view(view, buffers) == Some(
+                bytes@.subrange(start as int, start + len),
+            ),
+{
+    trusted_body!({
+        if bytes.len() - start < size_of::<u128>() {
+            return make_view(&bytes[start..start + len as usize], buffer, start as u32);
+        }
+        // SAFETY: there are 16 bytes, as was just checked.
+        let word = unsafe { bytes.as_ptr().add(start).cast::<u128>().read_unaligned() };
+        let text = u128::from_le(word) & BYTES_OF_TEXT[len.min(MOST_BYTES_IN_VIEW) as usize];
+        let place = buffer as u64 | (start as u64) << 32;
+        let last_half = select_unpredictable(len > MOST_BYTES_IN_VIEW, place, (text >> 32) as u64);
+        len as u128 | (text as u32 as u128) << 32 | (last_half as u128) << 64
     })
 }
 
