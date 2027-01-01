@@ -63,7 +63,8 @@ impl Random {
     }
 }
 
-/// Whether two values are the same. A NaN has to be the same NaN.
+/// Whether two values are the same. A NaN has to be the same NaN, but not in an optimized build:
+/// of two different ones, the compiler can choose there which one it is, see `sql::float`.
 pub trait SameBits {
     fn has_same_bits(self, other: Self) -> bool;
 }
@@ -82,12 +83,14 @@ compare_values!(bool, i8, i16, i32, i64, u8, u16, u32, u64);
 
 impl SameBits for f32 {
     fn has_same_bits(self, other: Self) -> bool {
-        self.to_bits() == other.to_bits()
+        let is_any_nan = !cfg!(debug_assertions) && self.is_nan() && other.is_nan();
+        self.to_bits() == other.to_bits() || is_any_nan
     }
 }
 
 impl SameBits for f64 {
     fn has_same_bits(self, other: Self) -> bool {
-        self.to_bits() == other.to_bits()
+        let is_any_nan = !cfg!(debug_assertions) && self.is_nan() && other.is_nan();
+        self.to_bits() == other.to_bits() || is_any_nan
     }
 }
