@@ -24,6 +24,9 @@ use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 use crate::scan::decoding::joined_buffers::join_buffers;
+#[cfg(verus_only)]
+use crate::scan::decoding::marked_values::count_is_bounded;
+use crate::scan::decoding::marked_values::move_to_marked_rows;
 use crate::scan::decoding::marks::{MarkedLevels, read_marks};
 #[cfg(verus_only)]
 use crate::scan::decoding::marks::{marks_count_values, values_of_two_parts, zero_has_no_marks};
@@ -46,7 +49,7 @@ use crate::scan::stored_pages::{buffer_bytes, joined};
 use crate::sql::value::Value;
 use bytes::Bytes;
 use dispatch::UnaryError;
-use dispatch::arrays::{BitmapBuilder, SlabColumn, count_set, expand_present};
+use dispatch::arrays::{BitmapBuilder, SlabColumn, count_set};
 use parquet_engine::{PageBytes, PhysicalType, StoredPage};
 use planner::types::Type;
 use std::sync::Arc;
@@ -509,7 +512,7 @@ impl OpenPage {
         let zero = T::create_zero();
         match &self.marks {
             Some(marks) if value_count < len => {
-                expand_present(places, value_count, marks.as_slice(), self.done, zero);
+                move_to_marked_rows(places, value_count, marks.as_slice(), self.done, zero);
             },
             _ => {},
         }
@@ -1031,10 +1034,10 @@ pub proof fn marked_rows_are_counted(marks: Seq<u8>, first: int, i: int, count: 
         ) == i,
     decreases count,
 {
-    set_bits_are_bounded(marks, first, i as nat);
+    count_is_bounded(marks, first, i as nat);
     if i + 1 < count {
         marked_rows_are_counted(marks, first, i, count - 1);
-        set_bits_are_bounded(marks, first, (count - 1) as nat);
+        count_is_bounded(marks, first, (count - 1) as nat);
     }
 }
 
@@ -1049,17 +1052,7 @@ proof fn other_rows_are_not_counted(marks: Seq<u8>, first: int, i: int, count: i
     if i + 1 < count {
         other_rows_are_not_counted(marks, first, i, count - 1);
     } else {
-        set_bits_are_bounded(marks, first, i as nat);
-    }
-}
-
-proof fn set_bits_are_bounded(marks: Seq<u8>, first: int, count: nat)
-    ensures
-        count_set_bits(marks, first, count) <= count,
-    decreases count,
-{
-    if count > 0 {
-        set_bits_are_bounded(marks, first, (count - 1) as nat);
+        count_is_bounded(marks, first, i as nat);
     }
 }
 

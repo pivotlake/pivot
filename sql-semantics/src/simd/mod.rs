@@ -8,7 +8,8 @@
 //!   set.
 //! - `marked_rows` turns the result of comparing eight values into the numbers of their rows. It is
 //!   proved, and works with both.
-//! - `prefetch` loads a value into the cache before it is needed.
+//! - `prefetch` loads a value into the cache before it is needed, and `choices` chooses between two
+//!   values without a branch.
 
 #[macro_use]
 #[cfg_attr(verus_only, verus::trusted)]
@@ -22,6 +23,8 @@ pub mod avx2;
 pub mod avx512;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod bits;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod choices;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod marked_rows;
 #[cfg(target_arch = "aarch64")]

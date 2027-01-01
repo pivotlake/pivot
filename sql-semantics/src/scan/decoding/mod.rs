@@ -9,6 +9,7 @@
 //! - `runs` goes through the runs that levels and positions in a dictionary are stored in, and
 //!   `split_runs` does so for a page that is split.
 //! - `marks` reads the levels as a bit for each row, and `one_bit_levels` those that are 0 or 1.
+//!   `marked_values` moves the values of a page to the rows that have one.
 //! - `packed_numbers` reads the numbers of a run, and `varints` those with a length of their own.
 //!   `number_groups` is for the numbers of very short runs, and `number_sums` for those of which
 //!   only the sum is needed.
@@ -21,6 +22,7 @@
 
 pub mod differences;
 pub mod joined_buffers;
+pub mod marked_values;
 pub mod marks;
 pub mod number_groups;
 pub mod number_sums;

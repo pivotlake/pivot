@@ -13,6 +13,8 @@ use crate::pipeline::blocks::write_block;
 use crate::pipeline::column::is_marked;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::SlabValues;
+#[cfg(verus_only)]
+use crate::scan::decoding::marked_values::{bits_of_two_parts, count_is_bounded};
 use dispatch::arrays::{BitmapBuilder, count_set};
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;
@@ -192,29 +194,6 @@ proof fn goes_on_to_row(marks: Seq<u8>, first: int, passed: nat, row: nat, count
     reveal_with_fuel(count_set_bits, 2);
     if is_bit_set(marks, first + row) {
         marked_rows_are_counted(marks, first, row as int, count as int);
-    }
-}
-
-/// The bits that are set in the first `count` and in the next `more` ones are those that are set in
-/// all of them.
-proof fn bits_of_two_parts(marks: Seq<u8>, first: int, count: nat, more: nat)
-    ensures
-        count_set_bits(marks, first, count + more) == count_set_bits(marks, first, count)
-            + count_set_bits(marks, first + count, more),
-    decreases more,
-{
-    if more > 0 {
-        bits_of_two_parts(marks, first, count, (more - 1) as nat);
-    }
-}
-
-proof fn count_is_bounded(marks: Seq<u8>, first: int, count: nat)
-    ensures
-        count_set_bits(marks, first, count) <= count,
-    decreases count,
-{
-    if count > 0 {
-        count_is_bounded(marks, first, (count - 1) as nat);
     }
 }
 
