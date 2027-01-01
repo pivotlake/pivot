@@ -28,7 +28,11 @@ verus! {
 
 /// How far ahead of the next text its page is loaded. The place of a text is only known once the
 /// one before it was read, so the processor cannot do this itself.
-const PREFETCHED_BYTES: usize = 4096;
+const PREFETCHED_BYTES: usize = if PREFETCHES_MORE {
+    8192
+} else {
+    4096
+};
 
 /// Whether that also loads the 64 bytes after these. A processor that can wait for more places of
 /// its memory at the same time gains from this.
@@ -37,6 +41,20 @@ const PREFETCHES_MORE: bool = cfg!(target_arch = "x86_64");
 /// If the lengths of all texts are known, this is the number of texts that are left out between the
 /// next one and the one to load. Only processors that gain from `PREFETCHES_MORE` do this.
 const TEXTS_AHEAD: usize = 32;
+
+/// Loads the page ahead of the text that starts at `next`.
+#[inline(always)]
+fn load_ahead(bytes: &[u8], next: usize)
+    requires
+        next <= bytes.len(),
+{
+    if bytes.len() - next > PREFETCHED_BYTES {
+        prefetch(bytes, next + PREFETCHED_BYTES);
+        if PREFETCHES_MORE {
+            prefetch(bytes, next + PREFETCHED_BYTES + 64);
+        }
+    }
+}
 
 /// Whether `bytes` are the buffer with this number, or can become it as the next one.
 pub open spec fn can_be_buffer(buffers: Seq<Seq<u8>>, number: int, bytes: Seq<u8>) -> bool {
@@ -369,12 +387,7 @@ fn read_texts_in_buffer(
         if bytes.len() - next < 4 {
             return Ok(TextsRead { count: i, end: next, needs_buffer });
         }
-        if bytes.len() - next > PREFETCHED_BYTES {
-            prefetch(bytes, next + PREFETCHED_BYTES);
-            if PREFETCHES_MORE {
-                prefetch(bytes, next + PREFETCHED_BYTES + 64);
-            }
-        }
+        load_ahead(bytes, next);
         let len = read_u32(bytes, next);
         let start = next + 4;
         if bytes.len() - start < len as usize {
@@ -564,6 +577,7 @@ fn skip_texts_in_buffer(
         if bytes.len() - next < 4 {
             return (i, next);
         }
+        load_ahead(bytes, next);
         let len = read_u32(bytes, next) as usize;
         let start = next + 4;
         if bytes.len() - start < len {
