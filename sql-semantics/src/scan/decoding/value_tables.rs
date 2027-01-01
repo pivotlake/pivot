@@ -1,20 +1,22 @@
 //! Finds the values of a dictionary, for many positions in it at once.
 
+use crate::pipeline::blocks::write_block;
 use crate::pipeline::operator::create_error;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};
+use crate::scan::decoding::number_groups::{GroupReader, LOADED_BYTES, MOST_BITS};
 #[cfg(verus_only)]
 use crate::scan::decoding::packed_numbers::MAX_WIDTH;
-use crate::scan::decoding::packed_numbers::unpack_numbers;
-use crate::scan::decoding::runs::{Run, RunReader, fill_places, find_short_run};
+use crate::scan::decoding::packed_numbers::{GROUP_LEN, unpack_numbers};
 #[cfg(verus_only)]
 use crate::scan::decoding::runs::{
-    are_next_numbers, end_of_runs, next_numbers_of_run, numbers_after_more,
+    MOST_IN_SHORT_RUN, are_next_numbers, end_of_runs, next_numbers_of_run, numbers_after_more,
 };
+use crate::scan::decoding::runs::{Run, RunReader, fill_places, find_short_run};
 use crate::scan::decoding::split_bytes::SplitBytes;
 use crate::scan::decoding::split_runs::SplitRunReader;
 #[cfg(verus_only)]
-use crate::scan::page_encoding::{after, numbers_in_runs};
+use crate::scan::page_encoding::{after, numbers_in_runs, packed_number};
 #[cfg(verus_only)]
 use crate::scan::stored_pages::buffer_bytes;
 use dispatch::UnaryError;
@@ -38,8 +40,19 @@ pub enum ValueTable<T: Copy> {
     InSeveral(MultiSlabBuffer<T>, usize),
 }
 
+pub open spec fn has_value_at<T>(values: Seq<T>, position: nat, value: T) -> bool {
+    &&& position < values.len()
+    &&& value == values[position as int]
+}
+
 /// How many positions are unpacked before their values are found.
 const POSITIONS_AT_ONCE: usize = 1024;
+
+/// How many places are written for a short run that repeats a value.
+const REPEATED_AT_ONCE: usize = 64;
+
+/// How many are written for one that has up to two groups of positions.
+const PACKED_AT_ONCE: usize = 2 * GROUP_LEN;
 
 impl<T: Copy> ValueTable<T> {
     pub open spec fn values(&self) -> Seq<T> {
@@ -54,8 +67,7 @@ impl<T: Copy> ValueTable<T> {
     }
 
     pub open spec fn has_value(&self, position: nat, value: T) -> bool {
-        &&& position < self.values().len()
-        &&& value == self.values()[position as int]
+        has_value_at(self.values(), position, value)
     }
 
     pub fn count_values(&self) -> (count: usize)
@@ -206,6 +218,130 @@ impl<T: Copy> ValueTable<T> {
         Ok(())
     }
 
+    /// Reads groups of `width` bits for each position. There is none if the positions have more
+    /// bits than that is possible for, or if the values are in several buffers.
+    fn create_group_reader(&self, width: u32) -> (groups: Option<GroupReader>)
+        ensures
+            groups matches Some(groups) ==> self.has_group_reader(&groups, width),
+    {
+        match self {
+            ValueTable::InOneBuffer(values) => {
+                let count = values.len();
+                if width <= MOST_BITS && 0 < count && count <= u32::MAX as usize {
+                    Some(GroupReader::new(width, (count - 1) as u32))
+                } else {
+                    None
+                }
+            },
+            ValueTable::InSeveral(..) => None,
+        }
+    }
+
+    spec fn has_group_reader(&self, groups: &GroupReader, width: u32) -> bool {
+        &&& self is InOneBuffer
+        &&& groups.is_valid()
+        &&& groups.width() == width
+        &&& groups.most() < self.values().len()
+    }
+
+    /// Does what `read_values_of_run` does, for the places from `first` on. It can also write to
+    /// places after those of the run, which get their own values later: the processor cannot know
+    /// in advance how long each run is, but it does not have to if the same number of places is
+    /// written for all of them.
+    #[inline(always)]
+    fn read_values_of_short_run(
+        &self,
+        run: Run<'_>,
+        width: u32,
+        has_all_positions: bool,
+        groups: &Option<GroupReader>,
+        unpacked: &mut [u32; POSITIONS_AT_ONCE],
+        places: &mut [T],
+        first: usize,
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            self.is_valid(),
+            width <= MAX_WIDTH,
+            has_all_positions ==> pow2(width as nat) <= self.values().len(),
+            groups matches Some(groups) ==> self.has_group_reader(&groups, width),
+            run.is_complete(width),
+            0 < run.numbers(width).len() <= MOST_IN_SHORT_RUN,
+            first + run.numbers(width).len() <= old(places).len(),
+        ensures
+            final(places).len() == old(places).len(),
+            forall|i: int| 0 <= i < first ==> #[trigger] final(places)[i] == old(places)[i],
+            result is Ok ==> forall|i: int|
+                0 <= i < run.numbers(width).len() ==> self.has_value(
+                    run.numbers(width)[i],
+                    #[trigger] final(places)[first + i],
+                ),
+    {
+        let room = places.len() - first;
+        match run {
+            Run::Repeated { number, count } => {
+                if count <= REPEATED_AT_ONCE && REPEATED_AT_ONCE <= room {
+                    return self.repeat_value(number, count, places, first);
+                }
+            },
+            Run::Packed { bytes, first: 0, count } => {
+                let has_bytes = bytes.len() >= 2 * width as usize + LOADED_BYTES;
+                if let (ValueTable::InOneBuffer(values), Some(groups)) = (self, groups) {
+                    if count <= PACKED_AT_ONCE && PACKED_AT_ONCE <= room && has_bytes {
+                        let (_, rest) = places.split_at_mut(first);
+                        let (places, _) = rest.split_at_mut(PACKED_AT_ONCE);
+                        return find_two_groups(
+                            values.as_slice(),
+                            bytes,
+                            groups,
+                            width,
+                            count,
+                            unpacked,
+                            places,
+                        );
+                    }
+                }
+            },
+            _ => {},
+        }
+        let (_, rest) = places.split_at_mut(first);
+        let (places, _) = rest.split_at_mut(run.count());
+        self.read_values_of_run(run, width, has_all_positions, unpacked, places)
+    }
+
+    /// Writes the value at `position` to `count` places, and to some after them.
+    #[inline(always)]
+    fn repeat_value(
+        &self,
+        position: u32,
+        count: usize,
+        places: &mut [T],
+        first: usize,
+    ) -> (result: Result<(), UnaryError>)
+        requires
+            self.is_valid(),
+            count <= REPEATED_AT_ONCE,
+            first + REPEATED_AT_ONCE <= old(places).len(),
+        ensures
+            final(places).len() == old(places).len(),
+            forall|i: int| 0 <= i < first ==> #[trigger] final(places)[i] == old(places)[i],
+            result is Ok ==> forall|i: int|
+                first <= i < first + count ==> self.has_value(
+                    position as nat,
+                    #[trigger] final(places)[i],
+                ),
+    {
+        if position as usize >= self.count_values() {
+            return Err(create_error("a dictionary does not have a value"));
+        }
+        let value = self.read_value(position as usize);
+        if size_of::<T>() > 8 && count <= REPEATED_AT_ONCE / 2 {
+            write_block(places, first, [value;REPEATED_AT_ONCE / 2]);
+        } else {
+            write_block(places, first, [value;REPEATED_AT_ONCE]);
+        }
+        Ok(())
+    }
+
     /// Does what `read_values` does for the next runs that are short, from the place at `first` on.
     /// Returns up to which place it did. Nothing is left of such a run, so the reader only has to
     /// know where the last one ends.
@@ -214,6 +350,7 @@ impl<T: Copy> ValueTable<T> {
         &self,
         reader: &mut RunReader,
         bytes: &[u8],
+        groups: &Option<GroupReader>,
         unpacked: &mut [u32; POSITIONS_AT_ONCE],
         places: &mut [T],
         first: usize,
@@ -221,6 +358,7 @@ impl<T: Copy> ValueTable<T> {
         requires
             self.is_valid(),
             old(reader).is_in(bytes@),
+            groups matches Some(groups) ==> self.has_group_reader(&groups, old(reader).width()),
             first <= old(places).len(),
         ensures
             final(places).len() == old(places).len(),
@@ -261,6 +399,7 @@ impl<T: Copy> ValueTable<T> {
                 self.is_valid(),
                 first <= done <= len == places.len() == old(places).len(),
                 width <= MAX_WIDTH,
+                groups matches Some(groups) ==> self.has_group_reader(&groups, width),
                 has_all_positions ==> pow2(width as nat) <= self.values().len(),
                 next <= bytes.len(),
                 next + end_of_runs(after(bytes@, next as nat), width as nat) == reader.end(bytes@),
@@ -283,9 +422,15 @@ impl<T: Copy> ValueTable<T> {
             }
             let ghost earlier = places@;
             let ghost of_run = run.numbers(width);
-            let (_, rest) = places.split_at_mut(done);
-            let (places_of_run, _) = rest.split_at_mut(count);
-            self.read_values_of_run(run, width, has_all_positions, unpacked, places_of_run)?;
+            self.read_values_of_short_run(
+                run,
+                width,
+                has_all_positions,
+                groups,
+                unpacked,
+                places,
+                done,
+            )?;
             proof {
                 next_numbers_of_run(
                     all,
@@ -302,7 +447,7 @@ impl<T: Copy> ValueTable<T> {
                         assert(places[i] == earlier[i]);
                     } else {
                         assert(of_run[i - done] == all[done - first + (i - done)]);
-                        assert(places[i] == places_of_run[i - done]);
+                        assert(places[i] == places[done + (i - done)]);
                     }
                 }
             }
@@ -344,6 +489,7 @@ impl<T: Copy> ValueTable<T> {
         let len = places.len();
         let width = reader.get_width();
         let has_all_positions = self.has_all_positions(width);
+        let groups = self.create_group_reader(width);
         let mut unpacked = [0u32; POSITIONS_AT_ONCE];
         let mut done = 0;
         proof {
@@ -355,6 +501,7 @@ impl<T: Copy> ValueTable<T> {
                 done <= len == places.len() == old(places).len(),
                 reader.is_in(bytes.bytes()),
                 reader.width() == width <= MAX_WIDTH,
+                groups matches Some(groups) ==> self.has_group_reader(&groups, width),
                 has_all_positions ==> pow2(width as nat) <= self.values().len(),
                 all == old(reader).numbers_left(bytes.bytes()),
                 are_next_numbers(all, reader.numbers_left(bytes.bytes()), done),
@@ -370,6 +517,7 @@ impl<T: Copy> ValueTable<T> {
             let end = self.read_short_runs(
                 &mut reader.reader,
                 &reader.piece,
+                &groups,
                 &mut unpacked,
                 places,
                 done,
@@ -447,6 +595,86 @@ impl<T: Copy> ValueTable<T> {
             ValueTable::InSeveral(values, _) => values[i],
         }
     }
+}
+
+/// Writes the value at each position of two groups, of which only the first `count` have to be
+/// there. Each of `places` gets a value.
+#[inline(always)]
+fn find_two_groups<T: Copy>(
+    values: &[T],
+    bytes: &[u8],
+    groups: &GroupReader,
+    width: u32,
+    count: usize,
+    unpacked: &mut [u32; POSITIONS_AT_ONCE],
+    places: &mut [T],
+) -> (result: Result<(), UnaryError>)
+    requires
+        groups.is_valid(),
+        groups.width() == width,
+        groups.most() < values.len(),
+        2 * width + LOADED_BYTES <= bytes.len(),
+        count <= PACKED_AT_ONCE,
+        old(places).len() == PACKED_AT_ONCE,
+    ensures
+        final(places).len() == old(places).len(),
+        result is Ok ==> forall|i: int|
+            0 <= i < count ==> has_value_at(
+                values@,
+                packed_number(bytes@, width as nat, i),
+                #[trigger] final(places)[i],
+            ),
+{
+    let unpacked: &mut [u32] = unpacked;
+    let (positions, _) = unpacked.split_at_mut(PACKED_AT_ONCE);
+    let has_first = groups.read(bytes, 0, positions, 0);
+    let ghost first_positions = positions@;
+    let has_second = groups.read(bytes, width as usize, positions, GROUP_LEN);
+    if !(has_first & (has_second | (count <= GROUP_LEN))) {
+        return Err(create_error("a dictionary does not have a value"));
+    }
+    proof {
+        assert forall|i: int| 0 <= i < PACKED_AT_ONCE implies {
+            &&& #[trigger] positions[i] < values.len()
+            &&& has_first && (i < GROUP_LEN || has_second) ==> positions[i] == packed_number(
+                bytes@,
+                width as nat,
+                i,
+            )
+        } by {
+            if i < GROUP_LEN {
+                assert(positions[i] == first_positions[0 + i]);
+            } else {
+                let in_group = i - GROUP_LEN;
+                assert(positions[GROUP_LEN + in_group] == positions[i]);
+                assert(8 * width + in_group * width == i * width) by (nonlinear_arith)
+                    requires
+                        in_group == i - 8,
+                ;
+            }
+        }
+    }
+    for i in 0..PACKED_AT_ONCE
+        invariant
+            places.len() == positions.len() == PACKED_AT_ONCE,
+            forall|i: int|
+                0 <= i < PACKED_AT_ONCE ==> #[trigger] positions[i] < values.len(),
+            forall|earlier: int|
+                0 <= earlier < i ==> #[trigger] places[earlier]
+                    == values[positions[earlier] as int],
+    {
+        places[i] = unsafe { *values.get_unchecked(positions[i] as usize) };
+    }
+    proof {
+        assert forall|i: int| 0 <= i < count implies has_value_at(
+            values@,
+            packed_number(bytes@, width as nat, i),
+            #[trigger] places[i],
+        ) by {
+            assert(positions[i] == packed_number(bytes@, width as nat, i));
+        }
+    }
+    Ok(())
 }
 
 /// Whether all of `numbers` are less than `limit`.

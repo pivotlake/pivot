@@ -54,6 +54,27 @@ promise_following_bytes! {
 
 verus! {
 
+/// Reads 16 bytes, from the one at `start` on, into each part. Nothing checks the bounds while the
+/// query runs.
+#[verifier::external_body]
+#[inline(always)]
+pub fn _mm256_broadcastsi128_epu8(bytes: &[u8], start: usize) -> (result: __m256i)
+    requires
+        start + 16 <= bytes.len(),
+    ensures
+        forall|i: int|
+            0 <= i < 32 ==> #[trigger] u8x32(result)[i] == bytes[start + i % 16],
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(
+        unsafe {
+            debug_assert!(start + 16 <= bytes.len());
+            let from = bytes.as_ptr().add(start).cast::<arch::__m128i>();
+            arch::_mm256_broadcastsi128_si256(from.read_unaligned())
+        }
+    )
+}
+
 /// Moves the bits of `value` where `places` has a bit set next to each other, to the least
 /// significant end. The other bits are 0.
 #[verifier::external_body]
@@ -81,6 +102,16 @@ pub fn _pdep_u64(packed: u64, places: u64) -> (value: u64)
 mod tests {
     use super::*;
     use crate::test_values::{ROUNDS, Random};
+
+    #[test]
+    fn reads_the_same_bytes_into_both_parts() {
+        let bytes: [u8; 19] = std::array::from_fn(|i| i as u8);
+
+        let read = u8x32(_mm256_broadcastsi128_epu8(&bytes, 2));
+
+        assert_eq!(read[..16], bytes[2..18]);
+        assert_eq!(read[16..], bytes[2..18]);
+    }
 
     #[test]
     fn moves_bits_to_places_and_back() {
