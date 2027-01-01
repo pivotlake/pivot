@@ -2,6 +2,7 @@
 
 #[cfg(verus_only)]
 use super::open_page::marked_rows_are_counted;
+use super::selected_rows::count_neighbors;
 #[cfg(verus_only)]
 use super::selected_rows::rows_are_neighbors;
 #[cfg(verus_only)]
@@ -32,6 +33,9 @@ pub const FEW_IN_BLOCK: usize = 8;
 
 /// So many bits are copied at once if their rows follow each other.
 const LONG_GROUP_LEN: usize = 64;
+
+/// If at least so many rows follow each other, their bits are added without a block.
+const LONG_STRETCH_OF_BITS: usize = 256;
 
 /// Writes the values that `read` has for the rows at `picked`, where its first one is that of the
 /// first row.
@@ -484,6 +488,28 @@ pub fn append_picked_bits(
         decreases picked.len() - done,
     {
         let left = picked.len() - done;
+        let last = LONG_STRETCH_OF_BITS - 1;
+        if LONG_STRETCH_OF_BITS <= left && picked[done + last] - picked[done] == last as u32 {
+            let count = count_neighbors(picked, done, left);
+            proof {
+                positions_are_apart(picked@, 0, done as int);
+                positions_are_apart(picked@, done as int, done + count - 1);
+                positions_are_apart(picked@, done + count - 1, picked.len() - 1);
+            }
+            let start = first_bit + (picked[done] - picked[0]) as usize;
+            bits.append_bits(bytes, start, count);
+            proof {
+                assert forall|i: int| 0 <= i < count implies #[trigger] is_bit_set(
+                    bytes@,
+                    start + i,
+                ) == wanted(done + i) by {
+                    assert(picked[done + i] == picked[done as int] + i);
+                }
+                assert(bits.values() =~= before + Seq::new((done + count) as nat, wanted));
+            }
+            done += count;
+            continue ;
+        }
         let count = if left < BLOCK_LEN {
             left
         } else {
