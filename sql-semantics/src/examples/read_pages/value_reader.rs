@@ -6,7 +6,8 @@ use super::held_values::ValueInColumn;
 use super::page_values::{HeldValue, StoredAs, ValuePlace};
 #[cfg(verus_only)]
 use super::page_values::{are_picked_values_of, are_values_of, encoding_of, value_of_page};
-use super::picked_positions::read_picked_positions;
+use super::picked_positions::{are_nearly_all_picked, read_picked_positions};
+use super::selected_rows::are_mostly_in_stretches;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{is_ascending, positions_are_apart};
 use crate::pipeline::operator::create_error;
@@ -317,10 +318,15 @@ impl ValueReader {
         match &self.kind {
             ReaderKind::Own(place) => T::can_pick(place, self.physical_type, column_type, picked),
             ReaderKind::Positions(reader) => {
-                // If many rows of short runs are picked, finding out which of them these are takes
-                // longer than reading all.
                 let row_count = (picked[picked.len() - 1] - picked[0]) as usize + 1;
-                picked.len() <= row_count / 4 || !reader.reader.has_short_runs(&reader.piece)
+                if picked.len() <= row_count / 4 {
+                    return true;
+                }
+                // Of short runs it takes longer to find out which rows they have than to read all,
+                // but not if nearly all rows are picked. Long stretches are better read one after
+                // the other.
+                !reader.reader.has_short_runs(&reader.piece) || (are_nearly_all_picked(picked)
+                    && !are_mostly_in_stretches(picked))
             },
             ReaderKind::NoPositions => true,
         }

@@ -41,6 +41,12 @@ const LARGEST_STEP: usize = 4096;
 /// The distance between the rows that are looked at becomes so many times smaller each time.
 const LOOKED_AT_ONCE: usize = 8;
 
+/// Where `are_mostly_in_stretches` looks.
+const PLACES_LOOKED_AT: usize = 16;
+
+/// For less rows than this, it is not worth it.
+const FEWEST_LOOKED_AT: usize = 1024;
+
 /// If there is no room for other rows between two of them, all between them are selected.
 pub proof fn rows_are_neighbors(positions: Seq<u32>, i: int, j: int)
     requires
@@ -344,6 +350,38 @@ pub fn have_long_stretches(positions: &[u32]) -> bool
     }
     let left_out = (positions[last] - positions[0]) as usize - last;
     left_out < positions.len() / MANY_NEIGHBORS
+}
+
+/// Whether most of the rows at `positions` are in stretches of at least `LONG_STRETCH` rows that
+/// follow each other. This only looks at a few of them.
+pub fn are_mostly_in_stretches(positions: &[u32]) -> bool
+    requires
+        is_ascending(positions@),
+{
+    if positions.len() < FEWEST_LOOKED_AT {
+        return false;
+    }
+    let distance = (positions.len() - LONG_STRETCH) / (PLACES_LOOKED_AT - 1);
+    let mut found: usize = 0;
+    for i in 0..PLACES_LOOKED_AT
+        invariant
+            is_ascending(positions@),
+            FEWEST_LOOKED_AT <= positions.len(),
+            distance * (PLACES_LOOKED_AT - 1) <= positions.len() - LONG_STRETCH,
+            found <= i,
+    {
+        proof {
+            assert(i * distance <= distance * (PLACES_LOOKED_AT - 1)) by (nonlinear_arith)
+                requires
+                    i <= PLACES_LOOKED_AT - 1,
+            ;
+        }
+        let start = i * distance;
+        if positions[start + (LONG_STRETCH - 1)] - positions[start] == LONG_STRETCH as u32 - 1 {
+            found += 1;
+        }
+    }
+    found >= PLACES_LOOKED_AT - PLACES_LOOKED_AT / 4
 }
 
 /// Does the same for a block with at most as many rows as `positions` has. This looks at all of

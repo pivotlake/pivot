@@ -494,6 +494,58 @@ fn reads_selected_rows_of_repeated_values() {
     assert_same_columns(&read.unwrap(), &expected);
 }
 
+/// Most values are there for less than 40 rows in a row, and some for 300. One selection leaves out
+/// single rows, and the other one also has long stretches.
+#[test]
+fn reads_selections_that_leave_out_few_rows() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let single_rows = |row: &u32| row * 7_919 % 65_537 > 1_300;
+    let stretches = |row: &u32| row % 1_100 > 90 && (row % 8_000 < 5_000 || single_rows(row));
+    let selections = [
+        Vec::from_iter((0..ROW_COUNT as u32).filter(single_rows)),
+        Vec::from_iter((0..ROW_COUNT as u32).filter(stretches)),
+    ];
+    let runs = (0..).map(|run| {
+        (
+            run * run % 11,
+            if run % 50 == 0 { 300 } else { run * run % 39 },
+        )
+    });
+    let numbers = runs.flat_map(|(number, len)| std::iter::repeat_n(number, len));
+    let numbers = Vec::from_iter(numbers.take(ROW_COUNT));
+    let (batch, types) = create_batch(
+        vec![
+            (
+                Type::Int64,
+                Arc::new(Int64Array::from_iter_values(
+                    numbers.iter().map(|&number| number as i64),
+                )),
+            ),
+            (
+                Type::Utf8,
+                Arc::new(StringViewArray::from_iter_values(
+                    numbers.iter().map(|number| format!("text {number}")),
+                )),
+            ),
+        ],
+        false,
+    );
+    let (_directory, table) = write_table_with(&dispatch, &batch, |properties| properties);
+    let columns = Projection::columns(0..types.len());
+    let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+
+    for selected in selections {
+        let selection = RowSelection::Indices(selected.clone().into());
+
+        let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+
+        let expected = take_record_batch(&scanned, &UInt32Array::from(selected)).unwrap();
+        assert_same_columns(&read.unwrap(), &expected);
+    }
+
+    dispatch.exit();
+}
+
 /// The columns are not in the order that they have in the table, and one is there twice.
 #[test]
 fn reads_all_rows_of_a_table() {

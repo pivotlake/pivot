@@ -21,6 +21,9 @@ use crate::scan::decoding::runs::{Run, SHORT_RUN_LEN, fill_places};
 use crate::scan::decoding::runs::{are_next_numbers, next_numbers_of_run, numbers_after_more};
 use crate::scan::decoding::split_bytes::SplitBytes;
 use crate::scan::decoding::split_runs::SplitRunReader;
+use crate::scan::decoding::value_tables::picked::TableForRuns;
+#[cfg(verus_only)]
+use crate::scan::decoding::value_tables::picked::is_row_after;
 use crate::scan::decoding::value_tables::{ValueTable, are_less};
 #[cfg(verus_only)]
 use crate::scan::page_encoding::packed_number;
@@ -42,6 +45,23 @@ const UNPACKED_AT_ONCE: usize = 1024;
 const FEWEST_UNPACKED: usize = 16;
 
 const CLOSE_ROWS: u32 = 64;
+
+/// Nearly all rows are picked if at most one of so many is not.
+const ROWS_FOR_EACH_LEFT_OUT: usize = 8;
+
+/// Whether nearly all rows from the first to the last one of `picked` are in it.
+pub fn are_nearly_all_picked(picked: &[u32]) -> bool
+    requires
+        0 < picked.len(),
+        is_ascending(picked@),
+{
+    let last = picked.len() - 1;
+    proof {
+        positions_are_apart(picked@, 0, last as int);
+    }
+    let left_out = (picked[last] - picked[0]) as usize - last;
+    left_out <= picked.len() / ROWS_FOR_EACH_LEFT_OUT
+}
 
 /// Writes the values for the rows at `picked`, where the first of them has the next position, and
 /// leaves out those between them. Fails if there are less positions, or if the table does not have
@@ -80,131 +100,310 @@ pub fn read_picked_positions<T: Copy>(
     let width = reader.get_width();
     let has_all_positions = table.has_all_positions(width);
     let mut unpacked = [0u32;UNPACKED_AT_ONCE];
-    let len = picked.len();
-    let first = picked[0];
-    proof {
-        positions_are_apart(picked@, 0, len - 1);
-        assert(all.skip(0) =~= all);
-    }
-    let row_count = (picked[len - 1] - first) as usize + 1;
+    let mut table_for_runs = if are_nearly_all_picked(picked) {
+        Some(TableForRuns::new(table, width))
+    } else {
+        None
+    };
     let mut done = 0;
     let mut passed = 0;
-    while done < len
+    proof {
+        assert(all.skip(0) =~= all);
+    }
+    while done < picked.len()
         invariant
             table.is_valid(),
             reader.is_in(bytes.bytes()),
             reader.width() == width <= MAX_WIDTH,
             has_all_positions ==> pow2(width as nat) <= table.values().len(),
-            done <= len == picked.len() == places.len() == old(places).len(),
+            table_for_runs matches Some(table_for_runs) ==> {
+                &&& table_for_runs.is_valid()
+                &&& table_for_runs.table() == *table
+                &&& table_for_runs.width() == width
+            },
+            0 < picked.len() == places.len() == old(places).len(),
             is_ascending(picked@),
-            first == picked[0],
-            row_count == picked[len - 1] - first + 1,
-            passed <= row_count,
-            done < len ==> passed <= picked[done as int] - first,
-            done == len ==> passed == row_count,
-            all == old(reader).numbers_left(bytes.bytes()),
-            are_next_numbers(all, reader.numbers_left(bytes.bytes()), passed),
-            forall|i: int|
-                0 <= i < done ==> table.has_value(
-                    all[picked[i] - first],
-                    #[trigger] places[i],
-                ),
-        decreases row_count - passed,
+            picked[picked.len() - 1] - picked[0] < usize::MAX,
+            are_picked_until(
+                *table,
+                all,
+                reader.numbers_left(bytes.bytes()),
+                picked@,
+                places@,
+                done,
+                passed,
+            ),
+        ensures
+            done == picked.len(),
+        decreases picked[picked.len() - 1] - picked[0] + 1 - passed,
     {
-        proof {
-            positions_are_apart(picked@, done as int, len - 1);
-        }
-        let ghost before = reader.numbers_left(bytes.bytes());
-        reader.go_to_next_run(bytes)?;
-        let most = row_count - passed;
-        let run = reader.take_run(most, most, Ghost(bytes.bytes()));
-        let run = run.find_in(&reader.piece, Ghost(width));
-        let ghost of_run = run.numbers(width);
-        let run_end = passed + run.count();
-        proof {
-            next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes.bytes()), passed);
-        }
-        let count = count_rows_before(picked, done, run_end);
-        if count > 0 {
-            let ghost earlier = places@;
-            let picked_here = slice_subrange(picked, done, done + count);
-            let (_, rest) = places.split_at_mut(done);
-            let (places_here, _) = rest.split_at_mut(count);
-            proof {
-                positions_are_apart(picked@, 0, done as int);
-                positions_are_apart(picked@, done as int, done + count - 1);
+        if let Some(table_for_runs) = &mut table_for_runs {
+            (done, passed) = read_next_short_runs(
+                table_for_runs,
+                reader,
+                bytes,
+                picked,
+                places,
+                done,
+                passed,
+                Ghost(all),
+            )?;
+            if done == picked.len() {
+                break ;
             }
-            match run {
-                Run::Repeated { number, .. } => {
-                    if number as usize >= table.count_values() {
-                        return Err(create_error("a dictionary does not have a value"));
-                    }
-                    fill_places(places_here, table.read_value(number as usize));
-                },
-                Run::Packed { bytes: packed, first: first_number, .. } => {
-                    let run_start = first + passed as u32;
-                    proof {
-                        let last = first_number + (picked[done + count - 1] - run_start);
-                        assert((last + 1) * width <= (first_number + of_run.len()) * width)
-                            by (nonlinear_arith)
-                            requires
-                                last + 1 <= first_number + of_run.len(),
-                        ;
-                        assert(picked_here[count - 1] == picked[done + count - 1]);
-                    }
-                    let positions = PackedPositions {
-                        bytes: packed,
-                        width,
-                        first: first_number,
-                        first_row: run_start,
-                    };
-                    read_packed_positions(
-                        table,
-                        positions,
-                        has_all_positions,
-                        &mut unpacked,
-                        picked_here,
-                        places_here,
-                    )?;
-                },
+        }
+        (done, passed) = read_next_run(
+            table,
+            reader,
+            bytes,
+            has_all_positions,
+            &mut unpacked,
+            picked,
+            places,
+            done,
+            passed,
+            Ghost(all),
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the values of the first `done` rows at `picked` are in their `places`, where `left` is
+/// what is left of the positions `all` after the first `passed`.
+spec fn are_picked_until<T: Copy>(
+    table: ValueTable<T>,
+    all: Seq<nat>,
+    left: Seq<nat>,
+    picked: Seq<u32>,
+    places: Seq<T>,
+    done: usize,
+    passed: usize,
+) -> bool {
+    &&& done <= picked.len()
+    &&& is_row_after(picked, done as int, passed as int)
+    &&& are_next_numbers(all, left, passed)
+    &&& forall|i: int|
+        0 <= i < done ==> table.has_value(all[picked[i] - picked[0]], #[trigger] places[i])
+}
+
+/// Does what `read_picked_positions` does for the rows from the one at `done` on that are in the
+/// next short runs. Returns what `done` and `passed` are then.
+#[inline(always)]
+fn read_next_short_runs<T: Copy>(
+    table: &mut TableForRuns<'_, T>,
+    reader: &mut SplitRunReader,
+    bytes: &SplitBytes,
+    picked: &[u32],
+    places: &mut [T],
+    done: usize,
+    passed: usize,
+    all: Ghost<Seq<nat>>,
+) -> (result: Result<(usize, usize), UnaryError>)
+    requires
+        old(table).is_valid(),
+        old(reader).is_in(bytes.bytes()),
+        old(reader).width() == old(table).width(),
+        is_ascending(picked@),
+        done < picked.len() == old(places).len(),
+        are_picked_until(
+            old(table).table(),
+            all@,
+            old(reader).numbers_left(bytes.bytes()),
+            picked@,
+            old(places)@,
+            done,
+            passed,
+        ),
+    ensures
+        final(table).is_valid(),
+        final(table).table() == old(table).table(),
+        final(table).width() == old(table).width(),
+        final(places).len() == old(places).len(),
+        result matches Ok((end, passed_after)) ==> {
+            &&& final(reader).is_in(bytes.bytes())
+            &&& final(reader).width() == old(reader).width()
+            &&& passed <= passed_after
+            &&& are_picked_until(
+                old(table).table(),
+                all@,
+                final(reader).numbers_left(bytes.bytes()),
+                picked@,
+                final(places)@,
+                end,
+                passed_after,
+            )
+        },
+{
+    let ghost before = reader.numbers_left(bytes.bytes());
+    let (end, passed_after) = table.read_picked_short_runs(
+        reader,
+        Ghost(bytes.bytes()),
+        picked,
+        places,
+        done,
+        passed,
+    )?;
+    proof {
+        let count = (passed_after - passed) as usize;
+        numbers_after_more(all@, before, reader.numbers_left(bytes.bytes()), passed, count);
+        assert forall|i: int| 0 <= i < end implies old(table).table().has_value(
+            all@[picked[i] - picked[0]],
+            #[trigger] places[i],
+        ) by {
+            if i < done {
+                assert(places[i] == old(places)[i]);
+            } else {
+                positions_are_apart(picked@, done as int, i);
+                positions_are_apart(picked@, i, end - 1);
+                let row = picked[i] - picked[0];
+                assert(before[row - passed] == all@[passed + (row - passed)]);
             }
-            proof {
-                assert forall|i: int| 0 <= i < done + count implies table.has_value(
-                    all[picked[i] - first],
-                    #[trigger] places[i],
-                ) by {
-                    if i < done {
-                        assert(places[i] == earlier[i]);
-                    } else {
-                        let k = i - done;
-                        positions_are_apart(picked@, done as int, i);
-                        assert(picked_here[k] == picked[i]);
-                        assert(places[i] == places_here[k]);
-                        let in_run = picked[i] - first - passed;
-                        assert(of_run[in_run] == all[passed + in_run]);
-                    }
+        }
+    }
+    Ok((end, passed_after))
+}
+
+/// Does the same for the next run, however long it is. If that has none of the rows, it also leaves
+/// out the ones after it that do not either.
+#[inline(always)]
+fn read_next_run<T: Copy>(
+    table: &ValueTable<T>,
+    reader: &mut SplitRunReader,
+    bytes: &SplitBytes,
+    has_all_positions: bool,
+    unpacked: &mut [u32; UNPACKED_AT_ONCE],
+    picked: &[u32],
+    places: &mut [T],
+    done: usize,
+    passed: usize,
+    all: Ghost<Seq<nat>>,
+) -> (result: Result<(usize, usize), UnaryError>)
+    requires
+        table.is_valid(),
+        old(reader).is_in(bytes.bytes()),
+        old(reader).width() <= MAX_WIDTH,
+        has_all_positions ==> pow2(old(reader).width() as nat) <= table.values().len(),
+        is_ascending(picked@),
+        picked[picked.len() - 1] - picked[0] < usize::MAX,
+        done < picked.len() == old(places).len(),
+        are_picked_until(
+            *table,
+            all@,
+            old(reader).numbers_left(bytes.bytes()),
+            picked@,
+            old(places)@,
+            done,
+            passed,
+        ),
+    ensures
+        final(places).len() == old(places).len(),
+        result matches Ok((end, passed_after)) ==> {
+            &&& final(reader).is_in(bytes.bytes())
+            &&& final(reader).width() == old(reader).width()
+            &&& passed < passed_after
+            &&& are_picked_until(
+                *table,
+                all@,
+                final(reader).numbers_left(bytes.bytes()),
+                picked@,
+                final(places)@,
+                end,
+                passed_after,
+            )
+        },
+{
+    let ghost all = all@;
+    let ghost before = reader.numbers_left(bytes.bytes());
+    let width = reader.get_width();
+    let len = picked.len();
+    let first = picked[0];
+    proof {
+        positions_are_apart(picked@, 0, len - 1);
+        positions_are_apart(picked@, done as int, len - 1);
+    }
+    let row_count = (picked[len - 1] - first) as usize + 1;
+    reader.go_to_next_run(bytes)?;
+    let most = row_count - passed;
+    let run = reader.take_run(most, most, Ghost(bytes.bytes()));
+    let run = run.find_in(&reader.piece, Ghost(width));
+    let ghost of_run = run.numbers(width);
+    let run_end = passed + run.count();
+    proof {
+        next_numbers_of_run(all, before, of_run, reader.numbers_left(bytes.bytes()), passed);
+    }
+    let count = count_rows_before(picked, done, run_end);
+    if count > 0 {
+        let ghost earlier = places@;
+        let picked_here = slice_subrange(picked, done, done + count);
+        let (_, rest) = places.split_at_mut(done);
+        let (places_here, _) = rest.split_at_mut(count);
+        proof {
+            positions_are_apart(picked@, 0, done as int);
+            positions_are_apart(picked@, done as int, done + count - 1);
+        }
+        match run {
+            Run::Repeated { number, .. } => {
+                if number as usize >= table.count_values() {
+                    return Err(create_error("a dictionary does not have a value"));
+                }
+                fill_places(places_here, table.read_value(number as usize));
+            },
+            Run::Packed { bytes: packed, first: first_number, .. } => {
+                let run_start = first + passed as u32;
+                proof {
+                    let last = first_number + (picked[done + count - 1] - run_start);
+                    assert((last + 1) * width <= (first_number + of_run.len()) * width)
+                        by (nonlinear_arith)
+                        requires
+                            last + 1 <= first_number + of_run.len(),
+                    ;
+                    assert(picked_here[count - 1] == picked[done + count - 1]);
+                }
+                let positions = PackedPositions {
+                    bytes: packed,
+                    width,
+                    first: first_number,
+                    first_row: run_start,
+                };
+                read_packed_positions(
+                    table,
+                    positions,
+                    has_all_positions,
+                    unpacked,
+                    picked_here,
+                    places_here,
+                )?;
+            },
+        }
+        proof {
+            assert forall|i: int| 0 <= i < done + count implies table.has_value(
+                all[picked[i] - first],
+                #[trigger] places[i],
+            ) by {
+                if i < done {
+                    assert(places[i] == earlier[i]);
+                } else {
+                    let k = i - done;
+                    positions_are_apart(picked@, done as int, i);
+                    assert(picked_here[k] == picked[i]);
+                    assert(places[i] == places_here[k]);
+                    let in_run = picked[i] - first - passed;
+                    assert(of_run[in_run] == all[passed + in_run]);
                 }
             }
         }
-        done += count;
-        passed = run_end;
-        if count == 0 && run.count() < SHORT_RUN_LEN {
-            let ghost before = reader.numbers_left(bytes.bytes());
-            let rows_between = (picked[done] - first) as usize - passed;
-            let count = reader.pass_runs(rows_between, Ghost(bytes.bytes()));
-            proof {
-                numbers_after_more(
-                    all,
-                    before,
-                    reader.numbers_left(bytes.bytes()),
-                    passed,
-                    count,
-                );
-            }
-            passed += count;
-        }
+        return Ok((done + count, run_end));
     }
-    Ok(())
+    if run.count() >= SHORT_RUN_LEN {
+        return Ok((done, run_end));
+    }
+    let ghost before = reader.numbers_left(bytes.bytes());
+    let rows_between = (picked[done] - first) as usize - run_end;
+    let more = reader.pass_runs(rows_between, Ghost(bytes.bytes()));
+    proof {
+        numbers_after_more(all, before, reader.numbers_left(bytes.bytes()), run_end, more);
+    }
+    Ok((done, run_end + more))
 }
 
 /// How many of the rows from the one at `start` on are less than `limit` after the first of all.

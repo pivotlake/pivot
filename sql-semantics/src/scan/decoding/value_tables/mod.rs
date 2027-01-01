@@ -29,6 +29,8 @@ use vstd::arithmetic::power2::{lemma_pow2_pos, pow2};
 use vstd::bits::{lemma_u64_pow2_no_overflow, lemma_u64_shl_is_mul};
 use vstd::prelude::*;
 
+pub mod picked;
+
 verus! {
 
 broadcast use group_ring_memory;
