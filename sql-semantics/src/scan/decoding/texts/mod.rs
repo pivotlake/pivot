@@ -1,13 +1,18 @@
 //! Reads the texts of a page as the views that a column has of them. This does not copy the texts,
 //! as the buffers of the page become buffers of the column.
 
+mod empty;
+
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
 use crate::pipeline::bytes::read_u32;
 use crate::pipeline::operator::create_error;
 use crate::pipeline::views::{MOST_BYTES_IN_VIEW, create_view, create_view_of_any_length};
 #[cfg(verus_only)]
-use crate::pipeline::views::{a_text_stays_with_more_buffers, bytes_of_buffers, text_of_view};
+use crate::pipeline::views::{
+    a_text_stays_with_more_buffers, bytes_of_buffers, text_of_view, zero_is_an_empty_text,
+};
+use crate::scan::decoding::runs::fill_places;
 use crate::scan::decoding::split_bytes::SplitBytes;
 #[cfg(verus_only)]
 use crate::scan::decoding::split_bytes::is_part_at;
@@ -24,6 +29,9 @@ use crate::scan::stored_pages::is_same_buffer;
 use crate::simd::prefetch::prefetch;
 use bytes::Bytes;
 use dispatch::UnaryError;
+use empty::count_empty_texts;
+#[cfg(verus_only)]
+use empty::has_empty_texts;
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;
 
@@ -44,6 +52,9 @@ const PREFETCHES_MORE: bool = cfg!(target_arch = "x86_64");
 /// If the lengths of all texts are known, this is the number of texts that are left out between the
 /// next one and the one to load. Only processors that gain from `PREFETCHES_MORE` do this.
 const TEXTS_AHEAD: usize = 128;
+
+/// If so many texts that follow each other are empty, the next ones are likely to be empty too.
+const MANY_EMPTY: usize = 16;
 
 /// Loads the page ahead of the text that starts at `next`.
 #[inline(always)]
@@ -369,44 +380,101 @@ fn read_texts_in_buffer(
     let mut next = start;
     let mut needs_buffer = false;
     let ghost all_buffers = with_buffer(buffers@, buffer as int, bytes@, true);
-    for i in 0..places.len()
+    let len = places.len();
+    let mut done = 0;
+    while done < len
         invariant
             0 <= first@,
-            places.len() == old(places).len(),
+            done <= len == places.len() == old(places).len(),
             bytes.len() <= u32::MAX,
             start <= next <= bytes.len(),
             is_part_at(all@, bytes@, part_start@),
-            text_start(all@, (first@ + i) as nat) == Some((part_start@ + next) as nat),
+            text_start(all@, (first@ + done) as nat) == Some((part_start@ + next) as nat),
             can_be_buffer(buffers@, buffer as int, bytes@),
             all_buffers == with_buffer(buffers@, buffer as int, bytes@, true),
             forall|earlier: int|
                 #![trigger places[earlier]]
-                0 <= earlier < i ==> {
+                0 <= earlier < done ==> {
                     let text = text_at(all@, (first@ + earlier) as nat);
                     &&& is_view_of(places[earlier], text, all_buffers)
                     &&& needs_buffer || is_view_of(places[earlier], text, buffers@)
                 },
+        decreases len - done,
     {
-        if bytes.len() - next < 4 {
-            return Ok(TextsRead { count: i, end: next, needs_buffer });
+        let end_of_block = if len - done < MANY_EMPTY {
+            len
+        } else {
+            done + MANY_EMPTY
+        };
+        let start_of_block = next;
+        for i in done..end_of_block
+            invariant
+                0 <= first@,
+                end_of_block <= len == places.len() == old(places).len(),
+                bytes.len() <= u32::MAX,
+                start <= start_of_block <= next <= bytes.len(),
+                is_part_at(all@, bytes@, part_start@),
+                text_start(all@, (first@ + i) as nat) == Some((part_start@ + next) as nat),
+                can_be_buffer(buffers@, buffer as int, bytes@),
+                all_buffers == with_buffer(buffers@, buffer as int, bytes@, true),
+                forall|earlier: int|
+                    #![trigger places[earlier]]
+                    0 <= earlier < i ==> {
+                        let text = text_at(all@, (first@ + earlier) as nat);
+                        &&& is_view_of(places[earlier], text, all_buffers)
+                        &&& needs_buffer || is_view_of(places[earlier], text, buffers@)
+                    },
+        {
+            if bytes.len() - next < 4 {
+                return Ok(TextsRead { count: i, end: next, needs_buffer });
+            }
+            load_ahead(bytes, next);
+            let len = read_u32(bytes, next);
+            let start = next + 4;
+            if bytes.len() - start < len as usize {
+                return Ok(TextsRead { count: i, end: next, needs_buffer });
+            }
+            let end = start + len as usize;
+            proof {
+                has_text_of_part(all@, bytes@, part_start@, next as int, (first@ + i) as nat);
+            }
+            places[i] = create_view_of_any_length(bytes, start, len, buffer);
+            if len > MOST_BYTES_IN_VIEW {
+                needs_buffer = true;
+            }
+            next = end;
         }
-        load_ahead(bytes, next);
-        let len = read_u32(bytes, next);
-        let start = next + 4;
-        if bytes.len() - start < len as usize {
-            return Ok(TextsRead { count: i, end: next, needs_buffer });
+        done = end_of_block;
+        if next - start_of_block == 4 * MANY_EMPTY {
+            let count = count_empty_texts(bytes, next, len - done);
+            let ghost before = places@;
+            let (_, rest) = places.split_at_mut(done);
+            let (empty, _) = rest.split_at_mut(count);
+            fill_places(empty, 0);
+            proof {
+                let next_text = (first@ + done) as nat;
+                has_empty_texts(all@, bytes@, part_start@, next as int, next_text, count as nat);
+                zero_is_an_empty_text(buffers@);
+                zero_is_an_empty_text(all_buffers);
+                assert forall|earlier: int|
+                    #![trigger places[earlier]]
+                    0 <= earlier < done + count implies {
+                    let text = text_at(all@, (first@ + earlier) as nat);
+                    &&& is_view_of(places[earlier], text, all_buffers)
+                    &&& needs_buffer || is_view_of(places[earlier], text, buffers@)
+                } by {
+                    if earlier < done {
+                        assert(places[earlier] == before[earlier]);
+                    } else {
+                        assert(places[earlier] == empty[earlier - done]);
+                    }
+                }
+            }
+            next += 4 * count;
+            done += count;
         }
-        let end = start + len as usize;
-        proof {
-            has_text_of_part(all@, bytes@, part_start@, next as int, (first@ + i) as nat);
-        }
-        places[i] = create_view_of_any_length(bytes, start, len, buffer);
-        if len > MOST_BYTES_IN_VIEW {
-            needs_buffer = true;
-        }
-        next = end;
     }
-    Ok(TextsRead { count: places.len(), end: next, needs_buffer })
+    Ok(TextsRead { count: len, end: next, needs_buffer })
 }
 
 /// Reads the text at `i`, which starts at `start` and can be split over several buffers. Returns
@@ -570,26 +638,54 @@ fn skip_texts_in_buffer(
         text_start(all@, (first@ + skipped.0) as nat) == Some((part_start@ + skipped.1) as nat),
 {
     let mut next = start;
-    for i in 0..most
+    let mut done = 0;
+    while done < most
         invariant
             0 <= first@,
+            done <= most,
             start <= next <= bytes.len(),
             is_part_at(all@, bytes@, part_start@),
-            text_start(all@, (first@ + i) as nat) == Some((part_start@ + next) as nat),
+            text_start(all@, (first@ + done) as nat) == Some((part_start@ + next) as nat),
+        decreases most - done,
     {
-        if bytes.len() - next < 4 {
-            return (i, next);
+        let end_of_block = if most - done < MANY_EMPTY {
+            most
+        } else {
+            done + MANY_EMPTY
+        };
+        let start_of_block = next;
+        for i in done..end_of_block
+            invariant
+                0 <= first@,
+                end_of_block <= most,
+                start <= start_of_block <= next <= bytes.len(),
+                is_part_at(all@, bytes@, part_start@),
+                text_start(all@, (first@ + i) as nat) == Some((part_start@ + next) as nat),
+        {
+            if bytes.len() - next < 4 {
+                return (i, next);
+            }
+            load_ahead(bytes, next);
+            let len = read_u32(bytes, next) as usize;
+            let start = next + 4;
+            if bytes.len() - start < len {
+                return (i, next);
+            }
+            proof {
+                has_text_of_part(all@, bytes@, part_start@, next as int, (first@ + i) as nat);
+            }
+            next = start + len;
         }
-        load_ahead(bytes, next);
-        let len = read_u32(bytes, next) as usize;
-        let start = next + 4;
-        if bytes.len() - start < len {
-            return (i, next);
+        done = end_of_block;
+        if next - start_of_block == 4 * MANY_EMPTY {
+            let count = count_empty_texts(bytes, next, most - done);
+            proof {
+                let next_text = (first@ + done) as nat;
+                has_empty_texts(all@, bytes@, part_start@, next as int, next_text, count as nat);
+            }
+            next += 4 * count;
+            done += count;
         }
-        proof {
-            has_text_of_part(all@, bytes@, part_start@, next as int, (first@ + i) as nat);
-        }
-        next = start + len;
     }
     (most, next)
 }

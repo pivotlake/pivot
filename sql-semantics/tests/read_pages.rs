@@ -546,6 +546,33 @@ fn reads_selections_that_leave_out_few_rows() {
     dispatch.exit();
 }
 
+#[test]
+fn reads_plain_pages_with_many_empty_texts() {
+    let dispatch = Dispatch::spin_up(4, 512, None);
+    let texts = (0..ROW_COUNT).map(|row| match row % 1_000 {
+        0..700 => String::new(),
+        700..800 if row % 3 > 0 => String::new(),
+        _ => format!("the text of row {row}"),
+    });
+    let texts = Arc::new(StringViewArray::from_iter_values(texts));
+    let (batch, types) = create_batch(vec![(Type::Utf8, texts)], false);
+    let (_directory, table) = write_table_with(&dispatch, &batch, |properties| {
+        properties.set_dictionary_enabled(false)
+    });
+    let columns = Projection::columns(0..types.len());
+    let scanned = sort_rows(&scan_table(&dispatch, &table, &columns).unwrap());
+
+    for distance in [1, 7, 90, 1_013] {
+        let selected = Vec::from_iter((0..ROW_COUNT as u32).step_by(distance));
+        let selection = RowSelection::Indices(selected.clone().into());
+
+        let read = read_selected_rows(&dispatch, &table, &columns, &types, &selection);
+
+        let expected = take_record_batch(&scanned, &UInt32Array::from(selected)).unwrap();
+        assert_same_columns(&read.unwrap(), &expected);
+    }
+}
+
 /// The columns are not in the order that they have in the table, and one is there twice.
 #[test]
 fn reads_all_rows_of_a_table() {
