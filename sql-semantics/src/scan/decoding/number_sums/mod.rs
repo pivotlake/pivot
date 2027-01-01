@@ -2,9 +2,12 @@
 //!
 //! The instructions are not the same for each processor, so `neon` and `avx2` both have an
 //! `add_up_at_once`, which promise the same.
+//! `avx2_long` is for numbers with more bits than these can read.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx2_long;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
@@ -21,6 +24,8 @@ use crate::scan::delta_encoding::bits_of;
 use crate::scan::page_encoding::packed_number;
 #[cfg(target_arch = "x86_64")]
 use avx2::add_up_at_once;
+#[cfg(target_arch = "x86_64")]
+use avx2_long::{MOST_BITS_OF_LONG, add_up_long_at_once};
 #[cfg(target_arch = "aarch64")]
 use neon::add_up_at_once;
 #[cfg(verus_only)]
@@ -73,11 +78,16 @@ pub fn add_up_packed<const WIDTH: u32>(
         ;
     }
     let end = (first_group + group_count) * WIDTH as usize;
-    if can_add_at_once(WIDTH) && end + LOADED_BYTES <= bytes.len() {
-        add_up_at_once::<WIDTH>(bytes, first_group, group_count)
-    } else {
-        add_up_one_by_one::<WIDTH>(bytes, first_group, group_count)
+    let has_loaded = end + LOADED_BYTES <= bytes.len();
+    if can_add_at_once(WIDTH) && has_loaded {
+        return add_up_at_once::<WIDTH>(bytes, first_group, group_count);
     }
+    // A register of an ARM processor only has two of these numbers, which gains little.
+    #[cfg(target_arch = "x86_64")]
+    if 0 < WIDTH && WIDTH <= MOST_BITS_OF_LONG && has_loaded {
+        return add_up_long_at_once::<WIDTH>(bytes, first_group, group_count);
+    }
+    add_up_one_by_one::<WIDTH>(bytes, first_group, group_count)
 }
 
 /// The same for any width, and up to the end of the bytes.
@@ -433,7 +443,12 @@ mod tests {
         adds_what_is_read_one_by_one::<26>();
         adds_what_is_read_one_by_one::<27>();
         adds_what_is_read_one_by_one::<28>();
+        adds_what_is_read_one_by_one::<31>();
         adds_what_is_read_one_by_one::<32>();
+        adds_what_is_read_one_by_one::<33>();
+        adds_what_is_read_one_by_one::<48>();
+        adds_what_is_read_one_by_one::<57>();
+        adds_what_is_read_one_by_one::<58>();
         adds_what_is_read_one_by_one::<64>();
     }
 }
