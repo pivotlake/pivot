@@ -15,9 +15,7 @@ use super::picked_rows::pick_values;
 use super::picked_rows::row_in_block;
 use super::selected_rows::count_in_block;
 #[cfg(verus_only)]
-use super::selected_rows::positions_are_apart;
-#[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 use crate::pipeline::operator::create_error;
 use crate::scan::decoding::picked_texts::are_few_picked;
 use crate::scan::decoding::pieces::{BytesToRead, Piece};

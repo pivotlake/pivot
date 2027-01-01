@@ -9,13 +9,11 @@ use super::page_values::{StoredAs, value_of_page};
 #[cfg(verus_only)]
 use super::picked_rows::BLOCK_LEN;
 use super::picked_rows::{append_picked_bits, pick_marked};
-#[cfg(verus_only)]
-use super::selected_rows::positions_are_apart;
 use super::value_reader::ValueReader;
 #[cfg(verus_only)]
 use super::value_reader::{encoding_with, is_dictionary_of};
 #[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 #[cfg(verus_only)]
 use crate::pipeline::bitmaps::{count_set_bits, is_bit_set};
 use crate::pipeline::bytes::read_u32;

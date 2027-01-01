@@ -34,6 +34,21 @@ pub open spec fn is_ascending(positions: Seq<u32>) -> bool {
     forall|i: int, j: int| 0 <= i < j < positions.len() ==> positions[i] < positions[j]
 }
 
+/// Two positions are at least as far from each other as their places are.
+pub proof fn positions_are_apart(positions: Seq<u32>, i: int, j: int)
+    requires
+        is_ascending(positions),
+        0 <= i <= j < positions.len(),
+    ensures
+        positions[j] - positions[i] >= j - i,
+    decreases j - i,
+{
+    if i < j {
+        positions_are_apart(positions, i, j - 1);
+        assert(positions[j - 1] < positions[j]);
+    }
+}
+
 /// Going one row further keeps `positions` right, once that row's position is
 /// added if it passes.
 pub proof fn add_passing_position(

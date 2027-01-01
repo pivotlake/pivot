@@ -11,9 +11,9 @@ use super::open_page::split_levels;
 #[cfg(verus_only)]
 use super::picked_rows::BLOCK_LEN;
 use super::picked_rows::append_picked_bits;
-#[cfg(verus_only)]
-use super::selected_rows::positions_are_apart;
 use super::selected_rows::{NextRows, find_next_rows};
+#[cfg(verus_only)]
+use crate::facts::row_bags::positions_are_apart;
 #[cfg(verus_only)]
 use crate::pipeline::bitmaps::is_bit_set;
 #[cfg(verus_only)]

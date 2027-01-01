@@ -7,9 +7,9 @@ use super::picked_rows::pick_values;
 use super::picked_rows::row_in_block;
 use super::selected_rows::count_in_block;
 #[cfg(verus_only)]
-use super::selected_rows::{positions_are_apart, rows_are_neighbors};
+use super::selected_rows::rows_are_neighbors;
 #[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 use crate::pipeline::operator::create_error;
 #[cfg(verus_only)]
 use crate::pipeline::ring_memory::{SlabValues, group_ring_memory};

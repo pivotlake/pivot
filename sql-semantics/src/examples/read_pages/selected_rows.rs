@@ -7,7 +7,7 @@ use super::columns::{has_picked_rows, is_past_picked_rows};
 use super::open_page::OpenPage;
 use super::picked_rows::BLOCK_LEN;
 #[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
@@ -35,23 +35,11 @@ const SHORT_BLOCK: usize = 16;
 /// So many rows are looked at together to find the end of a stretch.
 const FIRST_STEP: usize = 16;
 
-/// The rows that are looked at together become more after so many steps, as most of the later rows
-/// follow each other too then.
-const STEPS_OF_A_LENGTH: usize = 8;
+/// Twice as many are looked at after each step, up to this.
+const LARGEST_STEP: usize = 4096;
 
-pub proof fn positions_are_apart(positions: Seq<u32>, i: int, j: int)
-    requires
-        is_ascending(positions),
-        0 <= i <= j < positions.len(),
-    ensures
-        positions[j] - positions[i] >= j - i,
-    decreases j - i,
-{
-    if i < j {
-        positions_are_apart(positions, i, j - 1);
-        assert(positions[j - 1] < positions[j]);
-    }
-}
+/// The distance between the rows that are looked at becomes so many times smaller each time.
+const LOOKED_AT_ONCE: usize = 8;
 
 /// If there is no room for other rows between two of them, all between them are selected.
 pub proof fn rows_are_neighbors(positions: Seq<u32>, i: int, j: int)
@@ -163,60 +151,111 @@ pub fn count_neighbors(positions: &[u32], start: usize, most: usize) -> (count: 
     if most == 1 || positions[start + 1] - first != 1 {
         return 1;
     }
+    let next = slice_subrange(positions, start, start + most);
     let mut count = 2;
     let mut step = FIRST_STEP;
-    while step <= most - count && (positions[start + count + (step - 1)] - first) as usize == count
-        + (step - 1)
+    while step <= next.len() - count && (next[count + (step - 1)] - first) as usize == count + (step
+        - 1)
         invariant
-            0 < step,
-            is_ascending(positions@),
-            0 < count <= most,
-            start + most <= positions.len(),
-            first == positions[start as int],
-            are_neighbors(positions@, start as int, count as int),
-        decreases most - count,
+            0 < step <= LARGEST_STEP,
+            is_ascending(next@),
+            0 < count <= next.len(),
+            first == next[0],
+            are_neighbors(next@, 0, count as int),
+        decreases next.len() - count,
     {
         proof {
-            rows_are_neighbors(positions@, start as int, start + count + step - 1);
+            rows_are_neighbors(next@, 0, count + step - 1);
         }
         count += step;
-        if step < count / STEPS_OF_A_LENGTH {
-            step = count / STEPS_OF_A_LENGTH;
+        if step <= LARGEST_STEP / 2 {
+            step *= 2;
         }
     }
-    // The first row that does not follow the others is one of the next `step` ones. Whether a row
-    // follows them cannot be predicted, so this always does the same steps, without a branch.
-    let mut rest = if step <= most - count {
-        step - 1
-    } else {
-        most - count
-    };
-    while rest > 0
+    // The first row that does not follow the others is one of the next `step` ones.
+    let mut distance = step / LOOKED_AT_ONCE;
+    while distance > 0
         invariant
-            is_ascending(positions@),
-            0 < count,
-            count + rest <= most,
-            start + most <= positions.len(),
-            first == positions[start as int],
-            are_neighbors(positions@, start as int, count as int),
-        decreases rest,
+            distance <= LARGEST_STEP,
+            is_ascending(next@),
+            0 < count <= next.len(),
+            are_neighbors(next@, 0, count as int),
+        decreases distance,
     {
-        let more = rest - rest / 2;
-        let last = count + (more - 1);
-        proof {
-            positions_are_apart(positions@, start as int, start + last);
-            if positions[start + last] - first == last {
-                rows_are_neighbors(positions@, start as int, start + last);
-            }
-        }
-        count = if (positions[start + last] - first) as usize == last {
-            count + more
+        count = count_more_neighbors(next, count, distance);
+        distance = if distance > LOOKED_AT_ONCE {
+            distance / LOOKED_AT_ONCE
+        } else if distance > 1 {
+            1
         } else {
-            count
+            0
         };
-        rest /= 2;
+    }
+    proof {
+        assert forall|i: int| 0 <= i < count implies #[trigger] positions[start + i]
+            == positions[start as int] + i by {
+            assert(next[0 + i] == positions[start + i]);
+        }
     }
     count
+}
+
+/// Looks at a few of the rows after the first `count` ones, which follow each other, at this
+/// `distance`. Returns how many follow each other up to the last one of these that still does.
+/// Which one that is cannot be predicted, so there is no branch that depends on it, and the
+/// processor can load all of them at the same time.
+#[inline(always)]
+fn count_more_neighbors(positions: &[u32], count: usize, distance: usize) -> (more: usize)
+    requires
+        is_ascending(positions@),
+        0 < count <= positions.len(),
+        are_neighbors(positions@, 0, count as int),
+        0 < distance <= LARGEST_STEP,
+    ensures
+        0 < more <= positions.len(),
+        are_neighbors(positions@, 0, more as int),
+{
+    let first = positions[0];
+    let len = positions.len();
+    let mut found = count;
+    proof {
+        positions_are_apart(positions@, 0, len - 1);
+    }
+    for i in 1..LOOKED_AT_ONCE
+        invariant
+            is_ascending(positions@),
+            0 < count <= len == positions.len() <= 0x1_0000_0000,
+            first == positions[0],
+            0 < distance <= LARGEST_STEP,
+            0 < found <= len,
+            are_neighbors(positions@, 0, found as int),
+    {
+        proof {
+            assert(0 < i * distance <= LOOKED_AT_ONCE * LARGEST_STEP) by (nonlinear_arith)
+                requires
+                    0 < i <= LOOKED_AT_ONCE,
+                    0 < distance <= LARGEST_STEP,
+            ;
+        }
+        let next = count + i * distance - 1;
+        let last = if next < len {
+            next
+        } else {
+            len - 1
+        };
+        proof {
+            positions_are_apart(positions@, 0, last as int);
+            if positions[last as int] - first == last {
+                rows_are_neighbors(positions@, 0, last as int);
+            }
+        }
+        found = if (positions[last] - first) as usize == last {
+            last + 1
+        } else {
+            found
+        };
+    }
+    found
 }
 
 /// How many of the rows from the one at `start` on are in the block of `block_len` rows that starts
@@ -701,6 +740,65 @@ proof fn picked_rows_are_selected<W: ColumnWriter>(
     assert(picked[picked.len() - 1] == rows.positions[end - 1]);
 }
 
+/// Whether `writer` got the next `count` rows of `page`, after what it had `before`.
+spec fn has_next_rows<W: ColumnWriter>(writer: W, before: W, page: OpenPage, count: int) -> bool {
+    &&& writer.is_valid()
+    &&& writer.row_count() == before.row_count() + count
+    &&& writer.capacity() == before.capacity()
+    &&& writer.column_type() == before.column_type()
+    &&& forall|other: OpenPage| #[trigger] before.can_write(other) ==> writer.can_write(other)
+    &&& forall|i: int, value: Option<Value>|
+        0 <= i < before.row_count() && before.has_row(i, value) ==> #[trigger] writer.has_row(
+            i,
+            value,
+        )
+    &&& forall|i: int|
+        0 <= i < count ==> writer.has_row(
+            before.row_count() + i,
+            #[trigger] page.value(before.column_type(), page.done() + i),
+        )
+}
+
+/// If the next `count` rows were written, and the selected ones from `start` on follow each other,
+/// these are the next of the selected ones.
+proof fn neighbors_are_selected<W: ColumnWriter>(
+    writer: W,
+    before: W,
+    page: OpenPage,
+    page_before: OpenPage,
+    rows: SelectedRows<'_>,
+    start: int,
+    count: int,
+)
+    requires
+        0 <= start,
+        0 < count,
+        start + count <= rows.positions.len(),
+        are_neighbors(rows.positions@, start, count),
+        page_before.done() == rows.row(start),
+        page_before.done() + count <= page_before.page().row_count(),
+        page.is_valid(),
+        page.has_same_page(page_before),
+        page.done() == page_before.done() + count,
+        has_next_rows(writer, before, page_before, count),
+    ensures
+        are_next_rows_done(page, page_before, rows, start, start + count),
+        has_selected_rows(writer, before, page_before, rows, start, start + count),
+{
+    assert(rows.positions[start + (count - 1)] == rows.positions[start] + (count - 1));
+    assert forall|i: int| start <= i < start + count implies {
+        &&& 0 <= #[trigger] rows.row(i) < page_before.page().row_count()
+        &&& writer.has_row(
+            before.row_count() + (i - start),
+            page_before.value(before.column_type(), rows.row(i)),
+        )
+    } by {
+        let next = i - start;
+        assert(rows.positions[start + next] == rows.positions[start] + next);
+        assert(rows.row(i) == page_before.done() + next);
+    }
+}
+
 /// Writes `count` selected rows that follow each other, where `open` is at the first of them.
 #[inline(always)]
 fn write_neighbors<W: ColumnWriter>(
@@ -740,23 +838,7 @@ fn write_neighbors<W: ColumnWriter>(
     let ghost before = *writer;
     writer.write_rows(open, count)?;
     proof {
-        let last = count - 1;
-        assert(rows.positions[start + last] == rows.positions[start as int] + last);
-        assert forall|i: int| start <= i < start + count implies {
-            &&& 0 <= #[trigger] rows.row(i) < page.page().row_count()
-            &&& writer.has_row(
-                before.row_count() + (i - start),
-                page.value(before.column_type(), rows.row(i)),
-            )
-        } by {
-            let next = i - start;
-            assert(rows.positions[start + next] == rows.positions[start as int] + next);
-            assert(rows.row(i) == page.done() + next);
-            assert(writer.has_row(
-                before.row_count() + next,
-                page.value(before.column_type(), page.done() + next),
-            ));
-        }
+        neighbors_are_selected(*writer, before, *open, page, rows, start as int, count as int);
     }
     Ok(start + count)
 }

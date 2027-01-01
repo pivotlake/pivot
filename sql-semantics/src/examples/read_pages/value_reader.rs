@@ -8,9 +8,7 @@ use super::page_values::{HeldValue, StoredAs, ValuePlace};
 use super::page_values::{are_picked_values_of, are_values_of, encoding_of, value_of_page};
 use super::picked_positions::read_picked_positions;
 #[cfg(verus_only)]
-use super::selected_rows::positions_are_apart;
-#[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]

@@ -5,9 +5,7 @@
 use super::selected_rows::are_neighbors;
 use super::selected_rows::count_neighbors;
 #[cfg(verus_only)]
-use super::selected_rows::positions_are_apart;
-#[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 #[cfg(verus_only)]
 use crate::pipeline::views::bytes_of_buffers;
 #[cfg(verus_only)]

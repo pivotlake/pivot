@@ -3,9 +3,9 @@
 #[cfg(verus_only)]
 use super::open_page::marked_rows_are_counted;
 #[cfg(verus_only)]
-use super::selected_rows::{positions_are_apart, rows_are_neighbors};
+use super::selected_rows::rows_are_neighbors;
 #[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 #[cfg(verus_only)]
 use crate::pipeline::bitmaps::{count_set_bits, is_bit_set};
 use crate::pipeline::blocks::write_block;

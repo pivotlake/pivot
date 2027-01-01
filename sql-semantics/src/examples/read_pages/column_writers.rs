@@ -16,11 +16,9 @@ use super::picked_rows::{BLOCK_LEN, FEW_IN_BLOCK, append_picked_bits, pick_from_
 use super::row_marks::RowMarks;
 use super::selected_rows::count_in_block;
 #[cfg(verus_only)]
-use super::selected_rows::positions_are_apart;
-#[cfg(verus_only)]
 use super::value_reader::is_dictionary_of;
 #[cfg(verus_only)]
-use crate::facts::row_bags::is_ascending;
+use crate::facts::row_bags::{is_ascending, positions_are_apart};
 #[cfg(verus_only)]
 use crate::pipeline::batch::ColumnValues;
 use crate::pipeline::new_column::create_boolean_column;
