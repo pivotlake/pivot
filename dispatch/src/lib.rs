@@ -852,6 +852,75 @@ mod tests {
         dispatch.exit();
     }
 
+    /// Launch a dataflow that reports which worker handled each item it is
+    /// fed.
+    fn launch_reporting_workers(
+        dispatcher: &DataFlowDispatcher,
+    ) -> (ChannelInputSender<usize>, DataFlowHandle<usize>) {
+        let (input, source) = channel_input::<usize>(dispatcher, 64, Box::new(|| {}));
+        let handle = source
+            .map_each(|_| Ok(crate::worker::WORKER_IDX.get()))
+            .execute();
+        (input, handle)
+    }
+
+    #[test]
+    fn the_first_of_two_dataflows_keeps_the_lower_half_of_each_node() {
+        let dispatch = Dispatch::spin_up_groups(synthetic_groups(2, 4), 16, None, None);
+        let dispatcher = dispatch.dispatcher();
+        let (first_input, first) = launch_reporting_workers(dispatcher);
+        let (_second_input, _second) = launch_reporting_workers(dispatcher);
+        // Every worker starts a new pass before it can run this, so none
+        // still works from the workers the first dataflow had before the
+        // second came.
+        dispatcher.run_on_workers(|| ());
+
+        (0..32).for_each(|item| assert!(first_input.try_send(item).is_ok()));
+        first_input.close();
+        let handled_by: HashSet<usize> = first.collect().unwrap().into_iter().collect();
+
+        assert!(
+            handled_by.is_subset(&HashSet::from([0, 1, 4, 5])),
+            "{handled_by:?}"
+        );
+        dispatch.exit();
+    }
+
+    #[test]
+    fn the_second_of_two_dataflows_takes_the_upper_half_of_each_node() {
+        let dispatch = Dispatch::spin_up_groups(synthetic_groups(2, 4), 16, None, None);
+        let dispatcher = dispatch.dispatcher();
+        let (_first_input, _first) = launch_reporting_workers(dispatcher);
+        let (second_input, second) = launch_reporting_workers(dispatcher);
+
+        (0..32).for_each(|item| assert!(second_input.try_send(item).is_ok()));
+        second_input.close();
+        let handled_by: HashSet<usize> = second.collect().unwrap().into_iter().collect();
+
+        assert!(
+            handled_by.is_subset(&HashSet::from([2, 3, 6, 7])),
+            "{handled_by:?}"
+        );
+        dispatch.exit();
+    }
+
+    #[test]
+    fn a_dataflow_finishes_what_it_is_fed_after_the_other_ends() {
+        let dispatch = Dispatch::spin_up_groups(synthetic_groups(1, 4), 16, None, None);
+        let dispatcher = dispatch.dispatcher();
+        let (first_input, first) = launch_reporting_workers(dispatcher);
+        let (second_input, second) = launch_reporting_workers(dispatcher);
+        second_input.close();
+        second.collect().unwrap();
+
+        (0..64).for_each(|item| assert!(first_input.try_send(item).is_ok()));
+        first_input.close();
+        let handled = first.collect().unwrap();
+
+        assert_eq!(handled.len(), 64);
+        dispatch.exit();
+    }
+
     #[test]
     fn run_on_workers_reaches_every_worker() {
         let dispatch = Dispatch::spin_up_groups(synthetic_groups(2, 2), 16, None, None);
