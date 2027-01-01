@@ -75,6 +75,28 @@ pub fn _mm256_broadcastsi128_epu8(bytes: &[u8], start: usize) -> (result: __m256
     )
 }
 
+/// Reads 16 bytes, from the one at `low` on, into the first part, and as many from the one at
+/// `high` on into the second. Nothing checks the bounds while the query runs.
+#[verifier::external_body]
+#[inline(always)]
+pub fn _mm256_loadu2_epu8(bytes: &[u8], high: usize, low: usize) -> (result: __m256i)
+    requires
+        low + 16 <= bytes.len(),
+        high + 16 <= bytes.len(),
+    ensures
+        forall|i: int| 0 <= i < 16 ==> #[trigger] u8x32(result)[i] == bytes[low + i],
+        forall|i: int| 16 <= i < 32 ==> #[trigger] u8x32(result)[i] == bytes[high + (i - 16)],
+{
+    // SAFETY: the bytes are there, as every caller proves.
+    trusted_body!(
+        unsafe {
+            debug_assert!(low + 16 <= bytes.len() && high + 16 <= bytes.len());
+            let first = bytes.as_ptr();
+            arch::_mm256_loadu2_m128i(first.add(high).cast(), first.add(low).cast())
+        }
+    )
+}
+
 /// Moves the bits of `value` where `places` has a bit set next to each other, to the least
 /// significant end. The other bits are 0.
 #[verifier::external_body]
@@ -111,6 +133,16 @@ mod tests {
 
         assert_eq!(read[..16], bytes[2..18]);
         assert_eq!(read[16..], bytes[2..18]);
+    }
+
+    #[test]
+    fn reads_bytes_from_two_places() {
+        let bytes: [u8; 64] = std::array::from_fn(|i| i as u8);
+
+        let read = u8x32(_mm256_loadu2_epu8(&bytes, 48, 3));
+
+        assert_eq!(read[..16], bytes[3..19]);
+        assert_eq!(read[16..], bytes[48..64]);
     }
 
     #[test]

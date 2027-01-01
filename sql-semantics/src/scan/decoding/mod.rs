@@ -10,7 +10,8 @@
 //!   `split_runs` does so for a page that is split.
 //! - `marks` reads the levels as a bit for each row, and `one_bit_levels` those that are 0 or 1.
 //! - `packed_numbers` reads the numbers of a run, and `varints` those with a length of their own.
-//!   `number_groups` is for the numbers of very short runs.
+//!   `number_groups` is for the numbers of very short runs, and `number_sums` for those of which
+//!   only the sum is needed.
 //! - `value_tables` finds the values of a dictionary for many positions at once.
 //! - `differences` reads numbers that are stored as the differences between them.
 //! - `texts` finds the texts of a page, `text_lengths` reads their lengths if the page has these
@@ -22,6 +23,7 @@ pub mod differences;
 pub mod joined_buffers;
 pub mod marks;
 pub mod number_groups;
+pub mod number_sums;
 pub mod one_bit_levels;
 pub mod packed_numbers;
 pub mod page_parts;

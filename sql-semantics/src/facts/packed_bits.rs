@@ -8,8 +8,13 @@ use vstd::arithmetic::div_mod::{
     lemma_hoist_over_denominator, lemma_mod_multiples_vanish, lemma_small_mod,
 };
 use vstd::arithmetic::mul::{lemma_mul_is_associative, lemma_mul_is_commutative};
-use vstd::arithmetic::power2::{lemma_pow2_adds, lemma_pow2_pos, lemma2_to64, pow2};
-use vstd::bits::{lemma_u64_low_bits_mask_is_mod, lemma_u64_shr_is_div, low_bits_mask};
+use vstd::arithmetic::power2::{
+    lemma_pow2_adds, lemma_pow2_pos, lemma_pow2_strictly_increases, lemma2_to64, lemma2_to64_rest,
+    pow2,
+};
+use vstd::bits::{
+    lemma_u64_low_bits_mask_is_mod, lemma_u64_shl_is_mul, lemma_u64_shr_is_div, low_bits_mask,
+};
 use vstd::prelude::*;
 
 verus! {
@@ -197,6 +202,73 @@ pub proof fn number_is_in_window(
     }
 }
 
+/// Four bytes, from the one with the first bit on, are enough for a number that ends in them. This
+/// is how a processor takes it out of these.
+pub proof fn number_is_in_four_bytes(
+    bytes: Seq<u8>,
+    width: nat,
+    first_bit: nat,
+    four: u32,
+    mask: u32,
+)
+    requires
+        first_bit % 8 + width <= 32,
+        first_bit / 8 + 8 <= bytes.len(),
+        mask == low_bits_mask(width),
+        four == number_of(bytes.subrange(first_bit as int / 8, first_bit as int / 8 + 4)),
+    ensures
+        (four >> (first_bit % 8) as u32) & mask == number_at_bit(bytes, first_bit, width),
+{
+    let start = first_bit / 8;
+    let shift = (first_bit % 8) as u64;
+    let window = bytes.subrange(start as int, start + 8int);
+    number_is_in_window(bytes, width, first_bit, start, window);
+    number_of_two_parts(window, 4);
+    lemma2_to64();
+    lemma2_to64_rest();
+    assert(window.take(4) =~= bytes.subrange(start as int, start + 4int));
+    number_is_bounded(window);
+    number_is_bounded(window.skip(4));
+    let eight = number_of(window) as u64;
+    let later = number_of(window.skip(4)) as u64;
+    bits_are_shifted_out(eight, shift, width);
+    let long_mask = mask as u64;
+    mask_ends_in_four_bytes(width, shift);
+    assert((four >> shift as u32) & mask == (eight >> shift) & long_mask) by (bit_vector)
+        requires
+            shift < 8,
+            long_mask == mask as u64,
+            long_mask << shift <= 0xffff_ffff,
+            later <= 0xffff_ffff,
+            eight == add(four as u64, mul(0x1_0000_0000, later)),
+    ;
+}
+
+proof fn mask_ends_in_four_bytes(width: nat, shift: u64)
+    requires
+        shift + width <= 32,
+    ensures
+        low_bits_mask(width) <= 0xffff_ffff,
+        (low_bits_mask(width) as u64) << shift <= 0xffff_ffff,
+{
+    let mask = low_bits_mask(width);
+    lemma2_to64();
+    lemma_pow2_pos(shift as nat);
+    lemma_pow2_adds(width, shift as nat);
+    if shift + width < 32 {
+        lemma_pow2_strictly_increases((shift + width) as nat, 32);
+    }
+    if width < 32 {
+        lemma_pow2_strictly_increases(width, 32);
+    }
+    assert(mask * pow2(shift as nat) < pow2(width) * pow2(shift as nat)) by (nonlinear_arith)
+        requires
+            mask < pow2(width),
+            0 < pow2(shift as nat),
+    ;
+    lemma_u64_shl_is_mul(mask as u64, shift);
+}
+
 proof fn later_bytes_do_not_change_a_bit(byte: u8, later: nat, i: nat)
     requires
         i < 8,
@@ -261,7 +333,7 @@ pub proof fn bits_are_shifted_out(number: u64, shift: u64, width: nat)
 {
     lemma_u64_shr_is_div(number, shift);
     lemma_u64_low_bits_mask_is_mod(number >> shift, width);
-    vstd::arithmetic::power2::lemma_pow2_strictly_increases(width, 64);
+    lemma_pow2_strictly_increases(width, 64);
     lemma2_to64();
 }
 

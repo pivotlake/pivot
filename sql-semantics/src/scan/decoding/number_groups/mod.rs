@@ -11,9 +11,7 @@ mod avx2;
 mod neon;
 
 #[cfg(verus_only)]
-use crate::facts::packed_bits::{
-    bits_are_shifted_out, number_at_bit, number_is_in_window, number_of_two_parts,
-};
+use crate::facts::packed_bits::number_at_bit;
 #[cfg(verus_only)]
 use crate::pipeline::bytes::number_of;
 #[cfg(target_arch = "x86_64")]
@@ -117,32 +115,15 @@ proof fn number_is_in_four_bytes(
         ),
 {
     number_is_in_loaded_bytes(width, i);
-    let first = start + first_byte(width, i);
-    let shift = bits_before(width, i) as u64;
-    let window = bytes.subrange(first, first + 8);
     let first_bit = (8 * start + i * width) as nat;
-    number_is_in_window(bytes, width as nat, first_bit, first as nat, window);
-    number_of_two_parts(window, 4);
-    vstd::arithmetic::power2::lemma2_to64();
-    vstd::arithmetic::power2::lemma2_to64_rest();
-    assert(window.take(4) =~= bytes.subrange(first, first + 4));
-    crate::facts::packed_bits::number_is_bounded(window);
-    crate::facts::packed_bits::number_is_bounded(window.skip(4));
-    let eight = number_of(window) as u64;
-    let later = number_of(window.skip(4)) as u64;
-    bits_are_shifted_out(eight, shift, width as nat);
-    vstd::bits::lemma_low_bits_mask_values();
-    vstd::bits::lemma_u64_low_bits_mask_is_mod(eight, width as nat);
-    let long_mask = mask as u64;
-    mask_is_small(width);
-    assert((four >> shift as u32) & mask == (eight >> shift) & long_mask) by (bit_vector)
-        requires
-            shift < 8,
-            mask <= 0x3fff,
-            long_mask == mask as u64,
-            later <= 0xffff_ffff,
-            eight == add(four as u64, mul(0x1_0000_0000, later)),
-    ;
+    assert(first_bit / 8 == start + first_byte(width, i) && first_bit % 8 == bits_before(width, i));
+    crate::facts::packed_bits::number_is_in_four_bytes(
+        bytes,
+        width as nat,
+        first_bit,
+        four,
+        mask,
+    );
 }
 
 proof fn mask_is_small(width: u32)
