@@ -880,7 +880,7 @@ fn read_numbers_of_piece<T: HeldNumber>(
 }
 
 /// Whether `places` have the values of `values`, which have one after the other.
-spec fn are_plain_numbers<T: HeldNumber>(
+pub open spec fn are_plain_numbers<T: HeldNumber>(
     places: Seq<T>,
     values: Seq<u8>,
     stored_as: StoredAs<'_>,
@@ -1156,7 +1156,7 @@ fn read_groups_of_long_numbers<T: HeldNumber>(
     size
 }
 
-fn read_long_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
+pub fn read_long_numbers<T: HeldNumber, const HAS_LIMIT: bool>(
     values: &[u8],
     stored_as: StoredAs<'_>,
     first: usize,
