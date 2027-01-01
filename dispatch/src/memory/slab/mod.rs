@@ -145,7 +145,11 @@ impl Slab {
     /// Give up writing to this slab for good, so that handles to it can be
     /// shared.
     pub fn freeze(self) -> FrozenSlab {
-        self.shared_view()
+        FrozenSlab {
+            ptr: self.ptr,
+            size: self.size,
+            backing: self.backing,
+        }
     }
 }
 
